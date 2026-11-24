@@ -1,4 +1,5 @@
 # HEAD
+- Fixed EV-DO sessions showing a refusal for unprovisioned mobiles in open mode.
 - Increased bladeRF micro stream buffering to reduce RX overflows.
 - Improved EV-DO Rev A downlink stability.
 - Reduced transmit and receive CPU load in composite 1x and EV-DO mode.

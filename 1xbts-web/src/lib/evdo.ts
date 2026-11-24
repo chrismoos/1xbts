@@ -22,7 +22,7 @@ const ESN_BYTES = 4;
 // Values 13 and 14 exist only on Rev A.
 const DRC_RATE_KBPS = [0, 38.4, 76.8, 153.6, 307.2, 307.2, 614.4, 614.4, 921.6, 1228.8, 1228.8, 1843.2, 2457.6, 1536, 3072];
 
-export type EvdoVerdict = "admitted" | "refused" | "unknown";
+export type EvdoVerdict = "admitted" | "refused" | "open" | "unknown";
 export type EvdoLinkState = "connected" | "dormant" | "idle";
 
 export interface EvdoHardwareId {
@@ -149,7 +149,7 @@ export function evdoVerdict(session: Pick<Session, "admission">): EvdoVerdict {
     case HardwareVerdict.HARDWARE_VERDICT_ADMITTED:
       return "admitted";
     case HardwareVerdict.HARDWARE_VERDICT_REFUSED:
-      return "refused";
+      return session.admission.accessClosed ? "refused" : "open";
     default:
       return "unknown";
   }
@@ -279,12 +279,13 @@ export function evdoIdentity(
 }
 
 export function evdoSummary(session: Session, packet?: EvdoPacketSession): EvdoSummary {
+  const verdict = evdoVerdict(session);
   return {
     uati: session.uati >>> 0,
     colorCode: session.colorCode,
     connected: session.connected,
-    verdict: evdoVerdict(session),
-    refusedReason: session.admission?.reason || undefined,
+    verdict,
+    refusedReason: verdict === "refused" ? session.admission?.reason || undefined : undefined,
     macIndex: session.macIndex,
     drcIndex: session.drcIndex,
     lastActivityAtMs: session.lastActivityAtMs || undefined,

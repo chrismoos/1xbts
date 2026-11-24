@@ -9,6 +9,7 @@ const LINK_CHIP: Record<EvdoLinkState, { label: string; className: string }> = {
 const VERDICT_CHIP: Record<EvdoVerdict, { label: string; className: string }> = {
   admitted: { label: "Admitted", className: "text-accent-green bg-accent-green-bg" },
   refused: { label: "Refused", className: "text-accent-red bg-accent-red-bg" },
+  open: { label: "Access open", className: "text-muted bg-surface-raised" },
   unknown: { label: "Waiting for Hardware ID", className: "text-dimmed bg-surface-raised" },
 };
 

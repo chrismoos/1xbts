@@ -1,13 +1,9 @@
 import Link from "next/link";
 import { Card, Stat } from "@/components/card";
 import { reasonLabel } from "@/lib/admission";
-import { HardwareVerdict, type SessionAdmission } from "@/lib/proto/an/v1/service";
-
-const BADGE = {
-  admitted: "text-accent-green bg-accent-green-bg",
-  refused: "text-accent-red bg-accent-red-bg",
-  unknown: "text-dimmed bg-surface-raised",
-};
+import { EvdoVerdictChip } from "@/components/evdo";
+import { evdoVerdict } from "@/lib/evdo";
+import type { SessionAdmission } from "@/lib/proto/an/v1/service";
 
 const ACCESS_AUTH_RESULT_LABELS: Record<string, string> = {
   accepted: "Accepted",
@@ -28,41 +24,14 @@ const ACCESS_AUTH_STATE_LABELS: Record<string, string> = {
   settled: "Done",
 };
 
-function verdictKind(admission?: SessionAdmission): keyof typeof BADGE {
-  switch (admission?.hardwareVerdict) {
-    case HardwareVerdict.HARDWARE_VERDICT_ADMITTED:
-      return "admitted";
-    case HardwareVerdict.HARDWARE_VERDICT_REFUSED:
-      return "refused";
-    default:
-      return "unknown";
-  }
-}
-
-function verdictLabel(admission?: SessionAdmission): string {
-  switch (verdictKind(admission)) {
-    case "admitted":
-      return "Admitted";
-    case "refused":
-      return "Refused";
-    default:
-      return "No Hardware ID";
-  }
-}
-
 export function HrpdAdmissionBadge({ admission }: { admission?: SessionAdmission }) {
   if (!admission) return <span className="text-dimmed text-xs">-</span>;
-  const kind = verdictKind(admission);
+  const kind = evdoVerdict({ admission });
   return (
     <div className="space-y-0.5">
-      <span className={`text-xs px-2 py-0.5 rounded whitespace-nowrap ${BADGE[kind]}`}>
-        {verdictLabel(admission)}
-      </span>
+      <EvdoVerdictChip verdict={kind} />
       {kind === "refused" && admission.reason && (
         <div className="text-[11px] text-muted">{reasonLabel(admission.reason)}</div>
-      )}
-      {!admission.accessClosed && (
-        <div className="text-[11px] text-muted">access open</div>
       )}
     </div>
   );
@@ -70,12 +39,12 @@ export function HrpdAdmissionBadge({ admission }: { admission?: SessionAdmission
 
 export function HrpdAdmissionCard({ admission }: { admission?: SessionAdmission }) {
   if (!admission) return null;
-  const kind = verdictKind(admission);
+  const kind = evdoVerdict({ admission });
   const result = admission.accessAuthResult;
   return (
     <Card title="Access">
       <div className="flex justify-between items-center py-0.5">
-        <span className="text-muted text-sm">Hardware ID</span>
+        <span className="text-muted text-sm">Admission</span>
         <HrpdAdmissionBadge admission={admission} />
       </div>
       <Stat label="Access mode" value={admission.accessClosed ? "Closed" : "Open"} />
