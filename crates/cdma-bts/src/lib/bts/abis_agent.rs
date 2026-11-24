@@ -351,7 +351,14 @@ impl AbisAgent {
         let Some(addr) = addr else {
             return Vec::new();
         };
-        let corr_id = paging_state.lock().check_ack_notify(&addr, ack_seq);
+        let corr_id = {
+            let mut state = paging_state.lock();
+            state.check_ack_notify(&addr, ack_seq).or_else(|| {
+                event
+                    .esn
+                    .and_then(|esn| state.check_ack_notify(&MsAddress::Esn(esn), ack_seq))
+            })
+        };
         let Some(corr_id) = corr_id else {
             return Vec::new();
         };
@@ -385,9 +392,13 @@ impl AbisAgent {
         let Some(addr) = access_event_to_ms_address(event) else {
             return;
         };
-        paging_state
-            .lock()
-            .record_received_pdu(&addr, msg_seq, event.ack_req);
+        let mut state = paging_state.lock();
+        state.record_received_pdu(&addr, msg_seq, event.ack_req);
+        // The BSC may address this mobile by ESN, and that message must
+        // acknowledge the same access probe.
+        if let Some(esn) = event.esn {
+            state.record_received_pdu(&MsAddress::Esn(esn), msg_seq, event.ack_req);
+        }
     }
 
     /// Cancel pending page records when a Page Response is received on the
@@ -2212,6 +2223,50 @@ mod tests {
         let dr = guard.pending_directed_sdus.pop_front().unwrap();
         assert!(dr.mcsb.valid_ack);
         assert_eq!(dr.mcsb.ack_seq, 7);
+    }
+
+    #[test]
+    fn esn_addressed_message_acknowledges_the_access_probe_and_reports_its_ack() {
+        const ESN: u32 = 0x4CDC_1D09;
+        const ACCESS_MSG_SEQ: u8 = 6;
+        const CORRELATION_ID: u32 = 99;
+        let controller = Arc::new(TrafficResourceService::new());
+        let mut agent = AbisAgent::new(test_config(), controller);
+        let paging_state = Arc::new(Mutex::new(PagingSupplierState::new(
+            cdma_common::paging::mcc_from_digits("310").unwrap(),
+            cdma_common::paging::imsi_11_12_from_digits("26").unwrap(),
+        )));
+        agent.set_paging_state(paging_state.clone());
+
+        let mut event = minimal_access_event("209990123456789", ACCESS_MSG_SEQ);
+        event.esn = Some(ESN);
+        agent.record_access_msg_seq(&event);
+
+        let wire_type = MessageId::Order
+            .wire_type(WireChannel::ForwardCommon)
+            .unwrap();
+        let payload = AirInterfaceMessagePayload::new(wire_type, [0x6C, 0x00]).unwrap();
+        paging_state
+            .lock()
+            .queue_directed_pch(
+                &MobileIdentity::Esn(ESN),
+                &payload,
+                true,
+                Some(CORRELATION_ID),
+                true,
+            )
+            .unwrap();
+        let sent = paging_state
+            .lock()
+            .pending_directed_sdus
+            .pop_front()
+            .unwrap();
+        assert!(sent.mcsb.valid_ack);
+        assert_eq!(sent.mcsb.ack_seq, ACCESS_MSG_SEQ);
+
+        event.valid_ack = true;
+        event.ack_seq = Some(sent.mcsb.msg_seq);
+        assert_eq!(agent.check_access_ack_notify(&event).len(), 1);
     }
 
     #[test]

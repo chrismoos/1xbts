@@ -1441,6 +1441,12 @@ impl Bsc {
     pub(crate) fn extract_fwd_address(&self, event: &AccessChannelEvent) -> Option<MsAddress> {
         if event.imsi_class == Some(0) {
             if let (Some(s1), Some(s2)) = (event.imsi_m_s1, event.imsi_m_s2) {
+                // An undecodable IMSI_S has no digit form for the Abis identity.
+                if let Some(esn) = event.esn
+                    && cdma_common::paging::imsi_s_to_digits_checked(s1, s2).is_none()
+                {
+                    return Some(MsAddress::Esn(esn));
+                }
                 let cell_params = self.config.bts.params(event.cell);
                 return Some(select_imsi_class0_forward_address(
                     s1,

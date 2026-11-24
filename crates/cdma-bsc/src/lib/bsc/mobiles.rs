@@ -15,7 +15,7 @@ use cdma_common::lac::paging_messages::{MsAddress, MsPageAddress};
 use cdma_common::metrics::{RxMeasurement, RxMeasurementKey};
 use cdma_common::paging::{imsi_11_12_to_digits, imsi_s_to_digits_checked, mcc_to_digits};
 use cdma_voice::VoiceCodec;
-use log::{info, warn};
+use log::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::addressing::{format_ms_address, format_ms_page_address, is_packet_data_so};
@@ -26,6 +26,26 @@ use super::{
     AccessCellId, Bsc, BtsRegistry, EventService, TrafficChannelInfo, VoiceLegRole,
     mark_reverse_regular_msg_seq_received, traffic_channel_power_snapshot,
 };
+
+const DEFAULT_IMSI_DIGITS: usize = 15;
+const DEFAULT_IMSI_ESN_DIGITS: usize = 4;
+const DEFAULT_IMSI_ESN_MODULO: u32 = 10_000;
+
+/// C.S0016-D §3.1: the IMSI of a newly created or cleared NAM is 15 digits,
+/// the last four set to the ESN in decimal modulo 10000 and the rest zero.
+/// All zeros when the ESN is unknown.
+pub(crate) fn default_imsi(esn: Option<u32>) -> String {
+    let mut imsi = "0".repeat(DEFAULT_IMSI_DIGITS - DEFAULT_IMSI_ESN_DIGITS);
+    match esn {
+        Some(esn) => imsi.push_str(&format!(
+            "{:0width$}",
+            esn % DEFAULT_IMSI_ESN_MODULO,
+            width = DEFAULT_IMSI_ESN_DIGITS
+        )),
+        None => imsi.push_str(&"0".repeat(DEFAULT_IMSI_ESN_DIGITS)),
+    }
+    imsi
+}
 
 const MICROS_PER_MILLI: u64 = 1_000;
 const ACCESS_MEASUREMENT_POLL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1558,12 +1578,12 @@ impl Bsc {
             return None;
         };
         let Some(imsi_s) = imsi_s_to_digits_checked(s1, s2) else {
-            warn!(
-                "BSC: cannot derive IMSI — IMSI_S digit conversion failed \
-                 (s1=0x{:06X}, s2=0x{:03X})",
+            let imsi = default_imsi(event.esn);
+            debug!(
+                "BSC: IMSI_S does not decode (s1=0x{:06X}, s2=0x{:03X}), using the default IMSI {imsi}",
                 s1, s2,
             );
-            return None;
+            return Some(imsi);
         };
 
         let cell_params = self.config.bts.params(event.cell);

@@ -520,33 +520,15 @@ impl Bsc {
     }
 
     pub(crate) fn forward_access_otasp_to_msc(&self, fwd_address: &MsAddress, raw_fields: &[u8]) {
-        // C.S0016-D §3.1: default IMSI for an unprogrammed NAM is 15 BCD
-        // digits with the last 4 = ESN mod 10000, other digits zero.
-        const DEFAULT_IMSI_DIGITS: usize = 15;
-        const DEFAULT_IMSI_ESN_DIGITS: usize = 4;
-        const DEFAULT_IMSI_ESN_MODULO: u32 = 10_000;
-        fn default_imsi_for_esn(esn: u32) -> String {
-            let prefix_zeros = DEFAULT_IMSI_DIGITS - DEFAULT_IMSI_ESN_DIGITS;
-            let mut s = "0".repeat(prefix_zeros);
-            s.push_str(&format!(
-                "{:0width$}",
-                esn % DEFAULT_IMSI_ESN_MODULO,
-                width = DEFAULT_IMSI_ESN_DIGITS
-            ));
-            s
-        }
         let mobile = self
             .mobiles
             .iter()
             .find(|ms| ms.fwd_address == *fwd_address);
         let imsi = mobile.and_then(|ms| ms.imsi.as_ref()).cloned();
         let esn = mobile.and_then(|ms| ms.esn);
-        let mobile_identity_imsi = imsi.map(cdma_ios::MobileIdentity::Imsi).unwrap_or_else(|| {
-            let synthetic = esn
-                .map(default_imsi_for_esn)
-                .unwrap_or_else(|| "0".repeat(DEFAULT_IMSI_DIGITS));
-            cdma_ios::MobileIdentity::Imsi(synthetic)
-        });
+        let mobile_identity_imsi = cdma_ios::MobileIdentity::Imsi(
+            imsi.unwrap_or_else(|| super::mobiles::default_imsi(esn)),
+        );
         let transfer = cdma_ios::AddsTransferMessage {
             mobile_identity_imsi,
             adds_user_part: cdma_ios::AddsUserPart {

@@ -7836,6 +7836,79 @@ async fn registration_relays_the_msc_accept() {
 }
 
 #[tokio::test]
+async fn undecodable_imsi_registers_with_the_default_imsi() {
+    const REGISTRATION_ORDER: u8 = 0b011011;
+    const UNPROGRAMMED_ESN: u32 = 0x4CDC_1D09;
+    const UNPROGRAMMED_IMSI_M_S1: u32 = 0x00FF_FC9E;
+    const UNPROGRAMMED_IMSI_M_S2: u16 = 0x01BC;
+    const DEFAULT_IMSI: &str = "000000000003769";
+
+    let bts_client = test_capturing_bts_client(
+        Arc::new(Mutex::new(WalshAllocator::new())),
+        Arc::new(ChannelRegistry::new()),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let (mut bsc, msc_endpoint) = msc_registration_bsc(&bts_client);
+    let mut event = registration_event();
+    event.esn = Some(UNPROGRAMMED_ESN);
+    event.imsi_m_s1 = Some(UNPROGRAMMED_IMSI_M_S1);
+    event.imsi_m_s2 = Some(UNPROGRAMMED_IMSI_M_S2);
+    event.imsi_mcc = None;
+    event.imsi_11_12 = None;
+    bsc.inject_access_event(event).await;
+
+    let outbound = tokio::time::timeout(Duration::from_secs(1), msc_endpoint.recv_from_bsc())
+        .await
+        .expect("Location Updating Request should be sent")
+        .expect("A1 endpoint should receive it");
+    let lur =
+        cdma_ios::CompleteLayer3InformationMessage::decode(&outbound.decode().unwrap().payload)
+            .unwrap()
+            .layer3_information
+            .decode_location_updating_request()
+            .unwrap();
+    assert_eq!(
+        lur.mobile_identity_imsi,
+        cdma_ios::MobileIdentity::Imsi(DEFAULT_IMSI.to_string())
+    );
+    assert_eq!(
+        lur.mobile_identity_esn,
+        Some(cdma_ios::MobileIdentity::Esn(UNPROGRAMMED_ESN))
+    );
+    assert_eq!(bsc.mobiles[0].imsi.as_deref(), Some(DEFAULT_IMSI));
+    assert_eq!(bsc.mobiles[0].fwd_address, MsAddress::Esn(UNPROGRAMMED_ESN));
+
+    let accept = cdma_ios::LocationUpdatingAcceptMessage {
+        location_area_identification: None,
+    };
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::LocationUpdatingAccept,
+            accept.encode().unwrap(),
+        ),
+        outbound.call_id(),
+    ))
+    .await;
+    assert!(
+        pch_orders(&bts_client)
+            .iter()
+            .any(|(order, ordq)| *order == REGISTRATION_ORDER && *ordq == 0),
+        "Registration Accepted Order follows the MSC accept"
+    );
+    assert!(
+        bts_client.pch_messages.lock().iter().all(|message| {
+            message.mobile_identities
+                == [cdma_abis::control::typed::MobileIdentity::Esn(
+                    UNPROGRAMMED_ESN,
+                )]
+        }),
+        "every directed message is addressed by ESN"
+    );
+    assert_eq!(bsc.mobiles[0].state, MsState::Registered);
+}
+
+#[tokio::test]
 async fn clear_before_assignment_ends_the_mobiles_access_attempt() {
     const INTERCEPT_ORDER: u8 = 0b001001;
     const RELEASE_ORDER: u8 = 0b010101;
