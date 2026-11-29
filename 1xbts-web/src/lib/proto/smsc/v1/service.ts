@@ -49,7 +49,11 @@ export interface SmsSubmission {
    * emits these bytes verbatim as the bearer-data User Data sub-parameter
    * and ignores `text`. Used to carry WAP Push PDUs end to end.
    */
-  rawUserData?: Uint8Array | undefined;
+  rawUserData?:
+    | Uint8Array
+    | undefined;
+  /** Inbound interconnect messages must not be routed back out, or they loop. */
+  fromInterconnect: boolean;
 }
 
 /** One delivery attempt for an SMS submission. */
@@ -98,6 +102,7 @@ export interface CreateSmsSubmissionRequest {
    * carrying an MMS M-Notification.ind PDU). When set, `text` is ignored.
    */
   rawUserData?: Uint8Array | undefined;
+  fromInterconnect: boolean;
 }
 
 /** Created SMS submission. */
@@ -190,6 +195,118 @@ export interface UpdateDestinationSubscriberRequest {
   destinationSubscriberId: string;
 }
 
+export interface SubmitMoRequest {
+  originatingNumber: string;
+  destinationNumber: string;
+  text: string;
+  originatingSubscriberId?:
+    | string
+    | undefined;
+  /** C.S0015-B teleservice ID. Defaults to 0x1002 (WMT) when absent. */
+  teleserviceId?: number | undefined;
+  rawUserData?: Uint8Array | undefined;
+  fingerprint?: MoSmsFingerprint | undefined;
+}
+
+export interface SubmitMoResponse {
+  smsId: string;
+  /** False for a duplicate submission. */
+  accepted: boolean;
+}
+
+export interface SubmitMtRequest {
+  originatingNumber: string;
+  number?: string | undefined;
+  esn?: number | undefined;
+  imsi?: string | undefined;
+  text: string;
+  teleserviceId?: number | undefined;
+  rawUserData?: Uint8Array | undefined;
+  destinationSubscriberId?:
+    | string
+    | undefined;
+  /** Overrides registration routing when its binding has not yet been persisted. */
+  servingNode?: string | undefined;
+}
+
+export interface SubmitMtResponse {
+  smsId: string;
+}
+
+export interface DeliveryTarget {
+  imsi?: string | undefined;
+  esn?: number | undefined;
+  servingNode?: string | undefined;
+}
+
+export interface DeliveryCommand {
+  smsId: string;
+  target: DeliveryTarget | undefined;
+  originatingNumber: string;
+  text: string;
+  teleserviceId?: number | undefined;
+  rawUserData?:
+    | Uint8Array
+    | undefined;
+  /** Outcomes are accepted only while this attempt is current. */
+  attemptId: string;
+}
+
+export interface DeliveryOutcome {
+  smsId: string;
+  result: DeliveryOutcome_Result;
+  detail?:
+    | string
+    | undefined;
+  /** Must match the delivery command's attempt_id. */
+  attemptId: string;
+}
+
+export enum DeliveryOutcome_Result {
+  RESULT_UNSPECIFIED = 0,
+  RESULT_DELIVERED = 1,
+  RESULT_NOT_REACHABLE = 2,
+  RESULT_FAILED = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function deliveryOutcome_ResultFromJSON(object: any): DeliveryOutcome_Result {
+  switch (object) {
+    case 0:
+    case "RESULT_UNSPECIFIED":
+      return DeliveryOutcome_Result.RESULT_UNSPECIFIED;
+    case 1:
+    case "RESULT_DELIVERED":
+      return DeliveryOutcome_Result.RESULT_DELIVERED;
+    case 2:
+    case "RESULT_NOT_REACHABLE":
+      return DeliveryOutcome_Result.RESULT_NOT_REACHABLE;
+    case 3:
+    case "RESULT_FAILED":
+      return DeliveryOutcome_Result.RESULT_FAILED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return DeliveryOutcome_Result.UNRECOGNIZED;
+  }
+}
+
+export function deliveryOutcome_ResultToJSON(object: DeliveryOutcome_Result): string {
+  switch (object) {
+    case DeliveryOutcome_Result.RESULT_UNSPECIFIED:
+      return "RESULT_UNSPECIFIED";
+    case DeliveryOutcome_Result.RESULT_DELIVERED:
+      return "RESULT_DELIVERED";
+    case DeliveryOutcome_Result.RESULT_NOT_REACHABLE:
+      return "RESULT_NOT_REACHABLE";
+    case DeliveryOutcome_Result.RESULT_FAILED:
+      return "RESULT_FAILED";
+    case DeliveryOutcome_Result.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 function createBaseSmsSubmission(): SmsSubmission {
   return {
     smsId: "",
@@ -206,6 +323,7 @@ function createBaseSmsSubmission(): SmsSubmission {
     destinationImsi: undefined,
     teleserviceId: undefined,
     rawUserData: undefined,
+    fromInterconnect: false,
   };
 }
 
@@ -252,6 +370,9 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
     }
     if (message.rawUserData !== undefined) {
       writer.uint32(114).bytes(message.rawUserData);
+    }
+    if (message.fromInterconnect !== false) {
+      writer.uint32(120).bool(message.fromInterconnect);
     }
     return writer;
   },
@@ -375,6 +496,14 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
           message.rawUserData = reader.bytes();
           continue;
         }
+        case 15: {
+          if (tag !== 120) {
+            break;
+          }
+
+          message.fromInterconnect = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -448,6 +577,11 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
         : isSet(object.raw_user_data)
         ? bytesFromBase64(object.raw_user_data)
         : undefined,
+      fromInterconnect: isSet(object.fromInterconnect)
+        ? globalThis.Boolean(object.fromInterconnect)
+        : isSet(object.from_interconnect)
+        ? globalThis.Boolean(object.from_interconnect)
+        : false,
     };
   },
 
@@ -495,6 +629,9 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
     if (message.rawUserData !== undefined) {
       obj.rawUserData = base64FromBytes(message.rawUserData);
     }
+    if (message.fromInterconnect !== false) {
+      obj.fromInterconnect = message.fromInterconnect;
+    }
     return obj;
   },
 
@@ -517,6 +654,7 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
     message.destinationImsi = object.destinationImsi ?? undefined;
     message.teleserviceId = object.teleserviceId ?? undefined;
     message.rawUserData = object.rawUserData ?? undefined;
+    message.fromInterconnect = object.fromInterconnect ?? false;
     return message;
   },
 };
@@ -887,6 +1025,7 @@ function createBaseCreateSmsSubmissionRequest(): CreateSmsSubmissionRequest {
     destinationImsi: undefined,
     teleserviceId: undefined,
     rawUserData: undefined,
+    fromInterconnect: false,
   };
 }
 
@@ -918,6 +1057,9 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
     }
     if (message.rawUserData !== undefined) {
       writer.uint32(74).bytes(message.rawUserData);
+    }
+    if (message.fromInterconnect !== false) {
+      writer.uint32(80).bool(message.fromInterconnect);
     }
     return writer;
   },
@@ -1001,6 +1143,14 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
           message.rawUserData = reader.bytes();
           continue;
         }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.fromInterconnect = reader.bool();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1053,6 +1203,11 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
         : isSet(object.raw_user_data)
         ? bytesFromBase64(object.raw_user_data)
         : undefined,
+      fromInterconnect: isSet(object.fromInterconnect)
+        ? globalThis.Boolean(object.fromInterconnect)
+        : isSet(object.from_interconnect)
+        ? globalThis.Boolean(object.from_interconnect)
+        : false,
     };
   },
 
@@ -1085,6 +1240,9 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
     if (message.rawUserData !== undefined) {
       obj.rawUserData = base64FromBytes(message.rawUserData);
     }
+    if (message.fromInterconnect !== false) {
+      obj.fromInterconnect = message.fromInterconnect;
+    }
     return obj;
   },
 
@@ -1102,6 +1260,7 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
     message.destinationImsi = object.destinationImsi ?? undefined;
     message.teleserviceId = object.teleserviceId ?? undefined;
     message.rawUserData = object.rawUserData ?? undefined;
+    message.fromInterconnect = object.fromInterconnect ?? false;
     return message;
   },
 };
@@ -2361,6 +2520,952 @@ export const UpdateDestinationSubscriberRequest: MessageFns<UpdateDestinationSub
   },
 };
 
+function createBaseSubmitMoRequest(): SubmitMoRequest {
+  return {
+    originatingNumber: "",
+    destinationNumber: "",
+    text: "",
+    originatingSubscriberId: undefined,
+    teleserviceId: undefined,
+    rawUserData: undefined,
+    fingerprint: undefined,
+  };
+}
+
+export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
+  encode(message: SubmitMoRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.originatingNumber !== "") {
+      writer.uint32(10).string(message.originatingNumber);
+    }
+    if (message.destinationNumber !== "") {
+      writer.uint32(18).string(message.destinationNumber);
+    }
+    if (message.text !== "") {
+      writer.uint32(26).string(message.text);
+    }
+    if (message.originatingSubscriberId !== undefined) {
+      writer.uint32(34).string(message.originatingSubscriberId);
+    }
+    if (message.teleserviceId !== undefined) {
+      writer.uint32(40).uint32(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      writer.uint32(50).bytes(message.rawUserData);
+    }
+    if (message.fingerprint !== undefined) {
+      MoSmsFingerprint.encode(message.fingerprint, writer.uint32(58).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SubmitMoRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSubmitMoRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.originatingNumber = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.destinationNumber = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.originatingSubscriberId = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.teleserviceId = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.rawUserData = reader.bytes();
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.fingerprint = MoSmsFingerprint.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SubmitMoRequest {
+    return {
+      originatingNumber: isSet(object.originatingNumber)
+        ? globalThis.String(object.originatingNumber)
+        : isSet(object.originating_number)
+        ? globalThis.String(object.originating_number)
+        : "",
+      destinationNumber: isSet(object.destinationNumber)
+        ? globalThis.String(object.destinationNumber)
+        : isSet(object.destination_number)
+        ? globalThis.String(object.destination_number)
+        : "",
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      originatingSubscriberId: isSet(object.originatingSubscriberId)
+        ? globalThis.String(object.originatingSubscriberId)
+        : isSet(object.originating_subscriber_id)
+        ? globalThis.String(object.originating_subscriber_id)
+        : undefined,
+      teleserviceId: isSet(object.teleserviceId)
+        ? globalThis.Number(object.teleserviceId)
+        : isSet(object.teleservice_id)
+        ? globalThis.Number(object.teleservice_id)
+        : undefined,
+      rawUserData: isSet(object.rawUserData)
+        ? bytesFromBase64(object.rawUserData)
+        : isSet(object.raw_user_data)
+        ? bytesFromBase64(object.raw_user_data)
+        : undefined,
+      fingerprint: isSet(object.fingerprint) ? MoSmsFingerprint.fromJSON(object.fingerprint) : undefined,
+    };
+  },
+
+  toJSON(message: SubmitMoRequest): unknown {
+    const obj: any = {};
+    if (message.originatingNumber !== "") {
+      obj.originatingNumber = message.originatingNumber;
+    }
+    if (message.destinationNumber !== "") {
+      obj.destinationNumber = message.destinationNumber;
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.originatingSubscriberId !== undefined) {
+      obj.originatingSubscriberId = message.originatingSubscriberId;
+    }
+    if (message.teleserviceId !== undefined) {
+      obj.teleserviceId = Math.round(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      obj.rawUserData = base64FromBytes(message.rawUserData);
+    }
+    if (message.fingerprint !== undefined) {
+      obj.fingerprint = MoSmsFingerprint.toJSON(message.fingerprint);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SubmitMoRequest>): SubmitMoRequest {
+    return SubmitMoRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SubmitMoRequest>): SubmitMoRequest {
+    const message = createBaseSubmitMoRequest();
+    message.originatingNumber = object.originatingNumber ?? "";
+    message.destinationNumber = object.destinationNumber ?? "";
+    message.text = object.text ?? "";
+    message.originatingSubscriberId = object.originatingSubscriberId ?? undefined;
+    message.teleserviceId = object.teleserviceId ?? undefined;
+    message.rawUserData = object.rawUserData ?? undefined;
+    message.fingerprint = (object.fingerprint !== undefined && object.fingerprint !== null)
+      ? MoSmsFingerprint.fromPartial(object.fingerprint)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseSubmitMoResponse(): SubmitMoResponse {
+  return { smsId: "", accepted: false };
+}
+
+export const SubmitMoResponse: MessageFns<SubmitMoResponse> = {
+  encode(message: SubmitMoResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.smsId !== "") {
+      writer.uint32(10).string(message.smsId);
+    }
+    if (message.accepted !== false) {
+      writer.uint32(16).bool(message.accepted);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SubmitMoResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSubmitMoResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.smsId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.accepted = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SubmitMoResponse {
+    return {
+      smsId: isSet(object.smsId)
+        ? globalThis.String(object.smsId)
+        : isSet(object.sms_id)
+        ? globalThis.String(object.sms_id)
+        : "",
+      accepted: isSet(object.accepted) ? globalThis.Boolean(object.accepted) : false,
+    };
+  },
+
+  toJSON(message: SubmitMoResponse): unknown {
+    const obj: any = {};
+    if (message.smsId !== "") {
+      obj.smsId = message.smsId;
+    }
+    if (message.accepted !== false) {
+      obj.accepted = message.accepted;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SubmitMoResponse>): SubmitMoResponse {
+    return SubmitMoResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SubmitMoResponse>): SubmitMoResponse {
+    const message = createBaseSubmitMoResponse();
+    message.smsId = object.smsId ?? "";
+    message.accepted = object.accepted ?? false;
+    return message;
+  },
+};
+
+function createBaseSubmitMtRequest(): SubmitMtRequest {
+  return {
+    originatingNumber: "",
+    number: undefined,
+    esn: undefined,
+    imsi: undefined,
+    text: "",
+    teleserviceId: undefined,
+    rawUserData: undefined,
+    destinationSubscriberId: undefined,
+    servingNode: undefined,
+  };
+}
+
+export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
+  encode(message: SubmitMtRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.originatingNumber !== "") {
+      writer.uint32(10).string(message.originatingNumber);
+    }
+    if (message.number !== undefined) {
+      writer.uint32(18).string(message.number);
+    }
+    if (message.esn !== undefined) {
+      writer.uint32(24).uint64(message.esn);
+    }
+    if (message.imsi !== undefined) {
+      writer.uint32(34).string(message.imsi);
+    }
+    if (message.text !== "") {
+      writer.uint32(42).string(message.text);
+    }
+    if (message.teleserviceId !== undefined) {
+      writer.uint32(48).uint32(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      writer.uint32(58).bytes(message.rawUserData);
+    }
+    if (message.destinationSubscriberId !== undefined) {
+      writer.uint32(66).string(message.destinationSubscriberId);
+    }
+    if (message.servingNode !== undefined) {
+      writer.uint32(74).string(message.servingNode);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SubmitMtRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSubmitMtRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.originatingNumber = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.number = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.esn = longToNumber(reader.uint64());
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.imsi = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.teleserviceId = reader.uint32();
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.rawUserData = reader.bytes();
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.destinationSubscriberId = reader.string();
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.servingNode = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SubmitMtRequest {
+    return {
+      originatingNumber: isSet(object.originatingNumber)
+        ? globalThis.String(object.originatingNumber)
+        : isSet(object.originating_number)
+        ? globalThis.String(object.originating_number)
+        : "",
+      number: isSet(object.number) ? globalThis.String(object.number) : undefined,
+      esn: isSet(object.esn) ? globalThis.Number(object.esn) : undefined,
+      imsi: isSet(object.imsi) ? globalThis.String(object.imsi) : undefined,
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      teleserviceId: isSet(object.teleserviceId)
+        ? globalThis.Number(object.teleserviceId)
+        : isSet(object.teleservice_id)
+        ? globalThis.Number(object.teleservice_id)
+        : undefined,
+      rawUserData: isSet(object.rawUserData)
+        ? bytesFromBase64(object.rawUserData)
+        : isSet(object.raw_user_data)
+        ? bytesFromBase64(object.raw_user_data)
+        : undefined,
+      destinationSubscriberId: isSet(object.destinationSubscriberId)
+        ? globalThis.String(object.destinationSubscriberId)
+        : isSet(object.destination_subscriber_id)
+        ? globalThis.String(object.destination_subscriber_id)
+        : undefined,
+      servingNode: isSet(object.servingNode)
+        ? globalThis.String(object.servingNode)
+        : isSet(object.serving_node)
+        ? globalThis.String(object.serving_node)
+        : undefined,
+    };
+  },
+
+  toJSON(message: SubmitMtRequest): unknown {
+    const obj: any = {};
+    if (message.originatingNumber !== "") {
+      obj.originatingNumber = message.originatingNumber;
+    }
+    if (message.number !== undefined) {
+      obj.number = message.number;
+    }
+    if (message.esn !== undefined) {
+      obj.esn = Math.round(message.esn);
+    }
+    if (message.imsi !== undefined) {
+      obj.imsi = message.imsi;
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.teleserviceId !== undefined) {
+      obj.teleserviceId = Math.round(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      obj.rawUserData = base64FromBytes(message.rawUserData);
+    }
+    if (message.destinationSubscriberId !== undefined) {
+      obj.destinationSubscriberId = message.destinationSubscriberId;
+    }
+    if (message.servingNode !== undefined) {
+      obj.servingNode = message.servingNode;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SubmitMtRequest>): SubmitMtRequest {
+    return SubmitMtRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SubmitMtRequest>): SubmitMtRequest {
+    const message = createBaseSubmitMtRequest();
+    message.originatingNumber = object.originatingNumber ?? "";
+    message.number = object.number ?? undefined;
+    message.esn = object.esn ?? undefined;
+    message.imsi = object.imsi ?? undefined;
+    message.text = object.text ?? "";
+    message.teleserviceId = object.teleserviceId ?? undefined;
+    message.rawUserData = object.rawUserData ?? undefined;
+    message.destinationSubscriberId = object.destinationSubscriberId ?? undefined;
+    message.servingNode = object.servingNode ?? undefined;
+    return message;
+  },
+};
+
+function createBaseSubmitMtResponse(): SubmitMtResponse {
+  return { smsId: "" };
+}
+
+export const SubmitMtResponse: MessageFns<SubmitMtResponse> = {
+  encode(message: SubmitMtResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.smsId !== "") {
+      writer.uint32(10).string(message.smsId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SubmitMtResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSubmitMtResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.smsId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SubmitMtResponse {
+    return {
+      smsId: isSet(object.smsId)
+        ? globalThis.String(object.smsId)
+        : isSet(object.sms_id)
+        ? globalThis.String(object.sms_id)
+        : "",
+    };
+  },
+
+  toJSON(message: SubmitMtResponse): unknown {
+    const obj: any = {};
+    if (message.smsId !== "") {
+      obj.smsId = message.smsId;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SubmitMtResponse>): SubmitMtResponse {
+    return SubmitMtResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SubmitMtResponse>): SubmitMtResponse {
+    const message = createBaseSubmitMtResponse();
+    message.smsId = object.smsId ?? "";
+    return message;
+  },
+};
+
+function createBaseDeliveryTarget(): DeliveryTarget {
+  return { imsi: undefined, esn: undefined, servingNode: undefined };
+}
+
+export const DeliveryTarget: MessageFns<DeliveryTarget> = {
+  encode(message: DeliveryTarget, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.imsi !== undefined) {
+      writer.uint32(10).string(message.imsi);
+    }
+    if (message.esn !== undefined) {
+      writer.uint32(16).uint64(message.esn);
+    }
+    if (message.servingNode !== undefined) {
+      writer.uint32(26).string(message.servingNode);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): DeliveryTarget {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseDeliveryTarget();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.imsi = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.esn = longToNumber(reader.uint64());
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.servingNode = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): DeliveryTarget {
+    return {
+      imsi: isSet(object.imsi) ? globalThis.String(object.imsi) : undefined,
+      esn: isSet(object.esn) ? globalThis.Number(object.esn) : undefined,
+      servingNode: isSet(object.servingNode)
+        ? globalThis.String(object.servingNode)
+        : isSet(object.serving_node)
+        ? globalThis.String(object.serving_node)
+        : undefined,
+    };
+  },
+
+  toJSON(message: DeliveryTarget): unknown {
+    const obj: any = {};
+    if (message.imsi !== undefined) {
+      obj.imsi = message.imsi;
+    }
+    if (message.esn !== undefined) {
+      obj.esn = Math.round(message.esn);
+    }
+    if (message.servingNode !== undefined) {
+      obj.servingNode = message.servingNode;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<DeliveryTarget>): DeliveryTarget {
+    return DeliveryTarget.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<DeliveryTarget>): DeliveryTarget {
+    const message = createBaseDeliveryTarget();
+    message.imsi = object.imsi ?? undefined;
+    message.esn = object.esn ?? undefined;
+    message.servingNode = object.servingNode ?? undefined;
+    return message;
+  },
+};
+
+function createBaseDeliveryCommand(): DeliveryCommand {
+  return {
+    smsId: "",
+    target: undefined,
+    originatingNumber: "",
+    text: "",
+    teleserviceId: undefined,
+    rawUserData: undefined,
+    attemptId: "",
+  };
+}
+
+export const DeliveryCommand: MessageFns<DeliveryCommand> = {
+  encode(message: DeliveryCommand, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.smsId !== "") {
+      writer.uint32(10).string(message.smsId);
+    }
+    if (message.target !== undefined) {
+      DeliveryTarget.encode(message.target, writer.uint32(18).fork()).join();
+    }
+    if (message.originatingNumber !== "") {
+      writer.uint32(26).string(message.originatingNumber);
+    }
+    if (message.text !== "") {
+      writer.uint32(34).string(message.text);
+    }
+    if (message.teleserviceId !== undefined) {
+      writer.uint32(40).uint32(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      writer.uint32(50).bytes(message.rawUserData);
+    }
+    if (message.attemptId !== "") {
+      writer.uint32(58).string(message.attemptId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): DeliveryCommand {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseDeliveryCommand();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.smsId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.target = DeliveryTarget.decode(reader, reader.uint32());
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.originatingNumber = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.teleserviceId = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.rawUserData = reader.bytes();
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.attemptId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): DeliveryCommand {
+    return {
+      smsId: isSet(object.smsId)
+        ? globalThis.String(object.smsId)
+        : isSet(object.sms_id)
+        ? globalThis.String(object.sms_id)
+        : "",
+      target: isSet(object.target) ? DeliveryTarget.fromJSON(object.target) : undefined,
+      originatingNumber: isSet(object.originatingNumber)
+        ? globalThis.String(object.originatingNumber)
+        : isSet(object.originating_number)
+        ? globalThis.String(object.originating_number)
+        : "",
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      teleserviceId: isSet(object.teleserviceId)
+        ? globalThis.Number(object.teleserviceId)
+        : isSet(object.teleservice_id)
+        ? globalThis.Number(object.teleservice_id)
+        : undefined,
+      rawUserData: isSet(object.rawUserData)
+        ? bytesFromBase64(object.rawUserData)
+        : isSet(object.raw_user_data)
+        ? bytesFromBase64(object.raw_user_data)
+        : undefined,
+      attemptId: isSet(object.attemptId)
+        ? globalThis.String(object.attemptId)
+        : isSet(object.attempt_id)
+        ? globalThis.String(object.attempt_id)
+        : "",
+    };
+  },
+
+  toJSON(message: DeliveryCommand): unknown {
+    const obj: any = {};
+    if (message.smsId !== "") {
+      obj.smsId = message.smsId;
+    }
+    if (message.target !== undefined) {
+      obj.target = DeliveryTarget.toJSON(message.target);
+    }
+    if (message.originatingNumber !== "") {
+      obj.originatingNumber = message.originatingNumber;
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.teleserviceId !== undefined) {
+      obj.teleserviceId = Math.round(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      obj.rawUserData = base64FromBytes(message.rawUserData);
+    }
+    if (message.attemptId !== "") {
+      obj.attemptId = message.attemptId;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<DeliveryCommand>): DeliveryCommand {
+    return DeliveryCommand.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<DeliveryCommand>): DeliveryCommand {
+    const message = createBaseDeliveryCommand();
+    message.smsId = object.smsId ?? "";
+    message.target = (object.target !== undefined && object.target !== null)
+      ? DeliveryTarget.fromPartial(object.target)
+      : undefined;
+    message.originatingNumber = object.originatingNumber ?? "";
+    message.text = object.text ?? "";
+    message.teleserviceId = object.teleserviceId ?? undefined;
+    message.rawUserData = object.rawUserData ?? undefined;
+    message.attemptId = object.attemptId ?? "";
+    return message;
+  },
+};
+
+function createBaseDeliveryOutcome(): DeliveryOutcome {
+  return { smsId: "", result: 0, detail: undefined, attemptId: "" };
+}
+
+export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
+  encode(message: DeliveryOutcome, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.smsId !== "") {
+      writer.uint32(10).string(message.smsId);
+    }
+    if (message.result !== 0) {
+      writer.uint32(16).int32(message.result);
+    }
+    if (message.detail !== undefined) {
+      writer.uint32(26).string(message.detail);
+    }
+    if (message.attemptId !== "") {
+      writer.uint32(34).string(message.attemptId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): DeliveryOutcome {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseDeliveryOutcome();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.smsId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.result = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.detail = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.attemptId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): DeliveryOutcome {
+    return {
+      smsId: isSet(object.smsId)
+        ? globalThis.String(object.smsId)
+        : isSet(object.sms_id)
+        ? globalThis.String(object.sms_id)
+        : "",
+      result: isSet(object.result) ? deliveryOutcome_ResultFromJSON(object.result) : 0,
+      detail: isSet(object.detail) ? globalThis.String(object.detail) : undefined,
+      attemptId: isSet(object.attemptId)
+        ? globalThis.String(object.attemptId)
+        : isSet(object.attempt_id)
+        ? globalThis.String(object.attempt_id)
+        : "",
+    };
+  },
+
+  toJSON(message: DeliveryOutcome): unknown {
+    const obj: any = {};
+    if (message.smsId !== "") {
+      obj.smsId = message.smsId;
+    }
+    if (message.result !== 0) {
+      obj.result = deliveryOutcome_ResultToJSON(message.result);
+    }
+    if (message.detail !== undefined) {
+      obj.detail = message.detail;
+    }
+    if (message.attemptId !== "") {
+      obj.attemptId = message.attemptId;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<DeliveryOutcome>): DeliveryOutcome {
+    return DeliveryOutcome.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<DeliveryOutcome>): DeliveryOutcome {
+    const message = createBaseDeliveryOutcome();
+    message.smsId = object.smsId ?? "";
+    message.result = object.result ?? 0;
+    message.detail = object.detail ?? undefined;
+    message.attemptId = object.attemptId ?? "";
+    return message;
+  },
+};
+
 /** SMSC service for storing SMS submissions and tracking delivery attempts. */
 export type SmscServiceDefinition = typeof SmscServiceDefinition;
 export const SmscServiceDefinition = {
@@ -2439,6 +3544,30 @@ export const SmscServiceDefinition = {
       responseStream: false,
       options: {},
     },
+    submitMo: {
+      name: "SubmitMo",
+      requestType: SubmitMoRequest as typeof SubmitMoRequest,
+      requestStream: false,
+      responseType: SubmitMoResponse as typeof SubmitMoResponse,
+      responseStream: false,
+      options: {},
+    },
+    submitMt: {
+      name: "SubmitMt",
+      requestType: SubmitMtRequest as typeof SubmitMtRequest,
+      requestStream: false,
+      responseType: SubmitMtResponse as typeof SubmitMtResponse,
+      responseStream: false,
+      options: {},
+    },
+    deliveryStream: {
+      name: "DeliveryStream",
+      requestType: DeliveryOutcome as typeof DeliveryOutcome,
+      requestStream: true,
+      responseType: DeliveryCommand as typeof DeliveryCommand,
+      responseStream: true,
+      options: {},
+    },
   },
 } as const;
 
@@ -2483,6 +3612,12 @@ export interface SmscServiceImplementation<CallContextExt = {}> {
     request: UpdateDestinationSubscriberRequest,
     context: CallContext & CallContextExt,
   ): Promise<DeepPartial<Empty>>;
+  submitMo(request: SubmitMoRequest, context: CallContext & CallContextExt): Promise<DeepPartial<SubmitMoResponse>>;
+  submitMt(request: SubmitMtRequest, context: CallContext & CallContextExt): Promise<DeepPartial<SubmitMtResponse>>;
+  deliveryStream(
+    request: AsyncIterable<DeliveryOutcome>,
+    context: CallContext & CallContextExt,
+  ): ServerStreamingMethodResult<DeepPartial<DeliveryCommand>>;
 }
 
 export interface SmscServiceClient<CallOptionsExt = {}> {
@@ -2526,6 +3661,12 @@ export interface SmscServiceClient<CallOptionsExt = {}> {
     request: DeepPartial<UpdateDestinationSubscriberRequest>,
     options?: CallOptions & CallOptionsExt,
   ): Promise<Empty>;
+  submitMo(request: DeepPartial<SubmitMoRequest>, options?: CallOptions & CallOptionsExt): Promise<SubmitMoResponse>;
+  submitMt(request: DeepPartial<SubmitMtRequest>, options?: CallOptions & CallOptionsExt): Promise<SubmitMtResponse>;
+  deliveryStream(
+    request: AsyncIterable<DeepPartial<DeliveryOutcome>>,
+    options?: CallOptions & CallOptionsExt,
+  ): AsyncIterable<DeliveryCommand>;
 }
 
 function bytesFromBase64(b64: string): Uint8Array {
@@ -2597,6 +3738,8 @@ function longToNumber(int64: { toString(): string }): number {
 function isSet(value: any): boolean {
   return value !== null && value !== undefined;
 }
+
+export type ServerStreamingMethodResult<Response> = { [Symbol.asyncIterator](): AsyncIterator<Response, void> };
 
 export interface MessageFns<T> {
   encode(message: T, writer?: BinaryWriter): BinaryWriter;

@@ -11,6 +11,47 @@ import { Empty } from "../../google/protobuf/empty";
 
 export const protobufPackage = "bsc.v1";
 
+export enum HandoffDirectionKind {
+  HANDOFF_DIRECTION_KIND_UNSPECIFIED = 0,
+  /** HANDOFF_DIRECTION_KIND_EXTENDED - Extended Handoff Direction Message (C.S0005-E 3.7.3.3.2.17). */
+  HANDOFF_DIRECTION_KIND_EXTENDED = 1,
+  /** HANDOFF_DIRECTION_KIND_UNIVERSAL - Universal Handoff Direction Message (C.S0005-E 3.7.3.3.2.36). */
+  HANDOFF_DIRECTION_KIND_UNIVERSAL = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function handoffDirectionKindFromJSON(object: any): HandoffDirectionKind {
+  switch (object) {
+    case 0:
+    case "HANDOFF_DIRECTION_KIND_UNSPECIFIED":
+      return HandoffDirectionKind.HANDOFF_DIRECTION_KIND_UNSPECIFIED;
+    case 1:
+    case "HANDOFF_DIRECTION_KIND_EXTENDED":
+      return HandoffDirectionKind.HANDOFF_DIRECTION_KIND_EXTENDED;
+    case 2:
+    case "HANDOFF_DIRECTION_KIND_UNIVERSAL":
+      return HandoffDirectionKind.HANDOFF_DIRECTION_KIND_UNIVERSAL;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return HandoffDirectionKind.UNRECOGNIZED;
+  }
+}
+
+export function handoffDirectionKindToJSON(object: HandoffDirectionKind): string {
+  switch (object) {
+    case HandoffDirectionKind.HANDOFF_DIRECTION_KIND_UNSPECIFIED:
+      return "HANDOFF_DIRECTION_KIND_UNSPECIFIED";
+    case HandoffDirectionKind.HANDOFF_DIRECTION_KIND_EXTENDED:
+      return "HANDOFF_DIRECTION_KIND_EXTENDED";
+    case HandoffDirectionKind.HANDOFF_DIRECTION_KIND_UNIVERSAL:
+      return "HANDOFF_DIRECTION_KIND_UNIVERSAL";
+    case HandoffDirectionKind.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** How the EV-DO carrier shares RF with the 1x carrier. */
 export enum EvdoTxMode {
   EVDO_TX_MODE_UNSPECIFIED = 0,
@@ -55,6 +96,394 @@ export function evdoTxModeToJSON(object: EvdoTxMode): string {
     case EvdoTxMode.EVDO_TX_MODE_HRPD_ONLY:
       return "EVDO_TX_MODE_HRPD_ONLY";
     case EvdoTxMode.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+/** Where a cell's CDMA system time comes from. */
+export enum TimeSource {
+  TIME_SOURCE_UNSPECIFIED = 0,
+  /** TIME_SOURCE_HOST_CLOCK - Host UTC paired with the radio's device clock. */
+  TIME_SOURCE_HOST_CLOCK = 1,
+  /** TIME_SOURCE_GPS - A GPS receiver and its PPS. */
+  TIME_SOURCE_GPS = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function timeSourceFromJSON(object: any): TimeSource {
+  switch (object) {
+    case 0:
+    case "TIME_SOURCE_UNSPECIFIED":
+      return TimeSource.TIME_SOURCE_UNSPECIFIED;
+    case 1:
+    case "TIME_SOURCE_HOST_CLOCK":
+      return TimeSource.TIME_SOURCE_HOST_CLOCK;
+    case 2:
+    case "TIME_SOURCE_GPS":
+      return TimeSource.TIME_SOURCE_GPS;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return TimeSource.UNRECOGNIZED;
+  }
+}
+
+export function timeSourceToJSON(object: TimeSource): string {
+  switch (object) {
+    case TimeSource.TIME_SOURCE_UNSPECIFIED:
+      return "TIME_SOURCE_UNSPECIFIED";
+    case TimeSource.TIME_SOURCE_HOST_CLOCK:
+      return "TIME_SOURCE_HOST_CLOCK";
+    case TimeSource.TIME_SOURCE_GPS:
+      return "TIME_SOURCE_GPS";
+    case TimeSource.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum TimeLock {
+  TIME_LOCK_UNSPECIFIED = 0,
+  TIME_LOCK_LOCKED = 1,
+  /** TIME_LOCK_HOLDOVER - The source lost lock and the cell runs on the device oscillator. */
+  TIME_LOCK_HOLDOVER = 2,
+  TIME_LOCK_UNLOCKED = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function timeLockFromJSON(object: any): TimeLock {
+  switch (object) {
+    case 0:
+    case "TIME_LOCK_UNSPECIFIED":
+      return TimeLock.TIME_LOCK_UNSPECIFIED;
+    case 1:
+    case "TIME_LOCK_LOCKED":
+      return TimeLock.TIME_LOCK_LOCKED;
+    case 2:
+    case "TIME_LOCK_HOLDOVER":
+      return TimeLock.TIME_LOCK_HOLDOVER;
+    case 3:
+    case "TIME_LOCK_UNLOCKED":
+      return TimeLock.TIME_LOCK_UNLOCKED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return TimeLock.UNRECOGNIZED;
+  }
+}
+
+export function timeLockToJSON(object: TimeLock): string {
+  switch (object) {
+    case TimeLock.TIME_LOCK_UNSPECIFIED:
+      return "TIME_LOCK_UNSPECIFIED";
+    case TimeLock.TIME_LOCK_LOCKED:
+      return "TIME_LOCK_LOCKED";
+    case TimeLock.TIME_LOCK_HOLDOVER:
+      return "TIME_LOCK_HOLDOVER";
+    case TimeLock.TIME_LOCK_UNLOCKED:
+      return "TIME_LOCK_UNLOCKED";
+    case TimeLock.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum CellHistoryKind {
+  CELL_HISTORY_KIND_UNSPECIFIED = 0,
+  CELL_HISTORY_KIND_REGISTRATION = 1,
+  CELL_HISTORY_KIND_ORIGINATION = 2,
+  CELL_HISTORY_KIND_PAGE_RESPONSE = 3,
+  /** CELL_HISTORY_KIND_CALL - A call that ended on `cell`. */
+  CELL_HISTORY_KIND_CALL = 4,
+  UNRECOGNIZED = -1,
+}
+
+export function cellHistoryKindFromJSON(object: any): CellHistoryKind {
+  switch (object) {
+    case 0:
+    case "CELL_HISTORY_KIND_UNSPECIFIED":
+      return CellHistoryKind.CELL_HISTORY_KIND_UNSPECIFIED;
+    case 1:
+    case "CELL_HISTORY_KIND_REGISTRATION":
+      return CellHistoryKind.CELL_HISTORY_KIND_REGISTRATION;
+    case 2:
+    case "CELL_HISTORY_KIND_ORIGINATION":
+      return CellHistoryKind.CELL_HISTORY_KIND_ORIGINATION;
+    case 3:
+    case "CELL_HISTORY_KIND_PAGE_RESPONSE":
+      return CellHistoryKind.CELL_HISTORY_KIND_PAGE_RESPONSE;
+    case 4:
+    case "CELL_HISTORY_KIND_CALL":
+      return CellHistoryKind.CELL_HISTORY_KIND_CALL;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return CellHistoryKind.UNRECOGNIZED;
+  }
+}
+
+export function cellHistoryKindToJSON(object: CellHistoryKind): string {
+  switch (object) {
+    case CellHistoryKind.CELL_HISTORY_KIND_UNSPECIFIED:
+      return "CELL_HISTORY_KIND_UNSPECIFIED";
+    case CellHistoryKind.CELL_HISTORY_KIND_REGISTRATION:
+      return "CELL_HISTORY_KIND_REGISTRATION";
+    case CellHistoryKind.CELL_HISTORY_KIND_ORIGINATION:
+      return "CELL_HISTORY_KIND_ORIGINATION";
+    case CellHistoryKind.CELL_HISTORY_KIND_PAGE_RESPONSE:
+      return "CELL_HISTORY_KIND_PAGE_RESPONSE";
+    case CellHistoryKind.CELL_HISTORY_KIND_CALL:
+      return "CELL_HISTORY_KIND_CALL";
+    case CellHistoryKind.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+/**
+ * REG_TYPE (C.S0005-E Table 2.7.1.3.2.1-1). Variant numbers are the wire
+ * values, and 0 is a real one, so there is no separate unspecified variant.
+ */
+export enum RegistrationType {
+  REGISTRATION_TYPE_TIMER_BASED = 0,
+  REGISTRATION_TYPE_POWER_UP = 1,
+  REGISTRATION_TYPE_ZONE_BASED = 2,
+  REGISTRATION_TYPE_POWER_DOWN = 3,
+  REGISTRATION_TYPE_PARAMETER_CHANGE = 4,
+  REGISTRATION_TYPE_ORDERED = 5,
+  REGISTRATION_TYPE_DISTANCE_BASED = 6,
+  REGISTRATION_TYPE_USER_ZONE_BASED = 7,
+  REGISTRATION_TYPE_ENCRYPTION_RESYNC = 8,
+  REGISTRATION_TYPE_BCMC = 9,
+  UNRECOGNIZED = -1,
+}
+
+export function registrationTypeFromJSON(object: any): RegistrationType {
+  switch (object) {
+    case 0:
+    case "REGISTRATION_TYPE_TIMER_BASED":
+      return RegistrationType.REGISTRATION_TYPE_TIMER_BASED;
+    case 1:
+    case "REGISTRATION_TYPE_POWER_UP":
+      return RegistrationType.REGISTRATION_TYPE_POWER_UP;
+    case 2:
+    case "REGISTRATION_TYPE_ZONE_BASED":
+      return RegistrationType.REGISTRATION_TYPE_ZONE_BASED;
+    case 3:
+    case "REGISTRATION_TYPE_POWER_DOWN":
+      return RegistrationType.REGISTRATION_TYPE_POWER_DOWN;
+    case 4:
+    case "REGISTRATION_TYPE_PARAMETER_CHANGE":
+      return RegistrationType.REGISTRATION_TYPE_PARAMETER_CHANGE;
+    case 5:
+    case "REGISTRATION_TYPE_ORDERED":
+      return RegistrationType.REGISTRATION_TYPE_ORDERED;
+    case 6:
+    case "REGISTRATION_TYPE_DISTANCE_BASED":
+      return RegistrationType.REGISTRATION_TYPE_DISTANCE_BASED;
+    case 7:
+    case "REGISTRATION_TYPE_USER_ZONE_BASED":
+      return RegistrationType.REGISTRATION_TYPE_USER_ZONE_BASED;
+    case 8:
+    case "REGISTRATION_TYPE_ENCRYPTION_RESYNC":
+      return RegistrationType.REGISTRATION_TYPE_ENCRYPTION_RESYNC;
+    case 9:
+    case "REGISTRATION_TYPE_BCMC":
+      return RegistrationType.REGISTRATION_TYPE_BCMC;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return RegistrationType.UNRECOGNIZED;
+  }
+}
+
+export function registrationTypeToJSON(object: RegistrationType): string {
+  switch (object) {
+    case RegistrationType.REGISTRATION_TYPE_TIMER_BASED:
+      return "REGISTRATION_TYPE_TIMER_BASED";
+    case RegistrationType.REGISTRATION_TYPE_POWER_UP:
+      return "REGISTRATION_TYPE_POWER_UP";
+    case RegistrationType.REGISTRATION_TYPE_ZONE_BASED:
+      return "REGISTRATION_TYPE_ZONE_BASED";
+    case RegistrationType.REGISTRATION_TYPE_POWER_DOWN:
+      return "REGISTRATION_TYPE_POWER_DOWN";
+    case RegistrationType.REGISTRATION_TYPE_PARAMETER_CHANGE:
+      return "REGISTRATION_TYPE_PARAMETER_CHANGE";
+    case RegistrationType.REGISTRATION_TYPE_ORDERED:
+      return "REGISTRATION_TYPE_ORDERED";
+    case RegistrationType.REGISTRATION_TYPE_DISTANCE_BASED:
+      return "REGISTRATION_TYPE_DISTANCE_BASED";
+    case RegistrationType.REGISTRATION_TYPE_USER_ZONE_BASED:
+      return "REGISTRATION_TYPE_USER_ZONE_BASED";
+    case RegistrationType.REGISTRATION_TYPE_ENCRYPTION_RESYNC:
+      return "REGISTRATION_TYPE_ENCRYPTION_RESYNC";
+    case RegistrationType.REGISTRATION_TYPE_BCMC:
+      return "REGISTRATION_TYPE_BCMC";
+    case RegistrationType.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum SoftHandoffEventKind {
+  SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED = 0,
+  SOFT_HANDOFF_EVENT_KIND_LEG_ADDED = 1,
+  /** SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED - The mobile confirmed a new Active Set. */
+  SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED = 2,
+  /** SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED - A cell stopped serving the call. `removal_reason` says why. */
+  SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED = 3,
+  /** SOFT_HANDOFF_EVENT_KIND_CALL_MOVED - The call is now addressed by another cell. */
+  SOFT_HANDOFF_EVENT_KIND_CALL_MOVED = 4,
+  UNRECOGNIZED = -1,
+}
+
+export function softHandoffEventKindFromJSON(object: any): SoftHandoffEventKind {
+  switch (object) {
+    case 0:
+    case "SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED":
+      return SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED;
+    case 1:
+    case "SOFT_HANDOFF_EVENT_KIND_LEG_ADDED":
+      return SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_LEG_ADDED;
+    case 2:
+    case "SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED":
+      return SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED;
+    case 3:
+    case "SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED":
+      return SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED;
+    case 4:
+    case "SOFT_HANDOFF_EVENT_KIND_CALL_MOVED":
+      return SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_CALL_MOVED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SoftHandoffEventKind.UNRECOGNIZED;
+  }
+}
+
+export function softHandoffEventKindToJSON(object: SoftHandoffEventKind): string {
+  switch (object) {
+    case SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED:
+      return "SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED";
+    case SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_LEG_ADDED:
+      return "SOFT_HANDOFF_EVENT_KIND_LEG_ADDED";
+    case SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED:
+      return "SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED";
+    case SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED:
+      return "SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED";
+    case SoftHandoffEventKind.SOFT_HANDOFF_EVENT_KIND_CALL_MOVED:
+      return "SOFT_HANDOFF_EVENT_KIND_CALL_MOVED";
+    case SoftHandoffEventKind.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum SoftHandoffRemovalReason {
+  SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED = 0,
+  /** SOFT_HANDOFF_REMOVAL_REASON_DROPPED - The mobile stopped keeping the cell's pilot. */
+  SOFT_HANDOFF_REMOVAL_REASON_DROPPED = 1,
+  /** SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED - The mobile never confirmed an Active Set that included the cell. */
+  SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED = 2,
+  /** SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD - The cell never decoded the mobile. */
+  SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD = 3,
+  /** SOFT_HANDOFF_REMOVAL_REASON_LOST - The cell's BTS released the channel. */
+  SOFT_HANDOFF_REMOVAL_REASON_LOST = 4,
+  SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED = 5,
+  UNRECOGNIZED = -1,
+}
+
+export function softHandoffRemovalReasonFromJSON(object: any): SoftHandoffRemovalReason {
+  switch (object) {
+    case 0:
+    case "SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED;
+    case 1:
+    case "SOFT_HANDOFF_REMOVAL_REASON_DROPPED":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_DROPPED;
+    case 2:
+    case "SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED;
+    case 3:
+    case "SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD;
+    case 4:
+    case "SOFT_HANDOFF_REMOVAL_REASON_LOST":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_LOST;
+    case 5:
+    case "SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED":
+      return SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SoftHandoffRemovalReason.UNRECOGNIZED;
+  }
+}
+
+export function softHandoffRemovalReasonToJSON(object: SoftHandoffRemovalReason): string {
+  switch (object) {
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED:
+      return "SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED";
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_DROPPED:
+      return "SOFT_HANDOFF_REMOVAL_REASON_DROPPED";
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED:
+      return "SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED";
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD:
+      return "SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD";
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_LOST:
+      return "SOFT_HANDOFF_REMOVAL_REASON_LOST";
+    case SoftHandoffRemovalReason.SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED:
+      return "SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED";
+    case SoftHandoffRemovalReason.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+/** State of one cell's traffic channel within a call in soft handoff. */
+export enum SoftHandoffLegState {
+  SOFT_HANDOFF_LEG_STATE_UNSPECIFIED = 0,
+  /** SOFT_HANDOFF_LEG_STATE_ADDING - Transmitting. The mobile has not confirmed the Active Set that includes it. */
+  SOFT_HANDOFF_LEG_STATE_ADDING = 1,
+  SOFT_HANDOFF_LEG_STATE_ACTIVE = 2,
+  /** SOFT_HANDOFF_LEG_STATE_DROPPING - The mobile has been told to stop using it. */
+  SOFT_HANDOFF_LEG_STATE_DROPPING = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function softHandoffLegStateFromJSON(object: any): SoftHandoffLegState {
+  switch (object) {
+    case 0:
+    case "SOFT_HANDOFF_LEG_STATE_UNSPECIFIED":
+      return SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_UNSPECIFIED;
+    case 1:
+    case "SOFT_HANDOFF_LEG_STATE_ADDING":
+      return SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_ADDING;
+    case 2:
+    case "SOFT_HANDOFF_LEG_STATE_ACTIVE":
+      return SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_ACTIVE;
+    case 3:
+    case "SOFT_HANDOFF_LEG_STATE_DROPPING":
+      return SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_DROPPING;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SoftHandoffLegState.UNRECOGNIZED;
+  }
+}
+
+export function softHandoffLegStateToJSON(object: SoftHandoffLegState): string {
+  switch (object) {
+    case SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_UNSPECIFIED:
+      return "SOFT_HANDOFF_LEG_STATE_UNSPECIFIED";
+    case SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_ADDING:
+      return "SOFT_HANDOFF_LEG_STATE_ADDING";
+    case SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_ACTIVE:
+      return "SOFT_HANDOFF_LEG_STATE_ACTIVE";
+    case SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_DROPPING:
+      return "SOFT_HANDOFF_LEG_STATE_DROPPING";
+    case SoftHandoffLegState.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
   }
@@ -241,6 +670,8 @@ export interface AccessEvent {
   serviceResponse?: AccessServiceResponse | undefined;
   powerMeasurementReport?: AccessPowerMeasurementReport | undefined;
   authChallengeResponse?: AccessAuthChallengeResponse | undefined;
+  pilotStrengthMeasurement?: AccessPilotStrengthMeasurement | undefined;
+  handoffCompletion?: AccessHandoffCompletion | undefined;
   trafficWalshCode?: number | undefined;
   isPreambleOnly: boolean;
   /** Decoded r-dsch summary for traffic channel events */
@@ -373,6 +804,39 @@ export interface AccessAuthentication {
   count: number;
   /** Broadcast RAND whose 8 most significant bits equal RANDC, when one matched. */
   rand?: number | undefined;
+}
+
+/**
+ * Pilot Strength Measurement Message (PSMM). C.S0005-E 2.7.2.3.2.5.
+ * Reports the reference pilot and every other pilot the mobile is asking to
+ * keep in or add to its Active Set.
+ */
+export interface AccessPilotStrengthMeasurement {
+  /** PN offset of the mobile's time reference pilot. */
+  refPn: number;
+  /** Reference pilot strength, -2 x 10 log10(Ec/Io), in 0.5 dB steps. */
+  pilotStrength: number;
+  /** Whether the mobile wants the reference pilot kept in the Active Set. */
+  keep: boolean;
+  pilots: AccessPilotReport[];
+}
+
+/** Handoff Completion Message (C.S0005-E 2.7.2.3.2.10). */
+export interface AccessHandoffCompletion {
+  /** HDM_SEQ of the Handoff Direction Message the mobile acted on. */
+  lastHdmSeq: number;
+  /** Pilot PN offsets of the mobile's Active Set, in units of 64 chips. */
+  pilotPns: number[];
+}
+
+export interface AccessPilotReport {
+  /** PILOT_PN_PHASE, the pilot's arrival phase in chips. */
+  pilotPnPhase: number;
+  /** Pilot PN offset nearest to PILOT_PN_PHASE, in units of 64 chips. */
+  pilotPn: number;
+  /** -2 x 10 log10(Ec/Io), in 0.5 dB steps. */
+  pilotStrength: number;
+  keep: boolean;
 }
 
 /** Authentication Challenge Response Message (C.S0005-E §2.7.1.3.2.6, §2.7.2.3.2.2). */
@@ -569,8 +1033,10 @@ export interface TrafficEvent {
   alertWithInfo?: TrafficAlertWithInfo | undefined;
   serviceRequest?: TrafficServiceRequest | undefined;
   authChallenge?: ForwardAuthenticationChallenge | undefined;
-  ssdUpdate?:
-    | ForwardSsdUpdate
+  ssdUpdate?: ForwardSsdUpdate | undefined;
+  handoffDirection?: TrafficHandoffDirection | undefined;
+  neighborListUpdate?:
+    | TrafficNeighborListUpdate
     | undefined;
   /** Voice call sub-state (e.g. "WaitingServiceConnect", "Alerting", "Connected", "Releasing") */
   voiceCallState?:
@@ -578,6 +1044,40 @@ export interface TrafficEvent {
     | undefined;
   /** Cell carrying the traffic channel the message went out on. */
   cell?: CellId | undefined;
+}
+
+export interface TrafficActiveSetPilot {
+  /** Pilot PN offset in units of 64 chips. */
+  pilotPn: number;
+  /** The pilot sends the same power control bits as the pilot before it. */
+  pwrCombInd: boolean;
+  /** Walsh code of the Forward Fundamental Channel on this pilot. */
+  codeChan: number;
+}
+
+/** Handoff Direction Message that changes the Active Set and nothing else. */
+export interface TrafficHandoffDirection {
+  kind: HandoffDirectionKind;
+  hdmSeq: number;
+  /**
+   * System Time in units of 80 ms modulo 64 at which the handoff takes
+   * effect. Absent for the implicit action time.
+   */
+  actionTime?: number | undefined;
+  pilots: TrafficActiveSetPilot[];
+  /** FPC_SUBCHAN_GAIN in units of 0.25 dB. Universal only. */
+  fpcSubchanGain?:
+    | number
+    | undefined;
+  /** REV_FCH_GATING_MODE. Universal only. */
+  revFchGatingMode?: boolean | undefined;
+}
+
+/** Neighbor List Update Message (C.S0005-E 3.7.3.3.2.8). */
+export interface TrafficNeighborListUpdate {
+  pilotInc: number;
+  /** Neighbor pilot PN offsets in units of 64 chips. */
+  neighborPns: number[];
 }
 
 /** One service-configuration connection record in a Service Connect message. */
@@ -862,8 +1362,11 @@ export interface BtsConfig {
   txSampleRateHz: number;
   txBandwidthHz: number;
   txCenterFrequencyHz: number;
+  /** Value in use now, which a management call may have changed. */
   txDigitalBackoff: number;
   blockSizeChips: number;
+  /** Value from the configuration, in use again after a restart. */
+  configuredTxDigitalBackoff: number;
   /** Resolved RX (uplink) center frequency in Hz. */
   rxCenterFrequencyHz: number;
   /** Configured CDMA2000 band class (e.g. "BC0", "BC1"). */
@@ -877,8 +1380,9 @@ export interface BtsConfig {
   paging: PagingConfig | undefined;
   overhead: OverheadConfig | undefined;
   timezone: TimezoneConfig | undefined;
-  timezoneStatus:
-    | TimezoneStatus
+  timezoneStatus: TimezoneStatus | undefined;
+  timeStatus:
+    | TimeStatus
     | undefined;
   /** EV-DO (HRPD) carrier, present only when EV-DO is enabled. */
   evdo: EvdoCarrierConfig | undefined;
@@ -945,6 +1449,7 @@ export interface OverheadConfig {
   parameterReg: boolean;
   /** AUTH the cell broadcasts now. It can change at runtime. */
   authMode: number;
+  /** LP_SEC the cell broadcasts, reported by its time source. */
   lpSec: number;
   ltmOff: number;
   daylt: number;
@@ -970,7 +1475,15 @@ export interface OverheadConfig {
    */
   cdmaFreq?: number | undefined;
   extCdmaFreq?: number | undefined;
-  bandClassOverride?: number | undefined;
+  bandClassOverride?:
+    | number
+    | undefined;
+  /**
+   * T_COMP from the System Parameters Message, in 0.5 dB units
+   * (C.S0005 3.7.2.3.2.1). A mobile reports a candidate pilot once it is this
+   * much stronger than an Active Set pilot.
+   */
+  tComp?: number | undefined;
 }
 
 /**
@@ -995,6 +1508,93 @@ export interface TimezoneStatus {
   daylt: number;
   lpSec: number;
   utcOffsetSeconds: number;
+}
+
+export interface TimeStatus {
+  source: TimeSource;
+  lock: TimeLock;
+  /** System time minus UTC in seconds. */
+  leapSeconds: number;
+  /**
+   * On-air system time minus the source, in nanoseconds, at the last
+   * comparison. Absent before the first comparison.
+   */
+  offsetNs?:
+    | number
+    | undefined;
+  /** TX is muted because the offset exceeds the configured limit. */
+  txMuted: boolean;
+  /**
+   * Rate error of the radio oscillator against the source, in parts per
+   * billion. Positive runs fast. Present when the radio clock is disciplined
+   * to the source.
+   */
+  oscillatorErrorPpb?:
+    | number
+    | undefined;
+  /**
+   * How far the last reference pulse was from its expected time, in
+   * nanoseconds. Present when the radio clock is disciplined to the source.
+   */
+  pulseOffsetNs?:
+    | number
+    | undefined;
+  /** Stated uncertainty of the source at the last comparison, in nanoseconds. */
+  uncertaintyNs?:
+    | number
+    | undefined;
+  /** Present when the radio reports the state of a GPS-disciplined clock. */
+  gps?: GpsStatus | undefined;
+}
+
+/** The GPS receiver and clock loop of a radio disciplined to GPS. */
+export interface GpsStatus {
+  receiverFix: boolean;
+  satellites?:
+    | number
+    | undefined;
+  /** Horizontal dilution of precision of the fix. */
+  hdop?:
+    | number
+    | undefined;
+  /** Last position the receiver reported with a fix. Degrees north and east. */
+  latitudeDeg?: number | undefined;
+  longitudeDeg?:
+    | number
+    | undefined;
+  /** Meters above mean sea level. */
+  altitudeM?:
+    | number
+    | undefined;
+  /** Time of the receiver's latest report, in Unix seconds. */
+  receiverUnixSeconds?:
+    | number
+    | undefined;
+  /** Reference pulses accepted since tracking started. */
+  acceptedPulses: number;
+  /** Reference pulses rejected as too far from their expected time. */
+  rejectedPulses: number;
+  /** Whether the clock loop has settled on its slow gains. */
+  settled: boolean;
+  /** When the lock state last changed, in Unix milliseconds. */
+  lockChangedUnixMs: number;
+  /**
+   * When startup stops waiting for lock, in Unix milliseconds. Present only
+   * while the cell waits for the time source before it transmits.
+   */
+  lockDeadlineUnixMs?:
+    | number
+    | undefined;
+  /** Time uncertainty that logs a warning, in nanoseconds. */
+  warnOffsetNs: number;
+  /** Time uncertainty that mutes TX, in nanoseconds. Zero disables muting. */
+  muteOffsetNs: number;
+  /**
+   * Spread of the applied frequency correction around its trend over the last
+   * minute, in parts per billion RMS. An estimate from the clock loop, not a
+   * measurement against an independent reference.
+   */
+  frequencyStabilityPpb?: number | undefined;
 }
 
 /** Identifies one cell operated by a BTS. */
@@ -1083,6 +1683,98 @@ export interface MobileInfo {
     | undefined;
   /** Eb/Nt of the most recent access probes in dB, oldest first. */
   recentAccessEbNtDb: number[];
+  /**
+   * Cells serving the mobile's call while it is in soft handoff, primary
+   * first. Empty when the call is on one cell.
+   */
+  softHandoffLegs: SoftHandoffLeg[];
+  /**
+   * Soft handoff history of the current call, or of the last call when none
+   * is up. Oldest first.
+   */
+  softHandoffHistory: SoftHandoffEvent[];
+  /** The cells the mobile was heard on. Oldest first. */
+  cellHistory: CellHistoryEvent[];
+}
+
+/** A pilot other than the serving one that the mobile reported at an access. */
+export interface SeenPilot {
+  /** Pilot PN offset in units of 64 chips. */
+  pilotPn: number;
+  ecIoDb: number;
+  /** The in-service cell that transmits the pilot, when there is one. */
+  cell?: CellId | undefined;
+}
+
+export interface CellHistoryEvent {
+  /** Milliseconds since the Unix epoch. */
+  timeMs: number;
+  kind: CellHistoryKind;
+  cell:
+    | CellId
+    | undefined;
+  /** Strength of the serving pilot as the mobile measured it. */
+  pilotEcIoDb?: number | undefined;
+  otherPilots: SeenPilot[];
+  /** The cell of the previous entry, when it was a different one. */
+  movedFrom?:
+    | CellId
+    | undefined;
+  /** Present for a registration. */
+  registrationType?:
+    | RegistrationType
+    | undefined;
+  /**
+   * For a call: the cell it started on, its length and the number of cells
+   * added or removed during it.
+   */
+  callStartCell?: CellId | undefined;
+  callDurationS: number;
+  callHandoffs: number;
+}
+
+export interface SoftHandoffEvent {
+  /** Milliseconds since the Unix epoch. */
+  timeMs: number;
+  kind: SoftHandoffEventKind;
+  /** The cell added or removed, or the cell the call moved to. */
+  cell:
+    | CellId
+    | undefined;
+  /** Pilot PN offset of `cell` in units of 64 chips. */
+  pilotPn: number;
+  walshCode: number;
+  removalReason: SoftHandoffRemovalReason;
+  fromCell: CellId | undefined;
+  fromWalshCode: number;
+  /** Pilot PN offsets of the confirmed Active Set. */
+  activeSetPilotPns: number[];
+}
+
+/** One cell's traffic channel within a call in soft handoff. */
+export interface SoftHandoffLeg {
+  cell:
+    | CellId
+    | undefined;
+  /** Pilot PN offset in units of 64 chips. */
+  pilotPn: number;
+  walshCode: number;
+  state: SoftHandoffLegState;
+  /** The leg the BSC addresses the call by. */
+  primary: boolean;
+  /**
+   * Reverse frames from this cell that passed and failed their quality check
+   * since the call entered soft handoff.
+   */
+  goodFrames: number;
+  badFrames: number;
+  /**
+   * Reverse frames from this cell that were the ones used for the call,
+   * since the call entered soft handoff.
+   */
+  usedFrames: number;
+  /** One-way delay between this cell and the mobile, in units of 100 ns. */
+  oneWayDelay100ns?: number | undefined;
 }
 
 export interface AccessSignal {
@@ -3005,6 +3697,8 @@ function createBaseAccessEvent(): AccessEvent {
     serviceResponse: undefined,
     powerMeasurementReport: undefined,
     authChallengeResponse: undefined,
+    pilotStrengthMeasurement: undefined,
+    handoffCompletion: undefined,
     trafficWalshCode: undefined,
     isPreambleOnly: false,
     rdschSummary: undefined,
@@ -3120,6 +3814,12 @@ export const AccessEvent: MessageFns<AccessEvent> = {
     }
     if (message.authChallengeResponse !== undefined) {
       AccessAuthChallengeResponse.encode(message.authChallengeResponse, writer.uint32(402).fork()).join();
+    }
+    if (message.pilotStrengthMeasurement !== undefined) {
+      AccessPilotStrengthMeasurement.encode(message.pilotStrengthMeasurement, writer.uint32(410).fork()).join();
+    }
+    if (message.handoffCompletion !== undefined) {
+      AccessHandoffCompletion.encode(message.handoffCompletion, writer.uint32(418).fork()).join();
     }
     if (message.trafficWalshCode !== undefined) {
       writer.uint32(280).uint32(message.trafficWalshCode);
@@ -3429,6 +4129,22 @@ export const AccessEvent: MessageFns<AccessEvent> = {
           message.authChallengeResponse = AccessAuthChallengeResponse.decode(reader, reader.uint32());
           continue;
         }
+        case 51: {
+          if (tag !== 410) {
+            break;
+          }
+
+          message.pilotStrengthMeasurement = AccessPilotStrengthMeasurement.decode(reader, reader.uint32());
+          continue;
+        }
+        case 52: {
+          if (tag !== 418) {
+            break;
+          }
+
+          message.handoffCompletion = AccessHandoffCompletion.decode(reader, reader.uint32());
+          continue;
+        }
         case 35: {
           if (tag !== 280) {
             break;
@@ -3635,6 +4351,16 @@ export const AccessEvent: MessageFns<AccessEvent> = {
         : isSet(object.auth_challenge_response)
         ? AccessAuthChallengeResponse.fromJSON(object.auth_challenge_response)
         : undefined,
+      pilotStrengthMeasurement: isSet(object.pilotStrengthMeasurement)
+        ? AccessPilotStrengthMeasurement.fromJSON(object.pilotStrengthMeasurement)
+        : isSet(object.pilot_strength_measurement)
+        ? AccessPilotStrengthMeasurement.fromJSON(object.pilot_strength_measurement)
+        : undefined,
+      handoffCompletion: isSet(object.handoffCompletion)
+        ? AccessHandoffCompletion.fromJSON(object.handoffCompletion)
+        : isSet(object.handoff_completion)
+        ? AccessHandoffCompletion.fromJSON(object.handoff_completion)
+        : undefined,
       trafficWalshCode: isSet(object.trafficWalshCode)
         ? globalThis.Number(object.trafficWalshCode)
         : isSet(object.traffic_walsh_code)
@@ -3767,6 +4493,12 @@ export const AccessEvent: MessageFns<AccessEvent> = {
     if (message.authChallengeResponse !== undefined) {
       obj.authChallengeResponse = AccessAuthChallengeResponse.toJSON(message.authChallengeResponse);
     }
+    if (message.pilotStrengthMeasurement !== undefined) {
+      obj.pilotStrengthMeasurement = AccessPilotStrengthMeasurement.toJSON(message.pilotStrengthMeasurement);
+    }
+    if (message.handoffCompletion !== undefined) {
+      obj.handoffCompletion = AccessHandoffCompletion.toJSON(message.handoffCompletion);
+    }
     if (message.trafficWalshCode !== undefined) {
       obj.trafficWalshCode = Math.round(message.trafficWalshCode);
     }
@@ -3849,6 +4581,13 @@ export const AccessEvent: MessageFns<AccessEvent> = {
       (object.authChallengeResponse !== undefined && object.authChallengeResponse !== null)
         ? AccessAuthChallengeResponse.fromPartial(object.authChallengeResponse)
         : undefined;
+    message.pilotStrengthMeasurement =
+      (object.pilotStrengthMeasurement !== undefined && object.pilotStrengthMeasurement !== null)
+        ? AccessPilotStrengthMeasurement.fromPartial(object.pilotStrengthMeasurement)
+        : undefined;
+    message.handoffCompletion = (object.handoffCompletion !== undefined && object.handoffCompletion !== null)
+      ? AccessHandoffCompletion.fromPartial(object.handoffCompletion)
+      : undefined;
     message.trafficWalshCode = object.trafficWalshCode ?? undefined;
     message.isPreambleOnly = object.isPreambleOnly ?? false;
     message.rdschSummary = object.rdschSummary ?? undefined;
@@ -5864,6 +6603,340 @@ export const AccessAuthentication: MessageFns<AccessAuthentication> = {
     message.randc = object.randc ?? 0;
     message.count = object.count ?? 0;
     message.rand = object.rand ?? undefined;
+    return message;
+  },
+};
+
+function createBaseAccessPilotStrengthMeasurement(): AccessPilotStrengthMeasurement {
+  return { refPn: 0, pilotStrength: 0, keep: false, pilots: [] };
+}
+
+export const AccessPilotStrengthMeasurement: MessageFns<AccessPilotStrengthMeasurement> = {
+  encode(message: AccessPilotStrengthMeasurement, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.refPn !== 0) {
+      writer.uint32(8).uint32(message.refPn);
+    }
+    if (message.pilotStrength !== 0) {
+      writer.uint32(16).uint32(message.pilotStrength);
+    }
+    if (message.keep !== false) {
+      writer.uint32(24).bool(message.keep);
+    }
+    for (const v of message.pilots) {
+      AccessPilotReport.encode(v!, writer.uint32(34).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AccessPilotStrengthMeasurement {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAccessPilotStrengthMeasurement();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.refPn = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.pilotStrength = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.keep = reader.bool();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.pilots.push(AccessPilotReport.decode(reader, reader.uint32()));
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AccessPilotStrengthMeasurement {
+    return {
+      refPn: isSet(object.refPn)
+        ? globalThis.Number(object.refPn)
+        : isSet(object.ref_pn)
+        ? globalThis.Number(object.ref_pn)
+        : 0,
+      pilotStrength: isSet(object.pilotStrength)
+        ? globalThis.Number(object.pilotStrength)
+        : isSet(object.pilot_strength)
+        ? globalThis.Number(object.pilot_strength)
+        : 0,
+      keep: isSet(object.keep) ? globalThis.Boolean(object.keep) : false,
+      pilots: globalThis.Array.isArray(object?.pilots)
+        ? object.pilots.map((e: any) => AccessPilotReport.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: AccessPilotStrengthMeasurement): unknown {
+    const obj: any = {};
+    if (message.refPn !== 0) {
+      obj.refPn = Math.round(message.refPn);
+    }
+    if (message.pilotStrength !== 0) {
+      obj.pilotStrength = Math.round(message.pilotStrength);
+    }
+    if (message.keep !== false) {
+      obj.keep = message.keep;
+    }
+    if (message.pilots?.length) {
+      obj.pilots = message.pilots.map((e) => AccessPilotReport.toJSON(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<AccessPilotStrengthMeasurement>): AccessPilotStrengthMeasurement {
+    return AccessPilotStrengthMeasurement.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<AccessPilotStrengthMeasurement>): AccessPilotStrengthMeasurement {
+    const message = createBaseAccessPilotStrengthMeasurement();
+    message.refPn = object.refPn ?? 0;
+    message.pilotStrength = object.pilotStrength ?? 0;
+    message.keep = object.keep ?? false;
+    message.pilots = object.pilots?.map((e) => AccessPilotReport.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseAccessHandoffCompletion(): AccessHandoffCompletion {
+  return { lastHdmSeq: 0, pilotPns: [] };
+}
+
+export const AccessHandoffCompletion: MessageFns<AccessHandoffCompletion> = {
+  encode(message: AccessHandoffCompletion, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.lastHdmSeq !== 0) {
+      writer.uint32(8).uint32(message.lastHdmSeq);
+    }
+    writer.uint32(18).fork();
+    for (const v of message.pilotPns) {
+      writer.uint32(v);
+    }
+    writer.join();
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AccessHandoffCompletion {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAccessHandoffCompletion();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.lastHdmSeq = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag === 16) {
+            message.pilotPns.push(reader.uint32());
+
+            continue;
+          }
+
+          if (tag === 18) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.pilotPns.push(reader.uint32());
+            }
+
+            continue;
+          }
+
+          break;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AccessHandoffCompletion {
+    return {
+      lastHdmSeq: isSet(object.lastHdmSeq)
+        ? globalThis.Number(object.lastHdmSeq)
+        : isSet(object.last_hdm_seq)
+        ? globalThis.Number(object.last_hdm_seq)
+        : 0,
+      pilotPns: globalThis.Array.isArray(object?.pilotPns)
+        ? object.pilotPns.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.pilot_pns)
+        ? object.pilot_pns.map((e: any) => globalThis.Number(e))
+        : [],
+    };
+  },
+
+  toJSON(message: AccessHandoffCompletion): unknown {
+    const obj: any = {};
+    if (message.lastHdmSeq !== 0) {
+      obj.lastHdmSeq = Math.round(message.lastHdmSeq);
+    }
+    if (message.pilotPns?.length) {
+      obj.pilotPns = message.pilotPns.map((e) => Math.round(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<AccessHandoffCompletion>): AccessHandoffCompletion {
+    return AccessHandoffCompletion.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<AccessHandoffCompletion>): AccessHandoffCompletion {
+    const message = createBaseAccessHandoffCompletion();
+    message.lastHdmSeq = object.lastHdmSeq ?? 0;
+    message.pilotPns = object.pilotPns?.map((e) => e) || [];
+    return message;
+  },
+};
+
+function createBaseAccessPilotReport(): AccessPilotReport {
+  return { pilotPnPhase: 0, pilotPn: 0, pilotStrength: 0, keep: false };
+}
+
+export const AccessPilotReport: MessageFns<AccessPilotReport> = {
+  encode(message: AccessPilotReport, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.pilotPnPhase !== 0) {
+      writer.uint32(8).uint32(message.pilotPnPhase);
+    }
+    if (message.pilotPn !== 0) {
+      writer.uint32(16).uint32(message.pilotPn);
+    }
+    if (message.pilotStrength !== 0) {
+      writer.uint32(24).uint32(message.pilotStrength);
+    }
+    if (message.keep !== false) {
+      writer.uint32(32).bool(message.keep);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AccessPilotReport {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAccessPilotReport();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.pilotPnPhase = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.pilotPn = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.pilotStrength = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.keep = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AccessPilotReport {
+    return {
+      pilotPnPhase: isSet(object.pilotPnPhase)
+        ? globalThis.Number(object.pilotPnPhase)
+        : isSet(object.pilot_pn_phase)
+        ? globalThis.Number(object.pilot_pn_phase)
+        : 0,
+      pilotPn: isSet(object.pilotPn)
+        ? globalThis.Number(object.pilotPn)
+        : isSet(object.pilot_pn)
+        ? globalThis.Number(object.pilot_pn)
+        : 0,
+      pilotStrength: isSet(object.pilotStrength)
+        ? globalThis.Number(object.pilotStrength)
+        : isSet(object.pilot_strength)
+        ? globalThis.Number(object.pilot_strength)
+        : 0,
+      keep: isSet(object.keep) ? globalThis.Boolean(object.keep) : false,
+    };
+  },
+
+  toJSON(message: AccessPilotReport): unknown {
+    const obj: any = {};
+    if (message.pilotPnPhase !== 0) {
+      obj.pilotPnPhase = Math.round(message.pilotPnPhase);
+    }
+    if (message.pilotPn !== 0) {
+      obj.pilotPn = Math.round(message.pilotPn);
+    }
+    if (message.pilotStrength !== 0) {
+      obj.pilotStrength = Math.round(message.pilotStrength);
+    }
+    if (message.keep !== false) {
+      obj.keep = message.keep;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<AccessPilotReport>): AccessPilotReport {
+    return AccessPilotReport.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<AccessPilotReport>): AccessPilotReport {
+    const message = createBaseAccessPilotReport();
+    message.pilotPnPhase = object.pilotPnPhase ?? 0;
+    message.pilotPn = object.pilotPn ?? 0;
+    message.pilotStrength = object.pilotStrength ?? 0;
+    message.keep = object.keep ?? false;
     return message;
   },
 };
@@ -7921,6 +8994,8 @@ function createBaseTrafficEvent(): TrafficEvent {
     serviceRequest: undefined,
     authChallenge: undefined,
     ssdUpdate: undefined,
+    handoffDirection: undefined,
+    neighborListUpdate: undefined,
     voiceCallState: undefined,
     cell: undefined,
   };
@@ -7984,6 +9059,12 @@ export const TrafficEvent: MessageFns<TrafficEvent> = {
     }
     if (message.ssdUpdate !== undefined) {
       ForwardSsdUpdate.encode(message.ssdUpdate, writer.uint32(218).fork()).join();
+    }
+    if (message.handoffDirection !== undefined) {
+      TrafficHandoffDirection.encode(message.handoffDirection, writer.uint32(226).fork()).join();
+    }
+    if (message.neighborListUpdate !== undefined) {
+      TrafficNeighborListUpdate.encode(message.neighborListUpdate, writer.uint32(234).fork()).join();
     }
     if (message.voiceCallState !== undefined) {
       writer.uint32(194).string(message.voiceCallState);
@@ -8153,6 +9234,22 @@ export const TrafficEvent: MessageFns<TrafficEvent> = {
           message.ssdUpdate = ForwardSsdUpdate.decode(reader, reader.uint32());
           continue;
         }
+        case 28: {
+          if (tag !== 226) {
+            break;
+          }
+
+          message.handoffDirection = TrafficHandoffDirection.decode(reader, reader.uint32());
+          continue;
+        }
+        case 29: {
+          if (tag !== 234) {
+            break;
+          }
+
+          message.neighborListUpdate = TrafficNeighborListUpdate.decode(reader, reader.uint32());
+          continue;
+        }
         case 24: {
           if (tag !== 194) {
             break;
@@ -8263,6 +9360,16 @@ export const TrafficEvent: MessageFns<TrafficEvent> = {
         : isSet(object.ssd_update)
         ? ForwardSsdUpdate.fromJSON(object.ssd_update)
         : undefined,
+      handoffDirection: isSet(object.handoffDirection)
+        ? TrafficHandoffDirection.fromJSON(object.handoffDirection)
+        : isSet(object.handoff_direction)
+        ? TrafficHandoffDirection.fromJSON(object.handoff_direction)
+        : undefined,
+      neighborListUpdate: isSet(object.neighborListUpdate)
+        ? TrafficNeighborListUpdate.fromJSON(object.neighborListUpdate)
+        : isSet(object.neighbor_list_update)
+        ? TrafficNeighborListUpdate.fromJSON(object.neighbor_list_update)
+        : undefined,
       voiceCallState: isSet(object.voiceCallState)
         ? globalThis.String(object.voiceCallState)
         : isSet(object.voice_call_state)
@@ -8331,6 +9438,12 @@ export const TrafficEvent: MessageFns<TrafficEvent> = {
     if (message.ssdUpdate !== undefined) {
       obj.ssdUpdate = ForwardSsdUpdate.toJSON(message.ssdUpdate);
     }
+    if (message.handoffDirection !== undefined) {
+      obj.handoffDirection = TrafficHandoffDirection.toJSON(message.handoffDirection);
+    }
+    if (message.neighborListUpdate !== undefined) {
+      obj.neighborListUpdate = TrafficNeighborListUpdate.toJSON(message.neighborListUpdate);
+    }
     if (message.voiceCallState !== undefined) {
       obj.voiceCallState = message.voiceCallState;
     }
@@ -8380,8 +9493,379 @@ export const TrafficEvent: MessageFns<TrafficEvent> = {
     message.ssdUpdate = (object.ssdUpdate !== undefined && object.ssdUpdate !== null)
       ? ForwardSsdUpdate.fromPartial(object.ssdUpdate)
       : undefined;
+    message.handoffDirection = (object.handoffDirection !== undefined && object.handoffDirection !== null)
+      ? TrafficHandoffDirection.fromPartial(object.handoffDirection)
+      : undefined;
+    message.neighborListUpdate = (object.neighborListUpdate !== undefined && object.neighborListUpdate !== null)
+      ? TrafficNeighborListUpdate.fromPartial(object.neighborListUpdate)
+      : undefined;
     message.voiceCallState = object.voiceCallState ?? undefined;
     message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    return message;
+  },
+};
+
+function createBaseTrafficActiveSetPilot(): TrafficActiveSetPilot {
+  return { pilotPn: 0, pwrCombInd: false, codeChan: 0 };
+}
+
+export const TrafficActiveSetPilot: MessageFns<TrafficActiveSetPilot> = {
+  encode(message: TrafficActiveSetPilot, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.pilotPn !== 0) {
+      writer.uint32(8).uint32(message.pilotPn);
+    }
+    if (message.pwrCombInd !== false) {
+      writer.uint32(16).bool(message.pwrCombInd);
+    }
+    if (message.codeChan !== 0) {
+      writer.uint32(24).uint32(message.codeChan);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TrafficActiveSetPilot {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTrafficActiveSetPilot();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.pilotPn = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.pwrCombInd = reader.bool();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.codeChan = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TrafficActiveSetPilot {
+    return {
+      pilotPn: isSet(object.pilotPn)
+        ? globalThis.Number(object.pilotPn)
+        : isSet(object.pilot_pn)
+        ? globalThis.Number(object.pilot_pn)
+        : 0,
+      pwrCombInd: isSet(object.pwrCombInd)
+        ? globalThis.Boolean(object.pwrCombInd)
+        : isSet(object.pwr_comb_ind)
+        ? globalThis.Boolean(object.pwr_comb_ind)
+        : false,
+      codeChan: isSet(object.codeChan)
+        ? globalThis.Number(object.codeChan)
+        : isSet(object.code_chan)
+        ? globalThis.Number(object.code_chan)
+        : 0,
+    };
+  },
+
+  toJSON(message: TrafficActiveSetPilot): unknown {
+    const obj: any = {};
+    if (message.pilotPn !== 0) {
+      obj.pilotPn = Math.round(message.pilotPn);
+    }
+    if (message.pwrCombInd !== false) {
+      obj.pwrCombInd = message.pwrCombInd;
+    }
+    if (message.codeChan !== 0) {
+      obj.codeChan = Math.round(message.codeChan);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TrafficActiveSetPilot>): TrafficActiveSetPilot {
+    return TrafficActiveSetPilot.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TrafficActiveSetPilot>): TrafficActiveSetPilot {
+    const message = createBaseTrafficActiveSetPilot();
+    message.pilotPn = object.pilotPn ?? 0;
+    message.pwrCombInd = object.pwrCombInd ?? false;
+    message.codeChan = object.codeChan ?? 0;
+    return message;
+  },
+};
+
+function createBaseTrafficHandoffDirection(): TrafficHandoffDirection {
+  return {
+    kind: 0,
+    hdmSeq: 0,
+    actionTime: undefined,
+    pilots: [],
+    fpcSubchanGain: undefined,
+    revFchGatingMode: undefined,
+  };
+}
+
+export const TrafficHandoffDirection: MessageFns<TrafficHandoffDirection> = {
+  encode(message: TrafficHandoffDirection, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.kind !== 0) {
+      writer.uint32(8).int32(message.kind);
+    }
+    if (message.hdmSeq !== 0) {
+      writer.uint32(16).uint32(message.hdmSeq);
+    }
+    if (message.actionTime !== undefined) {
+      writer.uint32(24).uint32(message.actionTime);
+    }
+    for (const v of message.pilots) {
+      TrafficActiveSetPilot.encode(v!, writer.uint32(34).fork()).join();
+    }
+    if (message.fpcSubchanGain !== undefined) {
+      writer.uint32(40).uint32(message.fpcSubchanGain);
+    }
+    if (message.revFchGatingMode !== undefined) {
+      writer.uint32(48).bool(message.revFchGatingMode);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TrafficHandoffDirection {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTrafficHandoffDirection();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.kind = reader.int32() as any;
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.hdmSeq = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.actionTime = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.pilots.push(TrafficActiveSetPilot.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.fpcSubchanGain = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.revFchGatingMode = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TrafficHandoffDirection {
+    return {
+      kind: isSet(object.kind) ? handoffDirectionKindFromJSON(object.kind) : 0,
+      hdmSeq: isSet(object.hdmSeq)
+        ? globalThis.Number(object.hdmSeq)
+        : isSet(object.hdm_seq)
+        ? globalThis.Number(object.hdm_seq)
+        : 0,
+      actionTime: isSet(object.actionTime)
+        ? globalThis.Number(object.actionTime)
+        : isSet(object.action_time)
+        ? globalThis.Number(object.action_time)
+        : undefined,
+      pilots: globalThis.Array.isArray(object?.pilots)
+        ? object.pilots.map((e: any) => TrafficActiveSetPilot.fromJSON(e))
+        : [],
+      fpcSubchanGain: isSet(object.fpcSubchanGain)
+        ? globalThis.Number(object.fpcSubchanGain)
+        : isSet(object.fpc_subchan_gain)
+        ? globalThis.Number(object.fpc_subchan_gain)
+        : undefined,
+      revFchGatingMode: isSet(object.revFchGatingMode)
+        ? globalThis.Boolean(object.revFchGatingMode)
+        : isSet(object.rev_fch_gating_mode)
+        ? globalThis.Boolean(object.rev_fch_gating_mode)
+        : undefined,
+    };
+  },
+
+  toJSON(message: TrafficHandoffDirection): unknown {
+    const obj: any = {};
+    if (message.kind !== 0) {
+      obj.kind = handoffDirectionKindToJSON(message.kind);
+    }
+    if (message.hdmSeq !== 0) {
+      obj.hdmSeq = Math.round(message.hdmSeq);
+    }
+    if (message.actionTime !== undefined) {
+      obj.actionTime = Math.round(message.actionTime);
+    }
+    if (message.pilots?.length) {
+      obj.pilots = message.pilots.map((e) => TrafficActiveSetPilot.toJSON(e));
+    }
+    if (message.fpcSubchanGain !== undefined) {
+      obj.fpcSubchanGain = Math.round(message.fpcSubchanGain);
+    }
+    if (message.revFchGatingMode !== undefined) {
+      obj.revFchGatingMode = message.revFchGatingMode;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TrafficHandoffDirection>): TrafficHandoffDirection {
+    return TrafficHandoffDirection.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TrafficHandoffDirection>): TrafficHandoffDirection {
+    const message = createBaseTrafficHandoffDirection();
+    message.kind = object.kind ?? 0;
+    message.hdmSeq = object.hdmSeq ?? 0;
+    message.actionTime = object.actionTime ?? undefined;
+    message.pilots = object.pilots?.map((e) => TrafficActiveSetPilot.fromPartial(e)) || [];
+    message.fpcSubchanGain = object.fpcSubchanGain ?? undefined;
+    message.revFchGatingMode = object.revFchGatingMode ?? undefined;
+    return message;
+  },
+};
+
+function createBaseTrafficNeighborListUpdate(): TrafficNeighborListUpdate {
+  return { pilotInc: 0, neighborPns: [] };
+}
+
+export const TrafficNeighborListUpdate: MessageFns<TrafficNeighborListUpdate> = {
+  encode(message: TrafficNeighborListUpdate, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.pilotInc !== 0) {
+      writer.uint32(8).uint32(message.pilotInc);
+    }
+    writer.uint32(18).fork();
+    for (const v of message.neighborPns) {
+      writer.uint32(v);
+    }
+    writer.join();
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TrafficNeighborListUpdate {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTrafficNeighborListUpdate();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.pilotInc = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag === 16) {
+            message.neighborPns.push(reader.uint32());
+
+            continue;
+          }
+
+          if (tag === 18) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.neighborPns.push(reader.uint32());
+            }
+
+            continue;
+          }
+
+          break;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TrafficNeighborListUpdate {
+    return {
+      pilotInc: isSet(object.pilotInc)
+        ? globalThis.Number(object.pilotInc)
+        : isSet(object.pilot_inc)
+        ? globalThis.Number(object.pilot_inc)
+        : 0,
+      neighborPns: globalThis.Array.isArray(object?.neighborPns)
+        ? object.neighborPns.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.neighbor_pns)
+        ? object.neighbor_pns.map((e: any) => globalThis.Number(e))
+        : [],
+    };
+  },
+
+  toJSON(message: TrafficNeighborListUpdate): unknown {
+    const obj: any = {};
+    if (message.pilotInc !== 0) {
+      obj.pilotInc = Math.round(message.pilotInc);
+    }
+    if (message.neighborPns?.length) {
+      obj.neighborPns = message.neighborPns.map((e) => Math.round(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TrafficNeighborListUpdate>): TrafficNeighborListUpdate {
+    return TrafficNeighborListUpdate.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TrafficNeighborListUpdate>): TrafficNeighborListUpdate {
+    const message = createBaseTrafficNeighborListUpdate();
+    message.pilotInc = object.pilotInc ?? 0;
+    message.neighborPns = object.neighborPns?.map((e) => e) || [];
     return message;
   },
 };
@@ -12343,6 +13827,7 @@ function createBaseBtsConfig(): BtsConfig {
     txCenterFrequencyHz: 0,
     txDigitalBackoff: 0,
     blockSizeChips: 0,
+    configuredTxDigitalBackoff: 0,
     rxCenterFrequencyHz: 0,
     bandClass: "",
     cdmaChannel: 0,
@@ -12353,6 +13838,7 @@ function createBaseBtsConfig(): BtsConfig {
     overhead: undefined,
     timezone: undefined,
     timezoneStatus: undefined,
+    timeStatus: undefined,
     evdo: undefined,
   };
 }
@@ -12383,6 +13869,9 @@ export const BtsConfig: MessageFns<BtsConfig> = {
     if (message.blockSizeChips !== 0) {
       writer.uint32(64).uint32(message.blockSizeChips);
     }
+    if (message.configuredTxDigitalBackoff !== 0) {
+      writer.uint32(77).float(message.configuredTxDigitalBackoff);
+    }
     if (message.rxCenterFrequencyHz !== 0) {
       writer.uint32(240).uint32(message.rxCenterFrequencyHz);
     }
@@ -12412,6 +13901,9 @@ export const BtsConfig: MessageFns<BtsConfig> = {
     }
     if (message.timezoneStatus !== undefined) {
       TimezoneStatus.encode(message.timezoneStatus, writer.uint32(178).fork()).join();
+    }
+    if (message.timeStatus !== undefined) {
+      TimeStatus.encode(message.timeStatus, writer.uint32(186).fork()).join();
     }
     if (message.evdo !== undefined) {
       EvdoCarrierConfig.encode(message.evdo, writer.uint32(322).fork()).join();
@@ -12488,6 +13980,14 @@ export const BtsConfig: MessageFns<BtsConfig> = {
           }
 
           message.blockSizeChips = reader.uint32();
+          continue;
+        }
+        case 9: {
+          if (tag !== 77) {
+            break;
+          }
+
+          message.configuredTxDigitalBackoff = reader.float();
           continue;
         }
         case 30: {
@@ -12570,6 +14070,14 @@ export const BtsConfig: MessageFns<BtsConfig> = {
           message.timezoneStatus = TimezoneStatus.decode(reader, reader.uint32());
           continue;
         }
+        case 23: {
+          if (tag !== 186) {
+            break;
+          }
+
+          message.timeStatus = TimeStatus.decode(reader, reader.uint32());
+          continue;
+        }
         case 40: {
           if (tag !== 322) {
             break;
@@ -12629,6 +14137,11 @@ export const BtsConfig: MessageFns<BtsConfig> = {
         : isSet(object.block_size_chips)
         ? globalThis.Number(object.block_size_chips)
         : 0,
+      configuredTxDigitalBackoff: isSet(object.configuredTxDigitalBackoff)
+        ? globalThis.Number(object.configuredTxDigitalBackoff)
+        : isSet(object.configured_tx_digital_backoff)
+        ? globalThis.Number(object.configured_tx_digital_backoff)
+        : 0,
       rxCenterFrequencyHz: isSet(object.rxCenterFrequencyHz)
         ? globalThis.Number(object.rxCenterFrequencyHz)
         : isSet(object.rx_center_frequency_hz)
@@ -12658,6 +14171,11 @@ export const BtsConfig: MessageFns<BtsConfig> = {
         ? TimezoneStatus.fromJSON(object.timezoneStatus)
         : isSet(object.timezone_status)
         ? TimezoneStatus.fromJSON(object.timezone_status)
+        : undefined,
+      timeStatus: isSet(object.timeStatus)
+        ? TimeStatus.fromJSON(object.timeStatus)
+        : isSet(object.time_status)
+        ? TimeStatus.fromJSON(object.time_status)
         : undefined,
       evdo: isSet(object.evdo) ? EvdoCarrierConfig.fromJSON(object.evdo) : undefined,
     };
@@ -12689,6 +14207,9 @@ export const BtsConfig: MessageFns<BtsConfig> = {
     if (message.blockSizeChips !== 0) {
       obj.blockSizeChips = Math.round(message.blockSizeChips);
     }
+    if (message.configuredTxDigitalBackoff !== 0) {
+      obj.configuredTxDigitalBackoff = message.configuredTxDigitalBackoff;
+    }
     if (message.rxCenterFrequencyHz !== 0) {
       obj.rxCenterFrequencyHz = Math.round(message.rxCenterFrequencyHz);
     }
@@ -12719,6 +14240,9 @@ export const BtsConfig: MessageFns<BtsConfig> = {
     if (message.timezoneStatus !== undefined) {
       obj.timezoneStatus = TimezoneStatus.toJSON(message.timezoneStatus);
     }
+    if (message.timeStatus !== undefined) {
+      obj.timeStatus = TimeStatus.toJSON(message.timeStatus);
+    }
     if (message.evdo !== undefined) {
       obj.evdo = EvdoCarrierConfig.toJSON(message.evdo);
     }
@@ -12738,6 +14262,7 @@ export const BtsConfig: MessageFns<BtsConfig> = {
     message.txCenterFrequencyHz = object.txCenterFrequencyHz ?? 0;
     message.txDigitalBackoff = object.txDigitalBackoff ?? 0;
     message.blockSizeChips = object.blockSizeChips ?? 0;
+    message.configuredTxDigitalBackoff = object.configuredTxDigitalBackoff ?? 0;
     message.rxCenterFrequencyHz = object.rxCenterFrequencyHz ?? 0;
     message.bandClass = object.bandClass ?? "";
     message.cdmaChannel = object.cdmaChannel ?? 0;
@@ -12759,6 +14284,9 @@ export const BtsConfig: MessageFns<BtsConfig> = {
       : undefined;
     message.timezoneStatus = (object.timezoneStatus !== undefined && object.timezoneStatus !== null)
       ? TimezoneStatus.fromPartial(object.timezoneStatus)
+      : undefined;
+    message.timeStatus = (object.timeStatus !== undefined && object.timeStatus !== null)
+      ? TimeStatus.fromPartial(object.timeStatus)
       : undefined;
     message.evdo = (object.evdo !== undefined && object.evdo !== null)
       ? EvdoCarrierConfig.fromPartial(object.evdo)
@@ -13368,6 +14896,7 @@ function createBaseOverheadConfig(): OverheadConfig {
     cdmaFreq: undefined,
     extCdmaFreq: undefined,
     bandClassOverride: undefined,
+    tComp: undefined,
   };
 }
 
@@ -13441,6 +14970,9 @@ export const OverheadConfig: MessageFns<OverheadConfig> = {
     }
     if (message.bandClassOverride !== undefined) {
       writer.uint32(184).uint32(message.bandClassOverride);
+    }
+    if (message.tComp !== undefined) {
+      writer.uint32(192).uint32(message.tComp);
     }
     return writer;
   },
@@ -13636,6 +15168,14 @@ export const OverheadConfig: MessageFns<OverheadConfig> = {
           message.bandClassOverride = reader.uint32();
           continue;
         }
+        case 24: {
+          if (tag !== 192) {
+            break;
+          }
+
+          message.tComp = reader.uint32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -13750,6 +15290,11 @@ export const OverheadConfig: MessageFns<OverheadConfig> = {
         : isSet(object.band_class_override)
         ? globalThis.Number(object.band_class_override)
         : undefined,
+      tComp: isSet(object.tComp)
+        ? globalThis.Number(object.tComp)
+        : isSet(object.t_comp)
+        ? globalThis.Number(object.t_comp)
+        : undefined,
     };
   },
 
@@ -13824,6 +15369,9 @@ export const OverheadConfig: MessageFns<OverheadConfig> = {
     if (message.bandClassOverride !== undefined) {
       obj.bandClassOverride = Math.round(message.bandClassOverride);
     }
+    if (message.tComp !== undefined) {
+      obj.tComp = Math.round(message.tComp);
+    }
     return obj;
   },
 
@@ -13855,6 +15403,7 @@ export const OverheadConfig: MessageFns<OverheadConfig> = {
     message.cdmaFreq = object.cdmaFreq ?? undefined;
     message.extCdmaFreq = object.extCdmaFreq ?? undefined;
     message.bandClassOverride = object.bandClassOverride ?? undefined;
+    message.tComp = object.tComp ?? undefined;
     return message;
   },
 };
@@ -14087,6 +15636,576 @@ export const TimezoneStatus: MessageFns<TimezoneStatus> = {
   },
 };
 
+function createBaseTimeStatus(): TimeStatus {
+  return {
+    source: 0,
+    lock: 0,
+    leapSeconds: 0,
+    offsetNs: undefined,
+    txMuted: false,
+    oscillatorErrorPpb: undefined,
+    pulseOffsetNs: undefined,
+    uncertaintyNs: undefined,
+    gps: undefined,
+  };
+}
+
+export const TimeStatus: MessageFns<TimeStatus> = {
+  encode(message: TimeStatus, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.source !== 0) {
+      writer.uint32(8).int32(message.source);
+    }
+    if (message.lock !== 0) {
+      writer.uint32(16).int32(message.lock);
+    }
+    if (message.leapSeconds !== 0) {
+      writer.uint32(24).uint32(message.leapSeconds);
+    }
+    if (message.offsetNs !== undefined) {
+      writer.uint32(32).int64(message.offsetNs);
+    }
+    if (message.txMuted !== false) {
+      writer.uint32(40).bool(message.txMuted);
+    }
+    if (message.oscillatorErrorPpb !== undefined) {
+      writer.uint32(49).double(message.oscillatorErrorPpb);
+    }
+    if (message.pulseOffsetNs !== undefined) {
+      writer.uint32(57).double(message.pulseOffsetNs);
+    }
+    if (message.uncertaintyNs !== undefined) {
+      writer.uint32(64).uint64(message.uncertaintyNs);
+    }
+    if (message.gps !== undefined) {
+      GpsStatus.encode(message.gps, writer.uint32(74).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TimeStatus {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTimeStatus();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.source = reader.int32() as any;
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.lock = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.leapSeconds = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.offsetNs = longToNumber(reader.int64());
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.txMuted = reader.bool();
+          continue;
+        }
+        case 6: {
+          if (tag !== 49) {
+            break;
+          }
+
+          message.oscillatorErrorPpb = reader.double();
+          continue;
+        }
+        case 7: {
+          if (tag !== 57) {
+            break;
+          }
+
+          message.pulseOffsetNs = reader.double();
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.uncertaintyNs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.gps = GpsStatus.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TimeStatus {
+    return {
+      source: isSet(object.source) ? timeSourceFromJSON(object.source) : 0,
+      lock: isSet(object.lock) ? timeLockFromJSON(object.lock) : 0,
+      leapSeconds: isSet(object.leapSeconds)
+        ? globalThis.Number(object.leapSeconds)
+        : isSet(object.leap_seconds)
+        ? globalThis.Number(object.leap_seconds)
+        : 0,
+      offsetNs: isSet(object.offsetNs)
+        ? globalThis.Number(object.offsetNs)
+        : isSet(object.offset_ns)
+        ? globalThis.Number(object.offset_ns)
+        : undefined,
+      txMuted: isSet(object.txMuted)
+        ? globalThis.Boolean(object.txMuted)
+        : isSet(object.tx_muted)
+        ? globalThis.Boolean(object.tx_muted)
+        : false,
+      oscillatorErrorPpb: isSet(object.oscillatorErrorPpb)
+        ? globalThis.Number(object.oscillatorErrorPpb)
+        : isSet(object.oscillator_error_ppb)
+        ? globalThis.Number(object.oscillator_error_ppb)
+        : undefined,
+      pulseOffsetNs: isSet(object.pulseOffsetNs)
+        ? globalThis.Number(object.pulseOffsetNs)
+        : isSet(object.pulse_offset_ns)
+        ? globalThis.Number(object.pulse_offset_ns)
+        : undefined,
+      uncertaintyNs: isSet(object.uncertaintyNs)
+        ? globalThis.Number(object.uncertaintyNs)
+        : isSet(object.uncertainty_ns)
+        ? globalThis.Number(object.uncertainty_ns)
+        : undefined,
+      gps: isSet(object.gps) ? GpsStatus.fromJSON(object.gps) : undefined,
+    };
+  },
+
+  toJSON(message: TimeStatus): unknown {
+    const obj: any = {};
+    if (message.source !== 0) {
+      obj.source = timeSourceToJSON(message.source);
+    }
+    if (message.lock !== 0) {
+      obj.lock = timeLockToJSON(message.lock);
+    }
+    if (message.leapSeconds !== 0) {
+      obj.leapSeconds = Math.round(message.leapSeconds);
+    }
+    if (message.offsetNs !== undefined) {
+      obj.offsetNs = Math.round(message.offsetNs);
+    }
+    if (message.txMuted !== false) {
+      obj.txMuted = message.txMuted;
+    }
+    if (message.oscillatorErrorPpb !== undefined) {
+      obj.oscillatorErrorPpb = message.oscillatorErrorPpb;
+    }
+    if (message.pulseOffsetNs !== undefined) {
+      obj.pulseOffsetNs = message.pulseOffsetNs;
+    }
+    if (message.uncertaintyNs !== undefined) {
+      obj.uncertaintyNs = Math.round(message.uncertaintyNs);
+    }
+    if (message.gps !== undefined) {
+      obj.gps = GpsStatus.toJSON(message.gps);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TimeStatus>): TimeStatus {
+    return TimeStatus.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TimeStatus>): TimeStatus {
+    const message = createBaseTimeStatus();
+    message.source = object.source ?? 0;
+    message.lock = object.lock ?? 0;
+    message.leapSeconds = object.leapSeconds ?? 0;
+    message.offsetNs = object.offsetNs ?? undefined;
+    message.txMuted = object.txMuted ?? false;
+    message.oscillatorErrorPpb = object.oscillatorErrorPpb ?? undefined;
+    message.pulseOffsetNs = object.pulseOffsetNs ?? undefined;
+    message.uncertaintyNs = object.uncertaintyNs ?? undefined;
+    message.gps = (object.gps !== undefined && object.gps !== null) ? GpsStatus.fromPartial(object.gps) : undefined;
+    return message;
+  },
+};
+
+function createBaseGpsStatus(): GpsStatus {
+  return {
+    receiverFix: false,
+    satellites: undefined,
+    hdop: undefined,
+    latitudeDeg: undefined,
+    longitudeDeg: undefined,
+    altitudeM: undefined,
+    receiverUnixSeconds: undefined,
+    acceptedPulses: 0,
+    rejectedPulses: 0,
+    settled: false,
+    lockChangedUnixMs: 0,
+    lockDeadlineUnixMs: undefined,
+    warnOffsetNs: 0,
+    muteOffsetNs: 0,
+    frequencyStabilityPpb: undefined,
+  };
+}
+
+export const GpsStatus: MessageFns<GpsStatus> = {
+  encode(message: GpsStatus, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.receiverFix !== false) {
+      writer.uint32(8).bool(message.receiverFix);
+    }
+    if (message.satellites !== undefined) {
+      writer.uint32(16).uint32(message.satellites);
+    }
+    if (message.hdop !== undefined) {
+      writer.uint32(25).double(message.hdop);
+    }
+    if (message.latitudeDeg !== undefined) {
+      writer.uint32(33).double(message.latitudeDeg);
+    }
+    if (message.longitudeDeg !== undefined) {
+      writer.uint32(41).double(message.longitudeDeg);
+    }
+    if (message.altitudeM !== undefined) {
+      writer.uint32(49).double(message.altitudeM);
+    }
+    if (message.receiverUnixSeconds !== undefined) {
+      writer.uint32(57).double(message.receiverUnixSeconds);
+    }
+    if (message.acceptedPulses !== 0) {
+      writer.uint32(64).uint64(message.acceptedPulses);
+    }
+    if (message.rejectedPulses !== 0) {
+      writer.uint32(72).uint64(message.rejectedPulses);
+    }
+    if (message.settled !== false) {
+      writer.uint32(80).bool(message.settled);
+    }
+    if (message.lockChangedUnixMs !== 0) {
+      writer.uint32(88).uint64(message.lockChangedUnixMs);
+    }
+    if (message.lockDeadlineUnixMs !== undefined) {
+      writer.uint32(96).uint64(message.lockDeadlineUnixMs);
+    }
+    if (message.warnOffsetNs !== 0) {
+      writer.uint32(104).uint64(message.warnOffsetNs);
+    }
+    if (message.muteOffsetNs !== 0) {
+      writer.uint32(112).uint64(message.muteOffsetNs);
+    }
+    if (message.frequencyStabilityPpb !== undefined) {
+      writer.uint32(121).double(message.frequencyStabilityPpb);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GpsStatus {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGpsStatus();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.receiverFix = reader.bool();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.satellites = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 25) {
+            break;
+          }
+
+          message.hdop = reader.double();
+          continue;
+        }
+        case 4: {
+          if (tag !== 33) {
+            break;
+          }
+
+          message.latitudeDeg = reader.double();
+          continue;
+        }
+        case 5: {
+          if (tag !== 41) {
+            break;
+          }
+
+          message.longitudeDeg = reader.double();
+          continue;
+        }
+        case 6: {
+          if (tag !== 49) {
+            break;
+          }
+
+          message.altitudeM = reader.double();
+          continue;
+        }
+        case 7: {
+          if (tag !== 57) {
+            break;
+          }
+
+          message.receiverUnixSeconds = reader.double();
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.acceptedPulses = longToNumber(reader.uint64());
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.rejectedPulses = longToNumber(reader.uint64());
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.settled = reader.bool();
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.lockChangedUnixMs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.lockDeadlineUnixMs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.warnOffsetNs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 14: {
+          if (tag !== 112) {
+            break;
+          }
+
+          message.muteOffsetNs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 15: {
+          if (tag !== 121) {
+            break;
+          }
+
+          message.frequencyStabilityPpb = reader.double();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): GpsStatus {
+    return {
+      receiverFix: isSet(object.receiverFix)
+        ? globalThis.Boolean(object.receiverFix)
+        : isSet(object.receiver_fix)
+        ? globalThis.Boolean(object.receiver_fix)
+        : false,
+      satellites: isSet(object.satellites) ? globalThis.Number(object.satellites) : undefined,
+      hdop: isSet(object.hdop) ? globalThis.Number(object.hdop) : undefined,
+      latitudeDeg: isSet(object.latitudeDeg)
+        ? globalThis.Number(object.latitudeDeg)
+        : isSet(object.latitude_deg)
+        ? globalThis.Number(object.latitude_deg)
+        : undefined,
+      longitudeDeg: isSet(object.longitudeDeg)
+        ? globalThis.Number(object.longitudeDeg)
+        : isSet(object.longitude_deg)
+        ? globalThis.Number(object.longitude_deg)
+        : undefined,
+      altitudeM: isSet(object.altitudeM)
+        ? globalThis.Number(object.altitudeM)
+        : isSet(object.altitude_m)
+        ? globalThis.Number(object.altitude_m)
+        : undefined,
+      receiverUnixSeconds: isSet(object.receiverUnixSeconds)
+        ? globalThis.Number(object.receiverUnixSeconds)
+        : isSet(object.receiver_unix_seconds)
+        ? globalThis.Number(object.receiver_unix_seconds)
+        : undefined,
+      acceptedPulses: isSet(object.acceptedPulses)
+        ? globalThis.Number(object.acceptedPulses)
+        : isSet(object.accepted_pulses)
+        ? globalThis.Number(object.accepted_pulses)
+        : 0,
+      rejectedPulses: isSet(object.rejectedPulses)
+        ? globalThis.Number(object.rejectedPulses)
+        : isSet(object.rejected_pulses)
+        ? globalThis.Number(object.rejected_pulses)
+        : 0,
+      settled: isSet(object.settled) ? globalThis.Boolean(object.settled) : false,
+      lockChangedUnixMs: isSet(object.lockChangedUnixMs)
+        ? globalThis.Number(object.lockChangedUnixMs)
+        : isSet(object.lock_changed_unix_ms)
+        ? globalThis.Number(object.lock_changed_unix_ms)
+        : 0,
+      lockDeadlineUnixMs: isSet(object.lockDeadlineUnixMs)
+        ? globalThis.Number(object.lockDeadlineUnixMs)
+        : isSet(object.lock_deadline_unix_ms)
+        ? globalThis.Number(object.lock_deadline_unix_ms)
+        : undefined,
+      warnOffsetNs: isSet(object.warnOffsetNs)
+        ? globalThis.Number(object.warnOffsetNs)
+        : isSet(object.warn_offset_ns)
+        ? globalThis.Number(object.warn_offset_ns)
+        : 0,
+      muteOffsetNs: isSet(object.muteOffsetNs)
+        ? globalThis.Number(object.muteOffsetNs)
+        : isSet(object.mute_offset_ns)
+        ? globalThis.Number(object.mute_offset_ns)
+        : 0,
+      frequencyStabilityPpb: isSet(object.frequencyStabilityPpb)
+        ? globalThis.Number(object.frequencyStabilityPpb)
+        : isSet(object.frequency_stability_ppb)
+        ? globalThis.Number(object.frequency_stability_ppb)
+        : undefined,
+    };
+  },
+
+  toJSON(message: GpsStatus): unknown {
+    const obj: any = {};
+    if (message.receiverFix !== false) {
+      obj.receiverFix = message.receiverFix;
+    }
+    if (message.satellites !== undefined) {
+      obj.satellites = Math.round(message.satellites);
+    }
+    if (message.hdop !== undefined) {
+      obj.hdop = message.hdop;
+    }
+    if (message.latitudeDeg !== undefined) {
+      obj.latitudeDeg = message.latitudeDeg;
+    }
+    if (message.longitudeDeg !== undefined) {
+      obj.longitudeDeg = message.longitudeDeg;
+    }
+    if (message.altitudeM !== undefined) {
+      obj.altitudeM = message.altitudeM;
+    }
+    if (message.receiverUnixSeconds !== undefined) {
+      obj.receiverUnixSeconds = message.receiverUnixSeconds;
+    }
+    if (message.acceptedPulses !== 0) {
+      obj.acceptedPulses = Math.round(message.acceptedPulses);
+    }
+    if (message.rejectedPulses !== 0) {
+      obj.rejectedPulses = Math.round(message.rejectedPulses);
+    }
+    if (message.settled !== false) {
+      obj.settled = message.settled;
+    }
+    if (message.lockChangedUnixMs !== 0) {
+      obj.lockChangedUnixMs = Math.round(message.lockChangedUnixMs);
+    }
+    if (message.lockDeadlineUnixMs !== undefined) {
+      obj.lockDeadlineUnixMs = Math.round(message.lockDeadlineUnixMs);
+    }
+    if (message.warnOffsetNs !== 0) {
+      obj.warnOffsetNs = Math.round(message.warnOffsetNs);
+    }
+    if (message.muteOffsetNs !== 0) {
+      obj.muteOffsetNs = Math.round(message.muteOffsetNs);
+    }
+    if (message.frequencyStabilityPpb !== undefined) {
+      obj.frequencyStabilityPpb = message.frequencyStabilityPpb;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<GpsStatus>): GpsStatus {
+    return GpsStatus.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<GpsStatus>): GpsStatus {
+    const message = createBaseGpsStatus();
+    message.receiverFix = object.receiverFix ?? false;
+    message.satellites = object.satellites ?? undefined;
+    message.hdop = object.hdop ?? undefined;
+    message.latitudeDeg = object.latitudeDeg ?? undefined;
+    message.longitudeDeg = object.longitudeDeg ?? undefined;
+    message.altitudeM = object.altitudeM ?? undefined;
+    message.receiverUnixSeconds = object.receiverUnixSeconds ?? undefined;
+    message.acceptedPulses = object.acceptedPulses ?? 0;
+    message.rejectedPulses = object.rejectedPulses ?? 0;
+    message.settled = object.settled ?? false;
+    message.lockChangedUnixMs = object.lockChangedUnixMs ?? 0;
+    message.lockDeadlineUnixMs = object.lockDeadlineUnixMs ?? undefined;
+    message.warnOffsetNs = object.warnOffsetNs ?? 0;
+    message.muteOffsetNs = object.muteOffsetNs ?? 0;
+    message.frequencyStabilityPpb = object.frequencyStabilityPpb ?? undefined;
+    return message;
+  },
+};
+
 function createBaseCellId(): CellId {
   return { cell: 0, sector: 0 };
 }
@@ -14193,6 +16312,9 @@ function createBaseMobileInfo(): MobileInfo {
     servingCell: undefined,
     accessSignal: undefined,
     recentAccessEbNtDb: [],
+    softHandoffLegs: [],
+    softHandoffHistory: [],
+    cellHistory: [],
   };
 }
 
@@ -14284,6 +16406,15 @@ export const MobileInfo: MessageFns<MobileInfo> = {
       writer.float(v);
     }
     writer.join();
+    for (const v of message.softHandoffLegs) {
+      SoftHandoffLeg.encode(v!, writer.uint32(258).fork()).join();
+    }
+    for (const v of message.softHandoffHistory) {
+      SoftHandoffEvent.encode(v!, writer.uint32(266).fork()).join();
+    }
+    for (const v of message.cellHistory) {
+      CellHistoryEvent.encode(v!, writer.uint32(290).fork()).join();
+    }
     return writer;
   },
 
@@ -14528,6 +16659,30 @@ export const MobileInfo: MessageFns<MobileInfo> = {
 
           break;
         }
+        case 32: {
+          if (tag !== 258) {
+            break;
+          }
+
+          message.softHandoffLegs.push(SoftHandoffLeg.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 33: {
+          if (tag !== 266) {
+            break;
+          }
+
+          message.softHandoffHistory.push(SoftHandoffEvent.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 36: {
+          if (tag !== 290) {
+            break;
+          }
+
+          message.cellHistory.push(CellHistoryEvent.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -14655,6 +16810,21 @@ export const MobileInfo: MessageFns<MobileInfo> = {
         : globalThis.Array.isArray(object?.recent_access_eb_nt_db)
         ? object.recent_access_eb_nt_db.map((e: any) => globalThis.Number(e))
         : [],
+      softHandoffLegs: globalThis.Array.isArray(object?.softHandoffLegs)
+        ? object.softHandoffLegs.map((e: any) => SoftHandoffLeg.fromJSON(e))
+        : globalThis.Array.isArray(object?.soft_handoff_legs)
+        ? object.soft_handoff_legs.map((e: any) => SoftHandoffLeg.fromJSON(e))
+        : [],
+      softHandoffHistory: globalThis.Array.isArray(object?.softHandoffHistory)
+        ? object.softHandoffHistory.map((e: any) => SoftHandoffEvent.fromJSON(e))
+        : globalThis.Array.isArray(object?.soft_handoff_history)
+        ? object.soft_handoff_history.map((e: any) => SoftHandoffEvent.fromJSON(e))
+        : [],
+      cellHistory: globalThis.Array.isArray(object?.cellHistory)
+        ? object.cellHistory.map((e: any) => CellHistoryEvent.fromJSON(e))
+        : globalThis.Array.isArray(object?.cell_history)
+        ? object.cell_history.map((e: any) => CellHistoryEvent.fromJSON(e))
+        : [],
     };
   },
 
@@ -14744,6 +16914,15 @@ export const MobileInfo: MessageFns<MobileInfo> = {
     if (message.recentAccessEbNtDb?.length) {
       obj.recentAccessEbNtDb = message.recentAccessEbNtDb;
     }
+    if (message.softHandoffLegs?.length) {
+      obj.softHandoffLegs = message.softHandoffLegs.map((e) => SoftHandoffLeg.toJSON(e));
+    }
+    if (message.softHandoffHistory?.length) {
+      obj.softHandoffHistory = message.softHandoffHistory.map((e) => SoftHandoffEvent.toJSON(e));
+    }
+    if (message.cellHistory?.length) {
+      obj.cellHistory = message.cellHistory.map((e) => CellHistoryEvent.toJSON(e));
+    }
     return obj;
   },
 
@@ -14790,6 +16969,822 @@ export const MobileInfo: MessageFns<MobileInfo> = {
       ? AccessSignal.fromPartial(object.accessSignal)
       : undefined;
     message.recentAccessEbNtDb = object.recentAccessEbNtDb?.map((e) => e) || [];
+    message.softHandoffLegs = object.softHandoffLegs?.map((e) => SoftHandoffLeg.fromPartial(e)) || [];
+    message.softHandoffHistory = object.softHandoffHistory?.map((e) => SoftHandoffEvent.fromPartial(e)) || [];
+    message.cellHistory = object.cellHistory?.map((e) => CellHistoryEvent.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseSeenPilot(): SeenPilot {
+  return { pilotPn: 0, ecIoDb: 0, cell: undefined };
+}
+
+export const SeenPilot: MessageFns<SeenPilot> = {
+  encode(message: SeenPilot, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.pilotPn !== 0) {
+      writer.uint32(8).uint32(message.pilotPn);
+    }
+    if (message.ecIoDb !== 0) {
+      writer.uint32(21).float(message.ecIoDb);
+    }
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(26).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SeenPilot {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSeenPilot();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.pilotPn = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 21) {
+            break;
+          }
+
+          message.ecIoDb = reader.float();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SeenPilot {
+    return {
+      pilotPn: isSet(object.pilotPn)
+        ? globalThis.Number(object.pilotPn)
+        : isSet(object.pilot_pn)
+        ? globalThis.Number(object.pilot_pn)
+        : 0,
+      ecIoDb: isSet(object.ecIoDb)
+        ? globalThis.Number(object.ecIoDb)
+        : isSet(object.ec_io_db)
+        ? globalThis.Number(object.ec_io_db)
+        : 0,
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+    };
+  },
+
+  toJSON(message: SeenPilot): unknown {
+    const obj: any = {};
+    if (message.pilotPn !== 0) {
+      obj.pilotPn = Math.round(message.pilotPn);
+    }
+    if (message.ecIoDb !== 0) {
+      obj.ecIoDb = message.ecIoDb;
+    }
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SeenPilot>): SeenPilot {
+    return SeenPilot.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SeenPilot>): SeenPilot {
+    const message = createBaseSeenPilot();
+    message.pilotPn = object.pilotPn ?? 0;
+    message.ecIoDb = object.ecIoDb ?? 0;
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    return message;
+  },
+};
+
+function createBaseCellHistoryEvent(): CellHistoryEvent {
+  return {
+    timeMs: 0,
+    kind: 0,
+    cell: undefined,
+    pilotEcIoDb: undefined,
+    otherPilots: [],
+    movedFrom: undefined,
+    registrationType: undefined,
+    callStartCell: undefined,
+    callDurationS: 0,
+    callHandoffs: 0,
+  };
+}
+
+export const CellHistoryEvent: MessageFns<CellHistoryEvent> = {
+  encode(message: CellHistoryEvent, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.timeMs !== 0) {
+      writer.uint32(8).uint64(message.timeMs);
+    }
+    if (message.kind !== 0) {
+      writer.uint32(16).int32(message.kind);
+    }
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(26).fork()).join();
+    }
+    if (message.pilotEcIoDb !== undefined) {
+      writer.uint32(37).float(message.pilotEcIoDb);
+    }
+    for (const v of message.otherPilots) {
+      SeenPilot.encode(v!, writer.uint32(42).fork()).join();
+    }
+    if (message.movedFrom !== undefined) {
+      CellId.encode(message.movedFrom, writer.uint32(50).fork()).join();
+    }
+    if (message.registrationType !== undefined) {
+      writer.uint32(56).int32(message.registrationType);
+    }
+    if (message.callStartCell !== undefined) {
+      CellId.encode(message.callStartCell, writer.uint32(66).fork()).join();
+    }
+    if (message.callDurationS !== 0) {
+      writer.uint32(72).uint32(message.callDurationS);
+    }
+    if (message.callHandoffs !== 0) {
+      writer.uint32(80).uint32(message.callHandoffs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CellHistoryEvent {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCellHistoryEvent();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.timeMs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.kind = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 4: {
+          if (tag !== 37) {
+            break;
+          }
+
+          message.pilotEcIoDb = reader.float();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.otherPilots.push(SeenPilot.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.movedFrom = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.registrationType = reader.int32() as any;
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.callStartCell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.callDurationS = reader.uint32();
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.callHandoffs = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CellHistoryEvent {
+    return {
+      timeMs: isSet(object.timeMs)
+        ? globalThis.Number(object.timeMs)
+        : isSet(object.time_ms)
+        ? globalThis.Number(object.time_ms)
+        : 0,
+      kind: isSet(object.kind) ? cellHistoryKindFromJSON(object.kind) : 0,
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+      pilotEcIoDb: isSet(object.pilotEcIoDb)
+        ? globalThis.Number(object.pilotEcIoDb)
+        : isSet(object.pilot_ec_io_db)
+        ? globalThis.Number(object.pilot_ec_io_db)
+        : undefined,
+      otherPilots: globalThis.Array.isArray(object?.otherPilots)
+        ? object.otherPilots.map((e: any) => SeenPilot.fromJSON(e))
+        : globalThis.Array.isArray(object?.other_pilots)
+        ? object.other_pilots.map((e: any) => SeenPilot.fromJSON(e))
+        : [],
+      movedFrom: isSet(object.movedFrom)
+        ? CellId.fromJSON(object.movedFrom)
+        : isSet(object.moved_from)
+        ? CellId.fromJSON(object.moved_from)
+        : undefined,
+      registrationType: isSet(object.registrationType)
+        ? registrationTypeFromJSON(object.registrationType)
+        : isSet(object.registration_type)
+        ? registrationTypeFromJSON(object.registration_type)
+        : undefined,
+      callStartCell: isSet(object.callStartCell)
+        ? CellId.fromJSON(object.callStartCell)
+        : isSet(object.call_start_cell)
+        ? CellId.fromJSON(object.call_start_cell)
+        : undefined,
+      callDurationS: isSet(object.callDurationS)
+        ? globalThis.Number(object.callDurationS)
+        : isSet(object.call_duration_s)
+        ? globalThis.Number(object.call_duration_s)
+        : 0,
+      callHandoffs: isSet(object.callHandoffs)
+        ? globalThis.Number(object.callHandoffs)
+        : isSet(object.call_handoffs)
+        ? globalThis.Number(object.call_handoffs)
+        : 0,
+    };
+  },
+
+  toJSON(message: CellHistoryEvent): unknown {
+    const obj: any = {};
+    if (message.timeMs !== 0) {
+      obj.timeMs = Math.round(message.timeMs);
+    }
+    if (message.kind !== 0) {
+      obj.kind = cellHistoryKindToJSON(message.kind);
+    }
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    if (message.pilotEcIoDb !== undefined) {
+      obj.pilotEcIoDb = message.pilotEcIoDb;
+    }
+    if (message.otherPilots?.length) {
+      obj.otherPilots = message.otherPilots.map((e) => SeenPilot.toJSON(e));
+    }
+    if (message.movedFrom !== undefined) {
+      obj.movedFrom = CellId.toJSON(message.movedFrom);
+    }
+    if (message.registrationType !== undefined) {
+      obj.registrationType = registrationTypeToJSON(message.registrationType);
+    }
+    if (message.callStartCell !== undefined) {
+      obj.callStartCell = CellId.toJSON(message.callStartCell);
+    }
+    if (message.callDurationS !== 0) {
+      obj.callDurationS = Math.round(message.callDurationS);
+    }
+    if (message.callHandoffs !== 0) {
+      obj.callHandoffs = Math.round(message.callHandoffs);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<CellHistoryEvent>): CellHistoryEvent {
+    return CellHistoryEvent.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<CellHistoryEvent>): CellHistoryEvent {
+    const message = createBaseCellHistoryEvent();
+    message.timeMs = object.timeMs ?? 0;
+    message.kind = object.kind ?? 0;
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    message.pilotEcIoDb = object.pilotEcIoDb ?? undefined;
+    message.otherPilots = object.otherPilots?.map((e) => SeenPilot.fromPartial(e)) || [];
+    message.movedFrom = (object.movedFrom !== undefined && object.movedFrom !== null)
+      ? CellId.fromPartial(object.movedFrom)
+      : undefined;
+    message.registrationType = object.registrationType ?? undefined;
+    message.callStartCell = (object.callStartCell !== undefined && object.callStartCell !== null)
+      ? CellId.fromPartial(object.callStartCell)
+      : undefined;
+    message.callDurationS = object.callDurationS ?? 0;
+    message.callHandoffs = object.callHandoffs ?? 0;
+    return message;
+  },
+};
+
+function createBaseSoftHandoffEvent(): SoftHandoffEvent {
+  return {
+    timeMs: 0,
+    kind: 0,
+    cell: undefined,
+    pilotPn: 0,
+    walshCode: 0,
+    removalReason: 0,
+    fromCell: undefined,
+    fromWalshCode: 0,
+    activeSetPilotPns: [],
+  };
+}
+
+export const SoftHandoffEvent: MessageFns<SoftHandoffEvent> = {
+  encode(message: SoftHandoffEvent, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.timeMs !== 0) {
+      writer.uint32(8).uint64(message.timeMs);
+    }
+    if (message.kind !== 0) {
+      writer.uint32(16).int32(message.kind);
+    }
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(26).fork()).join();
+    }
+    if (message.pilotPn !== 0) {
+      writer.uint32(32).uint32(message.pilotPn);
+    }
+    if (message.walshCode !== 0) {
+      writer.uint32(40).uint32(message.walshCode);
+    }
+    if (message.removalReason !== 0) {
+      writer.uint32(48).int32(message.removalReason);
+    }
+    if (message.fromCell !== undefined) {
+      CellId.encode(message.fromCell, writer.uint32(58).fork()).join();
+    }
+    if (message.fromWalshCode !== 0) {
+      writer.uint32(64).uint32(message.fromWalshCode);
+    }
+    writer.uint32(74).fork();
+    for (const v of message.activeSetPilotPns) {
+      writer.uint32(v);
+    }
+    writer.join();
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SoftHandoffEvent {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSoftHandoffEvent();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.timeMs = longToNumber(reader.uint64());
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.kind = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.pilotPn = reader.uint32();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.walshCode = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.removalReason = reader.int32() as any;
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.fromCell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.fromWalshCode = reader.uint32();
+          continue;
+        }
+        case 9: {
+          if (tag === 72) {
+            message.activeSetPilotPns.push(reader.uint32());
+
+            continue;
+          }
+
+          if (tag === 74) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.activeSetPilotPns.push(reader.uint32());
+            }
+
+            continue;
+          }
+
+          break;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SoftHandoffEvent {
+    return {
+      timeMs: isSet(object.timeMs)
+        ? globalThis.Number(object.timeMs)
+        : isSet(object.time_ms)
+        ? globalThis.Number(object.time_ms)
+        : 0,
+      kind: isSet(object.kind) ? softHandoffEventKindFromJSON(object.kind) : 0,
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+      pilotPn: isSet(object.pilotPn)
+        ? globalThis.Number(object.pilotPn)
+        : isSet(object.pilot_pn)
+        ? globalThis.Number(object.pilot_pn)
+        : 0,
+      walshCode: isSet(object.walshCode)
+        ? globalThis.Number(object.walshCode)
+        : isSet(object.walsh_code)
+        ? globalThis.Number(object.walsh_code)
+        : 0,
+      removalReason: isSet(object.removalReason)
+        ? softHandoffRemovalReasonFromJSON(object.removalReason)
+        : isSet(object.removal_reason)
+        ? softHandoffRemovalReasonFromJSON(object.removal_reason)
+        : 0,
+      fromCell: isSet(object.fromCell)
+        ? CellId.fromJSON(object.fromCell)
+        : isSet(object.from_cell)
+        ? CellId.fromJSON(object.from_cell)
+        : undefined,
+      fromWalshCode: isSet(object.fromWalshCode)
+        ? globalThis.Number(object.fromWalshCode)
+        : isSet(object.from_walsh_code)
+        ? globalThis.Number(object.from_walsh_code)
+        : 0,
+      activeSetPilotPns: globalThis.Array.isArray(object?.activeSetPilotPns)
+        ? object.activeSetPilotPns.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.active_set_pilot_pns)
+        ? object.active_set_pilot_pns.map((e: any) => globalThis.Number(e))
+        : [],
+    };
+  },
+
+  toJSON(message: SoftHandoffEvent): unknown {
+    const obj: any = {};
+    if (message.timeMs !== 0) {
+      obj.timeMs = Math.round(message.timeMs);
+    }
+    if (message.kind !== 0) {
+      obj.kind = softHandoffEventKindToJSON(message.kind);
+    }
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    if (message.pilotPn !== 0) {
+      obj.pilotPn = Math.round(message.pilotPn);
+    }
+    if (message.walshCode !== 0) {
+      obj.walshCode = Math.round(message.walshCode);
+    }
+    if (message.removalReason !== 0) {
+      obj.removalReason = softHandoffRemovalReasonToJSON(message.removalReason);
+    }
+    if (message.fromCell !== undefined) {
+      obj.fromCell = CellId.toJSON(message.fromCell);
+    }
+    if (message.fromWalshCode !== 0) {
+      obj.fromWalshCode = Math.round(message.fromWalshCode);
+    }
+    if (message.activeSetPilotPns?.length) {
+      obj.activeSetPilotPns = message.activeSetPilotPns.map((e) => Math.round(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SoftHandoffEvent>): SoftHandoffEvent {
+    return SoftHandoffEvent.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SoftHandoffEvent>): SoftHandoffEvent {
+    const message = createBaseSoftHandoffEvent();
+    message.timeMs = object.timeMs ?? 0;
+    message.kind = object.kind ?? 0;
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    message.pilotPn = object.pilotPn ?? 0;
+    message.walshCode = object.walshCode ?? 0;
+    message.removalReason = object.removalReason ?? 0;
+    message.fromCell = (object.fromCell !== undefined && object.fromCell !== null)
+      ? CellId.fromPartial(object.fromCell)
+      : undefined;
+    message.fromWalshCode = object.fromWalshCode ?? 0;
+    message.activeSetPilotPns = object.activeSetPilotPns?.map((e) => e) || [];
+    return message;
+  },
+};
+
+function createBaseSoftHandoffLeg(): SoftHandoffLeg {
+  return {
+    cell: undefined,
+    pilotPn: 0,
+    walshCode: 0,
+    state: 0,
+    primary: false,
+    goodFrames: 0,
+    badFrames: 0,
+    usedFrames: 0,
+    oneWayDelay100ns: undefined,
+  };
+}
+
+export const SoftHandoffLeg: MessageFns<SoftHandoffLeg> = {
+  encode(message: SoftHandoffLeg, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(10).fork()).join();
+    }
+    if (message.pilotPn !== 0) {
+      writer.uint32(16).uint32(message.pilotPn);
+    }
+    if (message.walshCode !== 0) {
+      writer.uint32(24).uint32(message.walshCode);
+    }
+    if (message.state !== 0) {
+      writer.uint32(32).int32(message.state);
+    }
+    if (message.primary !== false) {
+      writer.uint32(40).bool(message.primary);
+    }
+    if (message.goodFrames !== 0) {
+      writer.uint32(48).uint64(message.goodFrames);
+    }
+    if (message.badFrames !== 0) {
+      writer.uint32(56).uint64(message.badFrames);
+    }
+    if (message.usedFrames !== 0) {
+      writer.uint32(64).uint64(message.usedFrames);
+    }
+    if (message.oneWayDelay100ns !== undefined) {
+      writer.uint32(72).uint32(message.oneWayDelay100ns);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SoftHandoffLeg {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSoftHandoffLeg();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.pilotPn = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.walshCode = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.state = reader.int32() as any;
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.primary = reader.bool();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.goodFrames = longToNumber(reader.uint64());
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.badFrames = longToNumber(reader.uint64());
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.usedFrames = longToNumber(reader.uint64());
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.oneWayDelay100ns = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SoftHandoffLeg {
+    return {
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+      pilotPn: isSet(object.pilotPn)
+        ? globalThis.Number(object.pilotPn)
+        : isSet(object.pilot_pn)
+        ? globalThis.Number(object.pilot_pn)
+        : 0,
+      walshCode: isSet(object.walshCode)
+        ? globalThis.Number(object.walshCode)
+        : isSet(object.walsh_code)
+        ? globalThis.Number(object.walsh_code)
+        : 0,
+      state: isSet(object.state) ? softHandoffLegStateFromJSON(object.state) : 0,
+      primary: isSet(object.primary) ? globalThis.Boolean(object.primary) : false,
+      goodFrames: isSet(object.goodFrames)
+        ? globalThis.Number(object.goodFrames)
+        : isSet(object.good_frames)
+        ? globalThis.Number(object.good_frames)
+        : 0,
+      badFrames: isSet(object.badFrames)
+        ? globalThis.Number(object.badFrames)
+        : isSet(object.bad_frames)
+        ? globalThis.Number(object.bad_frames)
+        : 0,
+      usedFrames: isSet(object.usedFrames)
+        ? globalThis.Number(object.usedFrames)
+        : isSet(object.used_frames)
+        ? globalThis.Number(object.used_frames)
+        : 0,
+      oneWayDelay100ns: isSet(object.oneWayDelay100ns)
+        ? globalThis.Number(object.oneWayDelay100ns)
+        : isSet(object.one_way_delay_100ns)
+        ? globalThis.Number(object.one_way_delay_100ns)
+        : undefined,
+    };
+  },
+
+  toJSON(message: SoftHandoffLeg): unknown {
+    const obj: any = {};
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    if (message.pilotPn !== 0) {
+      obj.pilotPn = Math.round(message.pilotPn);
+    }
+    if (message.walshCode !== 0) {
+      obj.walshCode = Math.round(message.walshCode);
+    }
+    if (message.state !== 0) {
+      obj.state = softHandoffLegStateToJSON(message.state);
+    }
+    if (message.primary !== false) {
+      obj.primary = message.primary;
+    }
+    if (message.goodFrames !== 0) {
+      obj.goodFrames = Math.round(message.goodFrames);
+    }
+    if (message.badFrames !== 0) {
+      obj.badFrames = Math.round(message.badFrames);
+    }
+    if (message.usedFrames !== 0) {
+      obj.usedFrames = Math.round(message.usedFrames);
+    }
+    if (message.oneWayDelay100ns !== undefined) {
+      obj.oneWayDelay100ns = Math.round(message.oneWayDelay100ns);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SoftHandoffLeg>): SoftHandoffLeg {
+    return SoftHandoffLeg.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SoftHandoffLeg>): SoftHandoffLeg {
+    const message = createBaseSoftHandoffLeg();
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    message.pilotPn = object.pilotPn ?? 0;
+    message.walshCode = object.walshCode ?? 0;
+    message.state = object.state ?? 0;
+    message.primary = object.primary ?? false;
+    message.goodFrames = object.goodFrames ?? 0;
+    message.badFrames = object.badFrames ?? 0;
+    message.usedFrames = object.usedFrames ?? 0;
+    message.oneWayDelay100ns = object.oneWayDelay100ns ?? undefined;
     return message;
   },
 };

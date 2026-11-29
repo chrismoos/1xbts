@@ -13289,6 +13289,8 @@ pub enum FdschMessage {
     ServiceResponse(ServiceResponseMessage),
     ServiceConnect(ServiceConnectMessage),
     PowerControl(PowerControlMessage),
+    HandoffDirection(crate::lac::handoff_messages::HandoffDirectionMessage),
+    NeighborListUpdate(crate::lac::handoff_messages::NeighborListUpdateMessage),
 }
 
 #[derive(Debug, Clone)]
@@ -13358,6 +13360,21 @@ impl FdschPdu {
             ),
             MessageId::ServiceConnect => decode_fdsch_service_connect(&mut bs)?,
             MessageId::PowerControl => FdschMessage::PowerControl(decode_power_control(&mut bs)?),
+            MessageId::ExtendedHandoffDirection => FdschMessage::HandoffDirection(
+                crate::lac::handoff_messages::HandoffDirectionMessage::from_ftch_sdu(
+                    crate::lac::handoff_messages::HandoffDirectionKind::Extended,
+                    &mut bs,
+                )?,
+            ),
+            MessageId::UniversalHandoffDirection => FdschMessage::HandoffDirection(
+                crate::lac::handoff_messages::HandoffDirectionMessage::from_ftch_sdu(
+                    crate::lac::handoff_messages::HandoffDirectionKind::Universal,
+                    &mut bs,
+                )?,
+            ),
+            MessageId::NeighborListUpdate => FdschMessage::NeighborListUpdate(
+                crate::lac::handoff_messages::NeighborListUpdateMessage::from_ftch_sdu(&mut bs)?,
+            ),
             _ => {
                 return Err(format!(
                     "unsupported f-dsch body decode for {}",
@@ -13479,6 +13496,19 @@ impl FdschPdu {
                 m.action_time,
                 m.forward_parameters_included as u8,
                 m.reverse_parameters_included as u8,
+            ),
+            FdschMessage::HandoffDirection(m) => format!(
+                "HandoffDirection(hdm_seq={}, action_time={:?}, pilots={:?})",
+                m.hdm_seq,
+                m.action_time,
+                m.pilots
+                    .iter()
+                    .map(|pilot| (pilot.pilot_pn, pilot.code_chan))
+                    .collect::<Vec<_>>(),
+            ),
+            FdschMessage::NeighborListUpdate(m) => format!(
+                "NeighborListUpdate(pilot_inc={}, neighbors={:?})",
+                m.pilot_inc, m.neighbor_pns,
             ),
         };
         format!(

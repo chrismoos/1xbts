@@ -79,6 +79,82 @@ pub(super) fn cam_radio_config(
         })
 }
 
+struct CommitParameters {
+    for_rc: u8,
+    rev_rc: u8,
+    fpc_subchan_gain: u8,
+    rev_fch_gating_mode: bool,
+    join: Option<cdma_common::traffic::TrafficJoin>,
+}
+
+fn commit_session(
+    controller: &TrafficResourceService,
+    ccr: CallConnectionReference,
+    session: &mut Session,
+    parameters: CommitParameters,
+    events: &mut Vec<AbisAgentEvent>,
+) {
+    let CommitParameters {
+        for_rc,
+        rev_rc,
+        fpc_subchan_gain,
+        rev_fch_gating_mode,
+        join,
+    } = parameters;
+    let walsh_code = session.walsh_code;
+    let Some(lc_gen) = session.lc_gen.take() else {
+        warn!(
+            "abis_agent: session walsh {} already consumed lc_gen",
+            walsh_code
+        );
+        return;
+    };
+    let rev_fch_gating_mode = rev_fch_gating_mode && reverse_fch_gating_supported(rev_rc);
+
+    match for_rc {
+        r if r >= 3 => {
+            let channel = controller.commit_rc3_traffic(walsh_code, lc_gen, fpc_subchan_gain);
+            channel.channel.set_rev_fch_gating_mode(rev_fch_gating_mode);
+        }
+        2 => {
+            controller.commit_rc2_traffic(walsh_code, lc_gen, fpc_subchan_gain);
+        }
+        _ => {
+            controller.commit_rc1_traffic(walsh_code, lc_gen, fpc_subchan_gain);
+        }
+    }
+
+    controller.install_rx_request(super::handle::TrafficRxRequest {
+        long_code_privacy: session.privacy.clone(),
+        walsh_code,
+        esn: session.esn,
+        assigned_rev_rc: rev_rc,
+        preamble_num_pcgs: None,
+        rev_fch_gating_mode,
+        join,
+    });
+    session.committed = true;
+
+    if session.setup.state() == TrafficSetupState::Connected && session.traffic_lac.is_none() {
+        session.traffic_lac = Some(TrafficChannelArqState::new(TrafficArqConfig::default()));
+    }
+
+    info!(
+        "abis_agent: committed traffic channel walsh={} RC{}/{} for CCR {:?}{}",
+        walsh_code,
+        for_rc,
+        rev_rc,
+        ccr,
+        if join.is_some() {
+            " (soft handoff addition)"
+        } else {
+            ""
+        }
+    );
+
+    events.push(AbisAgentEvent::TrafficConnected { ccr, walsh_code });
+}
+
 pub const RADIO_LINK_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// A channel with fewer than `RADIO_LINK_MIN_VALID_FRAMES` valid reverse frames
 /// in this long is released.
@@ -88,6 +164,14 @@ const RADIO_LINK_LOSS: Duration = Duration::from_secs(4);
 const RADIO_LINK_MIN_VALID_FRAMES: usize = 10;
 const _: () = assert!(RADIO_LINK_MIN_VALID_FRAMES <= super::power_control::VALID_FRAME_HISTORY);
 const RADIO_LINK_NEVER_UP: Duration = Duration::from_secs(5);
+/// A base station added in soft handoff finds the mobile within a few frames
+/// or not at all, so it asks for release sooner. The BSC normally drops such
+/// a leg first, on its own configured bound.
+const JOIN_NEVER_UP: Duration = Duration::from_secs(4);
+/// CDMA Serving One Way Delay is in units of 100 ns (A.S0003-A §7.24). §7.30
+/// states no unit for CDMA Target One Way Delay, which is read the same way.
+const ONE_WAY_DELAY_UNIT_NS: u64 = 100;
+const NS_PER_SECOND: u64 = 1_000_000_000;
 /// A.S0003-A §6.2.19 Trelreqb: the BTS resends a BTS Release Request the BSC
 /// has not answered.
 const RELEASE_REQUEST_RESEND: Duration = Duration::from_secs(5);
@@ -113,6 +197,46 @@ struct Session {
     set_up_at: Instant,
     release_requested_at: Option<Instant>,
     release_request_resent: bool,
+    /// Set for a soft handoff addition, which commits without a channel
+    /// assignment message.
+    join: Option<SessionJoin>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionJoin {
+    for_rc: u8,
+    rev_rc: u8,
+    expected_delay_chips: u32,
+}
+
+/// Radio configuration of a call from the standard BTS Setup elements. The
+/// first physical channel is IS-95 for RC1 and RC2, where the service option's
+/// multiplex option tells them apart, and FCH for RC3.
+fn join_radio_config(setup: &BtsSetupMessage) -> (u8, u8) {
+    const RC3: u8 = 3;
+    const RC1: u8 = 1;
+    let is_95 = setup
+        .physical_channel_info
+        .as_ref()
+        .and_then(|info| info.physical_channels.first())
+        .is_some_and(|channel| *channel == PhysicalChannelType::Is95);
+    if !is_95 {
+        return (RC3, RC3);
+    }
+    let rc = setup
+        .service_option
+        .and_then(|so| crate::lac::paging_messages::service_option_default_rc(so.0))
+        .unwrap_or(RC1);
+    (rc, rc)
+}
+
+/// Chips the mobile's signal is expected behind system time at a base station
+/// added in soft handoff: its transmit timing follows the serving cell's
+/// forward path, and the signal then crosses the path to this one.
+fn join_expected_delay_chips(serving_100ns: u16, target_100ns: u16) -> u32 {
+    let delay_ns = (u64::from(serving_100ns) + u64::from(target_100ns)) * ONE_WAY_DELAY_UNIT_NS;
+    let chips = delay_ns * cdma_common::consts::SR1_CHIP_RATE_HZ as u64 / NS_PER_SECOND;
+    chips as u32
 }
 
 /// Events emitted by the agent to BTS-internal consumers.
@@ -519,7 +643,14 @@ impl AbisAgent {
                 power_control.valid_frame_at(session.walsh_code, RADIO_LINK_MIN_VALID_FRAMES - 1);
             let lost_link = match last_valid {
                 Some(at) => now.saturating_duration_since(at) >= RADIO_LINK_LOSS,
-                None => now.saturating_duration_since(session.set_up_at) >= RADIO_LINK_NEVER_UP,
+                None => {
+                    let never_up = if session.join.is_some() {
+                        JOIN_NEVER_UP
+                    } else {
+                        RADIO_LINK_NEVER_UP
+                    };
+                    now.saturating_duration_since(session.set_up_at) >= never_up
+                }
             };
             if lost_link {
                 lost.push((ccr, session.walsh_code, last_valid));
@@ -691,11 +822,17 @@ impl AbisAgent {
                 return;
             }
         };
+        let private_active = setup
+            .privacy_info
+            .as_ref()
+            .is_some_and(|info| info.private_long_code_active());
         let privacy = private_mask.map(|mask| {
-            Arc::new(cdma_common::phy::long_code_privacy::LongCodePrivacy::new(
-                lc_gen.mask(),
-                mask,
-            ))
+            use cdma_common::phy::long_code_privacy::LongCodePrivacy;
+            Arc::new(if private_active {
+                LongCodePrivacy::new_private(lc_gen.mask(), mask)
+            } else {
+                LongCodePrivacy::new(lc_gen.mask(), mask)
+            })
         });
         lc_gen = lc_gen.with_privacy(privacy.clone());
 
@@ -705,10 +842,27 @@ impl AbisAgent {
         };
 
         let sch_walsh_code: Option<u8> = None;
-        info!(
-            "abis_agent: reserved Walsh code {} for CCR {:?} (channel pending ECAM/SCH burst)",
-            walsh_code, ccr
-        );
+        let join = setup.cdma_target_one_way_delay.map(|target| {
+            let (for_rc, rev_rc) = join_radio_config(&setup);
+            SessionJoin {
+                for_rc,
+                rev_rc,
+                expected_delay_chips: join_expected_delay_chips(
+                    setup.cdma_serving_one_way_delay.delay_100ns,
+                    target.0,
+                ),
+            }
+        });
+        match join {
+            Some(join) => info!(
+                "abis_agent: reserved Walsh code {} for CCR {:?}, soft handoff addition RC{}/{} expected delay {} chips",
+                walsh_code, ccr, join.for_rc, join.rev_rc, join.expected_delay_chips
+            ),
+            None => info!(
+                "abis_agent: reserved Walsh code {} for CCR {:?} (channel pending ECAM/SCH burst)",
+                walsh_code, ccr
+            ),
+        }
 
         let mut setup_proc = TrafficSetupProcedure::new(ccr);
         if let Err(e) = setup_proc.start_setup(&setup) {
@@ -774,6 +928,7 @@ impl AbisAgent {
                             set_up_at: Instant::now(),
                             release_requested_at: None,
                             release_request_resent: false,
+                            join,
                         },
                     );
                     responses.push(msg);
@@ -853,6 +1008,12 @@ impl AbisAgent {
             }
             return;
         }
+        // The start time is chosen on the air clock that runs the F-SCH, so the
+        // value the BSC copies into the ESCAM matches the frame the channel starts on.
+        let start_time_mod32 = crate::channels::f_sch_rc3::sch_start_time_after(
+            self.controller.air_clock().now_chip_or_host(),
+            request_info.start_time_unit,
+        );
         let sch_code = if let Some(code) = session.sch_walsh_code {
             code
         } else {
@@ -863,7 +1024,7 @@ impl AbisAgent {
                 sch_gain_linear,
                 profile,
                 request_info.start_time_unit,
-                request_info.forward_supplemental_channel_start_time,
+                start_time_mod32,
             ) {
                 Some((code, _ch)) => {
                     session.sch_walsh_code = Some(code);
@@ -898,6 +1059,7 @@ impl AbisAgent {
         response_info.forward_code_channel_index = sch_code as u16;
         response_info.pilot_pn_code = self.config.pilot_pn;
         response_info.forward_supplemental_channel_rate = profile.num_bits_idx;
+        response_info.forward_supplemental_channel_start_time = start_time_mod32;
         let response = BurstResponseMessage {
             call_connection_reference: Some(ccr),
             correlation_id: request.correlation_id,
@@ -914,8 +1076,8 @@ impl AbisAgent {
             && let Some(msg) = abis_message_from_typed(&bytes)
         {
             info!(
-                "abis_agent: BurstResponse CCR {:?} F-SCH W({})={} rate={}",
-                ccr, profile.walsh_len, sch_code, profile.rate_bps
+                "abis_agent: BurstResponse CCR {:?} F-SCH W({})={} rate={} start_time_mod32={}",
+                ccr, profile.walsh_len, sch_code, profile.rate_bps, start_time_mod32
             );
             responses.push(msg);
         }
@@ -991,6 +1153,26 @@ impl AbisAgent {
             if let Some(msg) = abis_message_from_typed(&bytes) {
                 responses.push(msg);
             }
+        }
+
+        if let Some(join) = session.join
+            && !session.committed
+        {
+            commit_session(
+                &self.controller,
+                ccr,
+                session,
+                CommitParameters {
+                    for_rc: join.for_rc,
+                    rev_rc: join.rev_rc,
+                    fpc_subchan_gain: cdma_common::traffic::FPC_SUBCHAN_GAIN,
+                    rev_fch_gating_mode: false,
+                    join: Some(cdma_common::traffic::TrafficJoin {
+                        expected_delay_chips: join.expected_delay_chips,
+                    }),
+                },
+                _events,
+            );
         }
 
         if session.setup.state() == TrafficSetupState::Connected {
@@ -1286,7 +1468,7 @@ impl AbisAgent {
             kind, walsh_code, for_rc, rev_rc, fpc_subchan_gain
         );
 
-        let Some((_ccr, session)) = self
+        let Some((ccr, session)) = self
             .sessions
             .iter_mut()
             .find(|(_, s)| s.walsh_code == walsh_code && !s.committed)
@@ -1297,56 +1479,19 @@ impl AbisAgent {
             );
             return true;
         };
-
-        let Some(lc_gen) = session.lc_gen.take() else {
-            warn!(
-                "abis_agent: session walsh {} already consumed lc_gen",
-                walsh_code
-            );
-            return true;
-        };
-
-        match for_rc {
-            r if r >= 3 => {
-                let channel =
-                    self.controller
-                        .commit_rc3_traffic(walsh_code, lc_gen, fpc_subchan_gain);
-                channel.channel.set_rev_fch_gating_mode(
-                    rev_fch_gating_mode && reverse_fch_gating_supported(rev_rc),
-                );
-            }
-            2 => {
-                self.controller
-                    .commit_rc2_traffic(walsh_code, lc_gen, fpc_subchan_gain);
-            }
-            _ => {
-                self.controller
-                    .commit_rc1_traffic(walsh_code, lc_gen, fpc_subchan_gain);
-            }
-        }
-
-        let rx_request = super::handle::TrafficRxRequest {
-            long_code_privacy: session.privacy.clone(),
-            walsh_code,
-            esn: session.esn,
-            assigned_rev_rc: rev_rc,
-            preamble_num_pcgs: None,
-            rev_fch_gating_mode: rev_fch_gating_mode && reverse_fch_gating_supported(rev_rc),
-        };
-        self.controller.install_rx_request(rx_request);
-        session.committed = true;
-
-        if session.setup.state() == TrafficSetupState::Connected && session.traffic_lac.is_none() {
-            session.traffic_lac = Some(TrafficChannelArqState::new(TrafficArqConfig::default()));
-        }
-
-        let ccr = *_ccr;
-        info!(
-            "abis_agent: committed traffic channel walsh={} RC{}/{} for CCR {:?}",
-            walsh_code, for_rc, rev_rc, ccr
+        commit_session(
+            &self.controller,
+            *ccr,
+            session,
+            CommitParameters {
+                for_rc,
+                rev_rc,
+                fpc_subchan_gain,
+                rev_fch_gating_mode,
+                join: None,
+            },
+            events,
         );
-
-        events.push(AbisAgentEvent::TrafficConnected { ccr, walsh_code });
         true
     }
 
@@ -1579,6 +1724,7 @@ mod tests {
     fn minimal_access_event(imsi: &str, msg_seq: u8) -> AccessChannelEvent {
         let (imsi_m_s1, imsi_m_s2) = cdma_common::paging::imsi_s_from_imsi(imsi).unwrap();
         AccessChannelEvent {
+            pilot_report: None,
             access_signal: Default::default(),
             event_id: "test-access".to_string(),
             chip_start: 0,
@@ -1769,6 +1915,186 @@ mod tests {
         };
         let bytes = setup.encode().unwrap();
         decode(&bytes).unwrap()
+    }
+
+    /// A BTS Setup for a soft handoff addition: it includes a target one-way
+    /// delay, and the physical channel type and service option give the RC.
+    fn make_join_setup(
+        ccr: CallConnectionReference,
+        esn: u32,
+        physical_channel: PhysicalChannelType,
+        service_option: u16,
+        serving_100ns: u16,
+        target_100ns: u16,
+    ) -> AbisMessage {
+        let setup = BtsSetupMessage {
+            call_connection_reference: ccr,
+            band_class: None,
+            privacy_info: None,
+            sdu_id: None,
+            mobile_identities: vec![MobileIdentity::Esn(esn)],
+            physical_channel_info: Some(PhysicalChannelInfo {
+                frame_offset: 0,
+                pilot_gating_rate: PilotGatingRate::Full,
+                arfcn: 283,
+                otd: false,
+                physical_channels: vec![physical_channel],
+            }),
+            service_option: Some(ServiceOption(service_option)),
+            paca_timestamp: None,
+            quality_of_service_parameters: None,
+            connect_information: Vec::new(),
+            abis_originating_id: None,
+            cdma_serving_one_way_delay: CdmaServingOneWayDelay {
+                cell: CellId {
+                    cell: 0x100,
+                    sector: 0x01,
+                },
+                delay_100ns: serving_100ns,
+            },
+            cdma_target_one_way_delay: Some(cdma_abis::control::typed::CdmaTargetOneWayDelay(
+                target_100ns,
+            )),
+            walsh_code_assignment_request: true,
+        };
+        decode(&setup.encode().unwrap()).unwrap()
+    }
+
+    fn join_agent() -> (AbisAgent, Arc<TrafficResourceService>) {
+        let controller = Arc::new(TrafficResourceService::new());
+        controller
+            .walsh_allocator()
+            .lock()
+            .reserve_system_channels(0, 1, 32);
+        (
+            AbisAgent::new(test_config(), controller.clone()),
+            controller,
+        )
+    }
+
+    #[test]
+    fn a_soft_handoff_addition_to_a_private_call_starts_on_the_private_long_code() {
+        use cdma_common::consts::SERVICE_OPTION_EVRC_A;
+        const PRIVATE_MASK: u64 = 0x2AA_AAAA_AAAA;
+        for active in [false, true] {
+            let (mut agent, controller) = join_agent();
+            let ccr = test_ccr();
+            let mut setup = BtsSetupMessage::decode(
+                &encode(&make_join_setup(
+                    ccr,
+                    0xBEEF,
+                    PhysicalChannelType::Fch,
+                    SERVICE_OPTION_EVRC_A,
+                    0,
+                    0,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            setup.privacy_info = Some(
+                cdma_abis::control::typed::PrivacyInfo::private_long_code_with_status(
+                    PRIVATE_MASK,
+                    active,
+                )
+                .unwrap(),
+            );
+            agent.handle_message(&decode(&setup.encode().unwrap()).unwrap());
+            let walsh_code = agent.walsh_code_for(&ccr).expect("reserved Walsh code");
+            agent.handle_message(&make_connect_ack(ccr, walsh_code));
+            let privacy = controller
+                .long_code_privacy(walsh_code)
+                .expect("privacy installed");
+            assert_eq!(privacy.is_private_at(1), active);
+            assert_eq!(privacy.mask_at(1) == PRIVATE_MASK, active);
+            let requests = controller.traffic_rx_pool().lock().clone();
+            let request_privacy = requests[0]
+                .long_code_privacy
+                .as_ref()
+                .expect("receiver uses the same privacy");
+            assert_eq!(request_privacy.is_private_at(1), active);
+        }
+    }
+
+    #[test]
+    fn a_soft_handoff_addition_commits_at_connect_ack_without_an_assignment() {
+        use cdma_common::consts::SERVICE_OPTION_EVRC_A;
+        let (mut agent, controller) = join_agent();
+        let ccr = test_ccr();
+        // 8138 ns is ten chips each way.
+        agent.handle_message(&make_join_setup(
+            ccr,
+            0xBEEF,
+            PhysicalChannelType::Fch,
+            SERVICE_OPTION_EVRC_A,
+            81,
+            81,
+        ));
+        let walsh_code = agent.walsh_code_for(&ccr).expect("reserved Walsh code");
+        assert!(controller.traffic_rx_pool().lock().is_empty());
+
+        let (_, events) = agent.handle_message(&make_connect_ack(ccr, walsh_code));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AbisAgentEvent::TrafficConnected { .. }))
+        );
+        let requests = controller.traffic_rx_pool().lock().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].assigned_rev_rc, 3);
+        assert_eq!(requests[0].esn, 0xBEEF);
+        let join = requests[0].join.expect("join request");
+        assert_eq!(join.expected_delay_chips, 19);
+    }
+
+    #[test]
+    fn a_soft_handoff_addition_takes_its_rc_from_the_channel_type_and_service_option() {
+        use cdma_common::consts::{SERVICE_OPTION_EVRC_A, SERVICE_OPTION_QCELP13};
+        for (channel, service_option, rev_rc) in [
+            (PhysicalChannelType::Is95, SERVICE_OPTION_EVRC_A, 1),
+            (PhysicalChannelType::Is95, SERVICE_OPTION_QCELP13, 2),
+            (PhysicalChannelType::Fch, SERVICE_OPTION_EVRC_A, 3),
+        ] {
+            let (mut agent, controller) = join_agent();
+            let ccr = test_ccr();
+            agent.handle_message(&make_join_setup(ccr, 0xBEEF, channel, service_option, 0, 0));
+            let walsh_code = agent.walsh_code_for(&ccr).unwrap();
+            agent.handle_message(&make_connect_ack(ccr, walsh_code));
+            let requests = controller.traffic_rx_pool().lock().clone();
+            assert_eq!(requests[0].assigned_rev_rc, rev_rc);
+        }
+    }
+
+    #[test]
+    fn a_first_assignment_still_waits_for_the_assignment_message() {
+        let (mut agent, controller) = join_agent();
+        let ccr = test_ccr();
+        agent.handle_message(&make_bts_setup(ccr, 0xBEEF));
+        let walsh_code = agent.walsh_code_for(&ccr).unwrap();
+        let (_, events) = agent.handle_message(&make_connect_ack(ccr, walsh_code));
+        assert!(events.is_empty());
+        assert!(controller.traffic_rx_pool().lock().is_empty());
+    }
+
+    #[test]
+    fn a_soft_handoff_addition_that_never_decodes_is_released_sooner() {
+        let (mut agent, _controller) = join_agent();
+        let ccr = test_ccr();
+        agent.handle_message(&make_join_setup(
+            ccr,
+            0xBEEF,
+            PhysicalChannelType::Fch,
+            cdma_common::consts::SERVICE_OPTION_EVRC_A,
+            0,
+            0,
+        ));
+        let walsh_code = agent.walsh_code_for(&ccr).unwrap();
+        agent.handle_message(&make_connect_ack(ccr, walsh_code));
+        let start = Instant::now();
+        let (early, _) = agent.check_radio_links(start + JOIN_NEVER_UP / 2);
+        assert!(early.is_empty());
+        let (responses, _) = agent.check_radio_links(start + JOIN_NEVER_UP * 2);
+        assert_eq!(responses.len(), 1, "expected one BTS Release Request");
+        assert!(JOIN_NEVER_UP < RADIO_LINK_NEVER_UP);
     }
 
     fn make_connect_ack(ccr: CallConnectionReference, walsh_code: u8) -> AbisMessage {

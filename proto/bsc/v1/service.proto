@@ -136,6 +136,8 @@ message AccessEvent {
     AccessServiceResponse service_response = 45;
     AccessPowerMeasurementReport power_measurement_report = 46;
     AccessAuthChallengeResponse auth_challenge_response = 50;
+    AccessPilotStrengthMeasurement pilot_strength_measurement = 51;
+    AccessHandoffCompletion handoff_completion = 52;
   }
   optional uint32 traffic_walsh_code = 35;
   bool is_preamble_only = 36;
@@ -261,6 +263,37 @@ message AccessAuthentication {
   uint32 count = 3;
   // Broadcast RAND whose 8 most significant bits equal RANDC, when one matched.
   optional uint32 rand = 4;
+}
+
+// Pilot Strength Measurement Message (PSMM). C.S0005-E 2.7.2.3.2.5.
+// Reports the reference pilot and every other pilot the mobile is asking to
+// keep in or add to its Active Set.
+message AccessPilotStrengthMeasurement {
+  // PN offset of the mobile's time reference pilot.
+  uint32 ref_pn = 1;
+  // Reference pilot strength, -2 x 10 log10(Ec/Io), in 0.5 dB steps.
+  uint32 pilot_strength = 2;
+  // Whether the mobile wants the reference pilot kept in the Active Set.
+  bool keep = 3;
+  repeated AccessPilotReport pilots = 4;
+}
+
+// Handoff Completion Message (C.S0005-E 2.7.2.3.2.10).
+message AccessHandoffCompletion {
+  // HDM_SEQ of the Handoff Direction Message the mobile acted on.
+  uint32 last_hdm_seq = 1;
+  // Pilot PN offsets of the mobile's Active Set, in units of 64 chips.
+  repeated uint32 pilot_pns = 2;
+}
+
+message AccessPilotReport {
+  // PILOT_PN_PHASE, the pilot's arrival phase in chips.
+  uint32 pilot_pn_phase = 1;
+  // Pilot PN offset nearest to PILOT_PN_PHASE, in units of 64 chips.
+  uint32 pilot_pn = 2;
+  // -2 x 10 log10(Ec/Io), in 0.5 dB steps.
+  uint32 pilot_strength = 3;
+  bool keep = 4;
 }
 
 // Authentication Challenge Response Message (C.S0005-E §2.7.1.3.2.6, §2.7.2.3.2.2).
@@ -441,11 +474,51 @@ message TrafficEvent {
     TrafficServiceRequest service_request = 25;
     ForwardAuthenticationChallenge auth_challenge = 26;
     ForwardSsdUpdate ssd_update = 27;
+    TrafficHandoffDirection handoff_direction = 28;
+    TrafficNeighborListUpdate neighbor_list_update = 29;
   }
   // Voice call sub-state (e.g. "WaitingServiceConnect", "Alerting", "Connected", "Releasing")
   optional string voice_call_state = 24;
   // Cell carrying the traffic channel the message went out on.
   optional CellId cell = 13;
+}
+
+enum HandoffDirectionKind {
+  HANDOFF_DIRECTION_KIND_UNSPECIFIED = 0;
+  // Extended Handoff Direction Message (C.S0005-E 3.7.3.3.2.17).
+  HANDOFF_DIRECTION_KIND_EXTENDED = 1;
+  // Universal Handoff Direction Message (C.S0005-E 3.7.3.3.2.36).
+  HANDOFF_DIRECTION_KIND_UNIVERSAL = 2;
+}
+
+message TrafficActiveSetPilot {
+  // Pilot PN offset in units of 64 chips.
+  uint32 pilot_pn = 1;
+  // The pilot sends the same power control bits as the pilot before it.
+  bool pwr_comb_ind = 2;
+  // Walsh code of the Forward Fundamental Channel on this pilot.
+  uint32 code_chan = 3;
+}
+
+// Handoff Direction Message that changes the Active Set and nothing else.
+message TrafficHandoffDirection {
+  HandoffDirectionKind kind = 1;
+  uint32 hdm_seq = 2;
+  // System Time in units of 80 ms modulo 64 at which the handoff takes
+  // effect. Absent for the implicit action time.
+  optional uint32 action_time = 3;
+  repeated TrafficActiveSetPilot pilots = 4;
+  // FPC_SUBCHAN_GAIN in units of 0.25 dB. Universal only.
+  optional uint32 fpc_subchan_gain = 5;
+  // REV_FCH_GATING_MODE. Universal only.
+  optional bool rev_fch_gating_mode = 6;
+}
+
+// Neighbor List Update Message (C.S0005-E 3.7.3.3.2.8).
+message TrafficNeighborListUpdate {
+  uint32 pilot_inc = 1;
+  // Neighbor pilot PN offsets in units of 64 chips.
+  repeated uint32 neighbor_pns = 2;
 }
 
 // One service-configuration connection record in a Service Connect message.
@@ -722,8 +795,11 @@ message BtsConfig {
   uint32 tx_sample_rate_hz = 4;
   uint32 tx_bandwidth_hz = 5;
   uint32 tx_center_frequency_hz = 6;
+  // Value in use now, which a management call may have changed.
   float tx_digital_backoff = 7;
   uint32 block_size_chips = 8;
+  // Value from the configuration, in use again after a restart.
+  float configured_tx_digital_backoff = 9;
   // Resolved RX (uplink) center frequency in Hz.
   uint32 rx_center_frequency_hz = 30;
   // Configured CDMA2000 band class (e.g. "BC0", "BC1").
@@ -740,6 +816,7 @@ message BtsConfig {
   OverheadConfig overhead = 20;
   TimezoneConfig timezone = 21;
   TimezoneStatus timezone_status = 22;
+  TimeStatus time_status = 23;
 
   // EV-DO (HRPD) carrier, present only when EV-DO is enabled.
   EvdoCarrierConfig evdo = 40;
@@ -817,6 +894,7 @@ message OverheadConfig {
   bool parameter_reg = 12;
   // AUTH the cell broadcasts now. It can change at runtime.
   uint32 auth_mode = 13;
+  // LP_SEC the cell broadcasts, reported by its time source.
   uint32 lp_sec = 14;
   int32 ltm_off = 15;
   uint32 daylt = 16;
@@ -837,6 +915,10 @@ message OverheadConfig {
   optional uint32 cdma_freq = 21;
   optional uint32 ext_cdma_freq = 22;
   optional uint32 band_class_override = 23;
+  // T_COMP from the System Parameters Message, in 0.5 dB units
+  // (C.S0005 3.7.2.3.2.1). A mobile reports a candidate pilot once it is this
+  // much stronger than an Active Set pilot.
+  optional uint32 t_comp = 24;
 }
 
 // Configured timezone source for the broadcast LTM_OFF and DAYLT fields.
@@ -857,6 +939,80 @@ message TimezoneStatus {
   uint32 daylt = 4;
   uint32 lp_sec = 5;
   int32 utc_offset_seconds = 6;
+}
+
+// Where a cell's CDMA system time comes from.
+enum TimeSource {
+  TIME_SOURCE_UNSPECIFIED = 0;
+  // Host UTC paired with the radio's device clock.
+  TIME_SOURCE_HOST_CLOCK = 1;
+  // A GPS receiver and its PPS.
+  TIME_SOURCE_GPS = 2;
+}
+
+enum TimeLock {
+  TIME_LOCK_UNSPECIFIED = 0;
+  TIME_LOCK_LOCKED = 1;
+  // The source lost lock and the cell runs on the device oscillator.
+  TIME_LOCK_HOLDOVER = 2;
+  TIME_LOCK_UNLOCKED = 3;
+}
+
+message TimeStatus {
+  TimeSource source = 1;
+  TimeLock lock = 2;
+  // System time minus UTC in seconds.
+  uint32 leap_seconds = 3;
+  // On-air system time minus the source, in nanoseconds, at the last
+  // comparison. Absent before the first comparison.
+  optional int64 offset_ns = 4;
+  // TX is muted because the offset exceeds the configured limit.
+  bool tx_muted = 5;
+  // Rate error of the radio oscillator against the source, in parts per
+  // billion. Positive runs fast. Present when the radio clock is disciplined
+  // to the source.
+  optional double oscillator_error_ppb = 6;
+  // How far the last reference pulse was from its expected time, in
+  // nanoseconds. Present when the radio clock is disciplined to the source.
+  optional double pulse_offset_ns = 7;
+  // Stated uncertainty of the source at the last comparison, in nanoseconds.
+  optional uint64 uncertainty_ns = 8;
+  // Present when the radio reports the state of a GPS-disciplined clock.
+  optional GpsStatus gps = 9;
+}
+
+// The GPS receiver and clock loop of a radio disciplined to GPS.
+message GpsStatus {
+  bool receiver_fix = 1;
+  optional uint32 satellites = 2;
+  // Horizontal dilution of precision of the fix.
+  optional double hdop = 3;
+  // Last position the receiver reported with a fix. Degrees north and east.
+  optional double latitude_deg = 4;
+  optional double longitude_deg = 5;
+  // Meters above mean sea level.
+  optional double altitude_m = 6;
+  // Time of the receiver's latest report, in Unix seconds.
+  optional double receiver_unix_seconds = 7;
+  // Reference pulses accepted since tracking started.
+  uint64 accepted_pulses = 8;
+  // Reference pulses rejected as too far from their expected time.
+  uint64 rejected_pulses = 9;
+  // Whether the clock loop has settled on its slow gains.
+  bool settled = 10;
+  // When the lock state last changed, in Unix milliseconds.
+  uint64 lock_changed_unix_ms = 11;
+  // When startup stops waiting for lock, in Unix milliseconds. Present only
+  // while the cell waits for the time source before it transmits.
+  optional uint64 lock_deadline_unix_ms = 12;
+  // Time uncertainty that logs a warning, in nanoseconds.
+  uint64 warn_offset_ns = 13;
+  // Time uncertainty that mutes TX, in nanoseconds. Zero disables muting.
+  uint64 mute_offset_ns = 14;
+  // Spread of the applied frequency correction around its trend over the last
+  // minute, in parts per billion RMS. An estimate from the clock loop, not a
+  // measurement against an independent reference.
+  optional double frequency_stability_ppb = 15;
 }
 
 // ─── Mobiles ────────────────────────────────────────────────────
@@ -919,6 +1075,136 @@ message MobileInfo {
   optional AccessSignal access_signal = 30;
   // Eb/Nt of the most recent access probes in dB, oldest first.
   repeated float recent_access_eb_nt_db = 31;
+  // Cells serving the mobile's call while it is in soft handoff, primary
+  // first. Empty when the call is on one cell.
+  repeated SoftHandoffLeg soft_handoff_legs = 32;
+  // Soft handoff history of the current call, or of the last call when none
+  // is up. Oldest first.
+  repeated SoftHandoffEvent soft_handoff_history = 33;
+  // The cells the mobile was heard on. Oldest first.
+  repeated CellHistoryEvent cell_history = 36;
+}
+
+enum CellHistoryKind {
+  CELL_HISTORY_KIND_UNSPECIFIED = 0;
+  CELL_HISTORY_KIND_REGISTRATION = 1;
+  CELL_HISTORY_KIND_ORIGINATION = 2;
+  CELL_HISTORY_KIND_PAGE_RESPONSE = 3;
+  // A call that ended on `cell`.
+  CELL_HISTORY_KIND_CALL = 4;
+}
+
+// A pilot other than the serving one that the mobile reported at an access.
+message SeenPilot {
+  // Pilot PN offset in units of 64 chips.
+  uint32 pilot_pn = 1;
+  float ec_io_db = 2;
+  // The in-service cell that transmits the pilot, when there is one.
+  optional CellId cell = 3;
+}
+
+// REG_TYPE (C.S0005-E Table 2.7.1.3.2.1-1). Variant numbers are the wire
+// values, and 0 is a real one, so there is no separate unspecified variant.
+enum RegistrationType {
+  REGISTRATION_TYPE_TIMER_BASED = 0;
+  REGISTRATION_TYPE_POWER_UP = 1;
+  REGISTRATION_TYPE_ZONE_BASED = 2;
+  REGISTRATION_TYPE_POWER_DOWN = 3;
+  REGISTRATION_TYPE_PARAMETER_CHANGE = 4;
+  REGISTRATION_TYPE_ORDERED = 5;
+  REGISTRATION_TYPE_DISTANCE_BASED = 6;
+  REGISTRATION_TYPE_USER_ZONE_BASED = 7;
+  REGISTRATION_TYPE_ENCRYPTION_RESYNC = 8;
+  REGISTRATION_TYPE_BCMC = 9;
+}
+
+message CellHistoryEvent {
+  // Milliseconds since the Unix epoch.
+  uint64 time_ms = 1;
+  CellHistoryKind kind = 2;
+  CellId cell = 3;
+  // Strength of the serving pilot as the mobile measured it.
+  optional float pilot_ec_io_db = 4;
+  repeated SeenPilot other_pilots = 5;
+  // The cell of the previous entry, when it was a different one.
+  optional CellId moved_from = 6;
+  // Present for a registration.
+  optional RegistrationType registration_type = 7;
+  // For a call: the cell it started on, its length and the number of cells
+  // added or removed during it.
+  optional CellId call_start_cell = 8;
+  uint32 call_duration_s = 9;
+  uint32 call_handoffs = 10;
+}
+
+enum SoftHandoffEventKind {
+  SOFT_HANDOFF_EVENT_KIND_UNSPECIFIED = 0;
+  SOFT_HANDOFF_EVENT_KIND_LEG_ADDED = 1;
+  // The mobile confirmed a new Active Set.
+  SOFT_HANDOFF_EVENT_KIND_ACTIVE_SET_CONFIRMED = 2;
+  // A cell stopped serving the call. `removal_reason` says why.
+  SOFT_HANDOFF_EVENT_KIND_LEG_REMOVED = 3;
+  // The call is now addressed by another cell.
+  SOFT_HANDOFF_EVENT_KIND_CALL_MOVED = 4;
+}
+
+enum SoftHandoffRemovalReason {
+  SOFT_HANDOFF_REMOVAL_REASON_UNSPECIFIED = 0;
+  // The mobile stopped keeping the cell's pilot.
+  SOFT_HANDOFF_REMOVAL_REASON_DROPPED = 1;
+  // The mobile never confirmed an Active Set that included the cell.
+  SOFT_HANDOFF_REMOVAL_REASON_NOT_CONFIRMED = 2;
+  // The cell never decoded the mobile.
+  SOFT_HANDOFF_REMOVAL_REASON_NEVER_HEARD = 3;
+  // The cell's BTS released the channel.
+  SOFT_HANDOFF_REMOVAL_REASON_LOST = 4;
+  SOFT_HANDOFF_REMOVAL_REASON_CELL_DETACHED = 5;
+}
+
+message SoftHandoffEvent {
+  // Milliseconds since the Unix epoch.
+  uint64 time_ms = 1;
+  SoftHandoffEventKind kind = 2;
+  // The cell added or removed, or the cell the call moved to.
+  CellId cell = 3;
+  // Pilot PN offset of `cell` in units of 64 chips.
+  uint32 pilot_pn = 4;
+  uint32 walsh_code = 5;
+  SoftHandoffRemovalReason removal_reason = 6;
+  CellId from_cell = 7;
+  uint32 from_walsh_code = 8;
+  // Pilot PN offsets of the confirmed Active Set.
+  repeated uint32 active_set_pilot_pns = 9;
+}
+
+// State of one cell's traffic channel within a call in soft handoff.
+enum SoftHandoffLegState {
+  SOFT_HANDOFF_LEG_STATE_UNSPECIFIED = 0;
+  // Transmitting. The mobile has not confirmed the Active Set that includes it.
+  SOFT_HANDOFF_LEG_STATE_ADDING = 1;
+  SOFT_HANDOFF_LEG_STATE_ACTIVE = 2;
+  // The mobile has been told to stop using it.
+  SOFT_HANDOFF_LEG_STATE_DROPPING = 3;
+}
+
+// One cell's traffic channel within a call in soft handoff.
+message SoftHandoffLeg {
+  CellId cell = 1;
+  // Pilot PN offset in units of 64 chips.
+  uint32 pilot_pn = 2;
+  uint32 walsh_code = 3;
+  SoftHandoffLegState state = 4;
+  // The leg the BSC addresses the call by.
+  bool primary = 5;
+  // Reverse frames from this cell that passed and failed their quality check
+  // since the call entered soft handoff.
+  uint64 good_frames = 6;
+  uint64 bad_frames = 7;
+  // Reverse frames from this cell that were the ones used for the call,
+  // since the call entered soft handoff.
+  uint64 used_frames = 8;
+  // One-way delay between this cell and the mobile, in units of 100 ns.
+  optional uint32 one_way_delay_100ns = 9;
 }
 
 enum SignalQuality {

@@ -33,6 +33,10 @@ use crate::addressing::is_packet_data_so;
 
 use super::{AccessCellId, Bsc};
 
+/// Forward radio configuration a frame is encoded for when its traffic channel
+/// record is gone.
+const FOR_RC_WITHOUT_CHANNEL: u8 = 3;
+
 fn encode_forward_bearer_rate(for_rc: u8, rate: TrafficRate) -> FrameContent {
     match (for_rc, rate) {
         (1, TrafficRate::Full) => FrameContent::FchRc1_9600,
@@ -104,6 +108,7 @@ pub(crate) fn send_forward_fch_bits_with_bearer_client(
     tx_frame_number: u32,
     walsh_code: u8,
     for_rc: u8,
+    fsn: u8,
     bits: Vec<u8>,
     rate: TrafficRate,
     queue: ForwardBearerQueue,
@@ -120,7 +125,7 @@ pub(crate) fn send_forward_fch_bits_with_bearer_client(
             traffic_frame: AbisTrafficFrame::ForwardFchDcch(ForwardFchDcchFrame {
                 channel_family: ChannelFamily::Fch,
                 fpc_slc: 1,
-                fsn: 0,
+                fsn,
                 fpc_gr: 0,
                 rpc_olt: 0,
                 frame_content: encode_forward_bearer_rate(for_rc, rate),
@@ -251,16 +256,49 @@ impl Bsc {
         queue: ForwardBearerQueue,
     ) -> Result<(), Error> {
         let tx_frame_number = self.traffic_bearer.next_bearer_tx_frame_number();
-        let for_rc = self
+        let now_frame = super::soft_handoff::forward_frame_now();
+        let lead_frames = self.forward_lead_frames();
+        let (for_rc, fsn) = self
             .mobiles
-            .get_traffic_channel(cell, walsh_code)
-            .map(|tc| tc.for_rc)
-            .unwrap_or(3);
+            .update_tc(cell, walsh_code, |_, tc| {
+                let fsn = match queue {
+                    ForwardBearerQueue::Signaling => {
+                        tc.handoff.stamp_signaling(now_frame, lead_frames)
+                    }
+                    ForwardBearerQueue::Traffic => tc.handoff.stamp_traffic(now_frame, lead_frames),
+                };
+                (tc.for_rc, fsn)
+            })
+            .unwrap_or((
+                FOR_RC_WITHOUT_CHANNEL,
+                super::soft_handoff::lead_frame_sequence_number(lead_frames),
+            ));
+        let legs = self.forward_legs(cell, walsh_code);
+        for leg in legs.iter().skip(1) {
+            if let Err(error) = send_forward_fch_bits_with_bearer_client(
+                self.client_for_cell(leg.cell).as_ref(),
+                tx_frame_number,
+                leg.walsh_code,
+                for_rc,
+                fsn,
+                bits.clone(),
+                rate,
+                queue,
+            ) {
+                log::debug!(
+                    "BSC: frame not sent on soft handoff leg {:?} walsh={}: {}",
+                    leg.cell,
+                    leg.walsh_code,
+                    error
+                );
+            }
+        }
         let result = send_forward_fch_bits_with_bearer_client(
             self.client_for_cell(cell).as_ref(),
             tx_frame_number,
             walsh_code,
             for_rc,
+            fsn,
             bits,
             rate,
             queue,
@@ -305,81 +343,109 @@ impl Bsc {
         for (cell, frame) in frames {
             if let AbisTrafficFrame::ReverseFchDcch(ref fch) = frame.traffic_frame {
                 let walsh_code = frame.bearer_id as u8;
-                if fch.frame_content == REVERSE_FRAME_CONTENT_NULL {
-                    info!(
-                        "BSC: reverse bearer preamble null frame walsh={}",
-                        walsh_code
-                    );
-                    let mut event = Self::bearer_null_frame_to_preamble_event(
-                        walsh_code,
-                        frame.tx_frame_number,
-                    );
-                    event.cell = Some(cell);
-                    self.handle_access_event(event).await;
-                } else if fch.fqi {
-                    self.route_reverse_bearer_packet_primary(cell, walsh_code, fch)
+                let Some((primary, selected)) =
+                    self.select_reverse_frame(cell, walsh_code, fch, frame.tx_frame_number)
+                else {
+                    self.process_reverse_fch_frame(cell, walsh_code, fch, frame.tx_frame_number)
                         .await;
-                    if let Some(mut event) = Self::bearer_reverse_primary_to_event(
-                        walsh_code,
+                    continue;
+                };
+                for (fch, tx_frame_number) in &selected {
+                    self.process_reverse_fch_frame(
+                        primary.cell,
+                        primary.walsh_code,
                         fch,
-                        frame.tx_frame_number,
-                    ) {
-                        event.cell = Some(cell);
-                        log::trace!(
-                            "BSC: reverse bearer primary walsh={} rate={:?} bits={}",
-                            walsh_code,
-                            event.traffic_primary_rate_bps,
-                            event
-                                .traffic_primary_bits
-                                .as_ref()
-                                .map(|bits| bits.len())
-                                .unwrap_or(0),
-                        );
-                        self.handle_access_event(event).await;
-                    }
+                        *tx_frame_number,
+                    )
+                    .await;
+                }
+            }
+        }
+        for (primary, selected) in self.expired_held_reverse_frames() {
+            for (fch, tx_frame_number) in &selected {
+                self.process_reverse_fch_frame(
+                    primary.cell,
+                    primary.walsh_code,
+                    fch,
+                    *tx_frame_number,
+                )
+                .await;
+            }
+        }
+    }
 
-                    match self.bearer_reverse_frame_to_event(
-                        cell,
-                        walsh_code,
-                        fch,
-                        frame.tx_frame_number,
-                    ) {
-                        Some(mut event) => {
-                            event.cell = Some(cell);
-                            info!(
-                                "BSC: reverse bearer traffic walsh={} msg={}",
-                                walsh_code, event.pdu_summary
-                            );
-                            self.events.publish_access_event(event.clone());
-                            self.handle_access_event(event).await;
-                        }
-                        None => {
-                            log::trace!(
-                                "BSC: reverse bearer walsh={} frame_content=0x{:02X} rate={:?} bits={} produced no R-DSCH PDU",
-                                walsh_code,
-                                fch.frame_content.value(),
-                                fch.frame_content.rate_bps(),
-                                fch.reverse_link_information.len(),
-                            );
-                        }
-                    }
-                } else {
-                    self.route_reverse_bearer_packet_primary(cell, walsh_code, fch)
-                        .await;
-                    if let Err(error) = self.relay_reverse_silence_to_msc(cell, walsh_code) {
-                        debug!(
-                            "BSC: bad reverse frame on walsh={} had no silence substitution: {}",
-                            walsh_code, error
-                        );
-                    }
+    /// Handles one reverse traffic frame as received on the call's primary
+    /// leg.
+    async fn process_reverse_fch_frame(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+        fch: &ReverseFchDcchFrame,
+        tx_frame_number: u32,
+    ) {
+        if fch.frame_content == REVERSE_FRAME_CONTENT_NULL {
+            info!(
+                "BSC: reverse bearer preamble null frame walsh={}",
+                walsh_code
+            );
+            let mut event = Self::bearer_null_frame_to_preamble_event(walsh_code, tx_frame_number);
+            event.cell = Some(cell);
+            self.handle_access_event(event).await;
+        } else if fch.fqi {
+            self.route_reverse_bearer_packet_primary(cell, walsh_code, fch)
+                .await;
+            if let Some(mut event) =
+                Self::bearer_reverse_primary_to_event(walsh_code, fch, tx_frame_number)
+            {
+                event.cell = Some(cell);
+                log::trace!(
+                    "BSC: reverse bearer primary walsh={} rate={:?} bits={}",
+                    walsh_code,
+                    event.traffic_primary_rate_bps,
+                    event
+                        .traffic_primary_bits
+                        .as_ref()
+                        .map(|bits| bits.len())
+                        .unwrap_or(0),
+                );
+                self.handle_access_event(event).await;
+            }
+
+            match self.bearer_reverse_frame_to_event(cell, walsh_code, fch, tx_frame_number) {
+                Some(mut event) => {
+                    event.cell = Some(cell);
+                    info!(
+                        "BSC: reverse bearer traffic walsh={} msg={}",
+                        walsh_code, event.pdu_summary
+                    );
+                    self.events.publish_access_event(event.clone());
+                    self.handle_access_event(event).await;
+                }
+                None => {
                     log::trace!(
-                        "BSC: reverse bearer voice/data walsh={} frame_content=0x{:02X} bits={}",
+                        "BSC: reverse bearer walsh={} frame_content=0x{:02X} rate={:?} bits={} produced no R-DSCH PDU",
                         walsh_code,
                         fch.frame_content.value(),
+                        fch.frame_content.rate_bps(),
                         fch.reverse_link_information.len(),
                     );
                 }
             }
+        } else {
+            self.route_reverse_bearer_packet_primary(cell, walsh_code, fch)
+                .await;
+            if let Err(error) = self.relay_reverse_silence_to_msc(cell, walsh_code) {
+                debug!(
+                    "BSC: bad reverse frame on walsh={} had no silence substitution: {}",
+                    walsh_code, error
+                );
+            }
+            log::trace!(
+                "BSC: reverse bearer voice/data walsh={} frame_content=0x{:02X} bits={}",
+                walsh_code,
+                fch.frame_content.value(),
+                fch.reverse_link_information.len(),
+            );
         }
     }
 
@@ -581,11 +647,12 @@ impl Bsc {
         let now = chrono::Utc::now();
 
         Some(AccessChannelEvent {
+            pilot_report: None,
             access_signal: Default::default(),
             event_id: Uuid::new_v4().to_string(),
             chip_start: 0,
             absolute_chip_start: Some(tx_frame_number as u64),
-            receive_time: Some(cdma_common::time::CdmaSystemTime::from(now)),
+            receive_time: Some(cdma_common::time::system_time_now()),
             cell: None,
             preamble_frames: 0,
             pd: 0,
@@ -808,11 +875,12 @@ impl Bsc {
         let now = chrono::Utc::now();
 
         Some(AccessChannelEvent {
+            pilot_report: None,
             access_signal: Default::default(),
             event_id: Uuid::new_v4().to_string(),
             chip_start: 0,
             absolute_chip_start: Some(tx_frame_number as u64),
-            receive_time: Some(cdma_common::time::CdmaSystemTime::from(now)),
+            receive_time: Some(cdma_common::time::system_time_now()),
             cell: None,
             preamble_frames: 0,
             pd: 0,
@@ -889,11 +957,12 @@ impl Bsc {
     ) -> AccessChannelEvent {
         let now = chrono::Utc::now();
         AccessChannelEvent {
+            pilot_report: None,
             access_signal: Default::default(),
             event_id: Uuid::new_v4().to_string(),
             chip_start: 0,
             absolute_chip_start: Some(tx_frame_number as u64),
-            receive_time: Some(cdma_common::time::CdmaSystemTime::from(now)),
+            receive_time: Some(cdma_common::time::system_time_now()),
             cell: None,
             preamble_frames: 0,
             pd: 0,

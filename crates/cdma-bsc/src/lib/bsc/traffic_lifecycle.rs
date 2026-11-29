@@ -7,6 +7,7 @@ use cdma_common::lac::{message_types::MessageId, paging_messages::OrderMessage};
 use log::{info, warn};
 
 use crate::addressing::format_ms_address;
+use crate::bsc::soft_handoff::HandoffHistoryEvent;
 
 use super::{
     A1ClearState, AccessCellId, Bsc, ChannelState, MobileStation, MsState, TrafficChannelInfo,
@@ -150,6 +151,38 @@ impl Bsc {
             );
             return;
         };
+        let handoff_legs = std::mem::take(&mut tc.handoff.legs);
+        let history: Vec<_> = std::mem::take(&mut tc.handoff.history).into();
+        let handoffs = history
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.event,
+                    HandoffHistoryEvent::LegAdded { .. } | HandoffHistoryEvent::LegRemoved { .. }
+                )
+            })
+            .count() as u32;
+        let first_cell = history.iter().find_map(|entry| match entry.event {
+            HandoffHistoryEvent::CallMoved { from_cell, .. } => Some(from_cell),
+            _ => None,
+        });
+        let duration_s = tc.allocated_at.elapsed().as_secs() as u32;
+        self.mobiles.update(&addr, |ms| {
+            if let Some(cell) = ms.serving_cell {
+                ms.push_cell_history(
+                    cell,
+                    super::mobiles::CellHistoryKind::Call {
+                        start_cell: first_cell.unwrap_or(cell),
+                        duration_s,
+                        handoffs,
+                    },
+                    None,
+                    Vec::new(),
+                );
+            }
+            ms.last_handoff_history = history;
+        });
+        self.release_handoff_legs(&handoff_legs).await;
         let packet_session_id = self.packet.detach_session(&mut tc);
         self.traffic_bearer
             .reverse_voice_silence_encoders

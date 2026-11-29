@@ -199,12 +199,26 @@ fn resolve_stock_config_dir() -> PathBuf {
 
 /// Test-only convenience: load the stock BTS + BSC node configs from a
 /// well-known config directory and apply cross-node validation.
+/// Loads the shipped configs without the developer's `*.local.json`
+/// overrides, which sit next to them and would otherwise be merged in.
 fn load_stock_bts_bsc_configs() -> (BtsNodeConfig, BscNodeConfig) {
     let dir = resolve_stock_config_dir();
-    let bts = BtsNodeConfig::load_from_path(&dir.join(config::BTS_CONFIG_FILENAME))
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let stock = std::env::temp_dir().join(format!(
+        "1xbts-stock-config-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&stock).expect("create stock config dir");
+    for name in [config::BTS_CONFIG_FILENAME, config::BSC_CONFIG_FILENAME] {
+        std::fs::copy(dir.join(name), stock.join(name))
+            .unwrap_or_else(|e| panic!("copy {name} for tests: {e}"));
+    }
+    let bts = BtsNodeConfig::load_from_path(&stock.join(config::BTS_CONFIG_FILENAME))
         .expect("load bts.json for tests");
-    let bsc = BscNodeConfig::load_from_path(&dir.join(config::BSC_CONFIG_FILENAME))
+    let bsc = BscNodeConfig::load_from_path(&stock.join(config::BSC_CONFIG_FILENAME))
         .expect("load bsc.json for tests");
+    std::fs::remove_dir_all(&stock).ok();
     config::validate_page_chan_alignment(
         bts.overhead.page_chan,
         bts.runtime.downlink.paging.paging_channel_number,
@@ -581,6 +595,7 @@ impl RakeFinger for ForwardTrackerFinger {
 
 struct ForwardTrackerCorrelator {
     spawned: bool,
+    next_finger_id: u64,
     chain_builder:
         Arc<dyn Fn() -> Vec<cdma_bts::receiver::pipelined::PipelineProcessorShared> + Send + Sync>,
 }
@@ -593,6 +608,7 @@ impl ForwardTrackerCorrelator {
     ) -> Self {
         Self {
             spawned: false,
+            next_finger_id: 0,
             chain_builder,
         }
     }
@@ -683,8 +699,19 @@ impl Correlator for ForwardTrackerCorrelator {
             Vec::new()
         } else {
             self.spawned = true;
-            vec![(ForwardTrackerFinger::new(1), (self.chain_builder)())]
+            self.next_finger_id += 1;
+            vec![(
+                ForwardTrackerFinger::new(self.next_finger_id),
+                (self.chain_builder)(),
+            )]
         }
+    }
+
+    /// A finger counts the silence before the first transmitted chip as idle
+    /// time and can be pruned before the first Sync Channel message, so a
+    /// pruned finger is replaced.
+    fn notify_finger_removed(&mut self, _finger_id: u64) {
+        self.spawned = false;
     }
 }
 
@@ -827,6 +854,7 @@ fn synthetic_registration_event(
     imsi_m_s2: u16,
 ) -> cdma_bts::bts::AccessChannelEvent {
     cdma_bts::bts::AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synthetic-registration-event".to_string(),
@@ -2105,7 +2133,10 @@ async fn generate_bts_buffer_samples(
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer,
-            start_system_time: Some(time::cdma_epoch()),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                time::cdma_epoch(),
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -3614,7 +3645,8 @@ async fn run_bts_to_wav_to_receiver_pipeline_case(
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: bts_config.pilot_offset,
             mac_layer,
-            start_system_time: None,
+            time_source: None,
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -3992,7 +4024,10 @@ async fn run_sync_overhead_window_case(
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: bts_config.pilot_offset,
             mac_layer,
-            start_system_time: Some(time::system_time_from_chips(9 * 98_304, 1_228_800)),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                time::system_time_from_chips(9 * 98_304, 1_228_800),
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -4539,7 +4574,8 @@ async fn test_e2e_sync_stack_generated_samples() -> Result<(), Error> {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer,
-            start_system_time: None,
+            time_source: None,
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -5789,7 +5825,10 @@ async fn test_e2e_page_retry_does_not_disrupt_overhead() -> Result<(), Error> {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer,
-            start_system_time: Some(time::cdma_epoch()),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                time::cdma_epoch(),
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -5893,6 +5932,7 @@ fn synthetic_origination_event(
     rev_supported_rcs: Vec<u8>,
 ) -> cdma_bts::bts::AccessChannelEvent {
     cdma_bts::bts::AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synthetic-origination-event".to_string(),
@@ -7765,7 +7805,8 @@ async fn run_traffic_channel_e2e(
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer,
-            start_system_time: None,
+            time_source: None,
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -8071,7 +8112,10 @@ async fn test_e2e_rc1_reverse_preamble_triggers_crc_valid_bs_ack_order() -> Resu
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer: mac_layer.clone(),
-            start_system_time: Some(start_system_time),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                start_system_time,
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -8135,11 +8179,9 @@ async fn test_e2e_rc1_reverse_preamble_triggers_crc_valid_bs_ack_order() -> Resu
                 traffic_channels: None,
                 power_control: None,
                 traffic_rx_removals: None,
-                traffic_rx_continuity: false,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
                 rx_sample_delay: 0,
-                rx_batch_pcgs: 2,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,

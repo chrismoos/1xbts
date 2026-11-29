@@ -164,6 +164,7 @@ impl Bsc {
                 }
                 _ = bearer_poll_interval.tick() => {
                     self.poll_reverse_bearer_preambles().await;
+                    self.poll_soft_handoff().await;
                     self.apply_rx_measurements();
                     self.poll_privacy_transitions();
                 }
@@ -383,6 +384,13 @@ impl Bsc {
             })
             .collect();
         for (cell, request) in requests {
+            if self.handoff_leg_lost(cell, request.walsh_code).await {
+                info!(
+                    "BSC: BTS Release Request for walsh={} on cell {:?}, the call goes on through its other cells",
+                    request.walsh_code, cell
+                );
+                continue;
+            }
             let Some(chan) = self
                 .mobiles
                 .traffic_channel_to_release(cell, request.walsh_code)
@@ -410,6 +418,7 @@ impl Bsc {
         for addr in self.access_identity.cancel_cell(cell) {
             self.mobiles.update(&addr, |ms| ms.meid_query = None);
         }
+        self.handoff_cell_detached(cell).await;
         let channels = self.mobiles.traffic_channels_on_cell(cell);
         if channels.is_empty() {
             return;

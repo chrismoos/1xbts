@@ -173,7 +173,7 @@ impl Shared {
             imsi: metadata.imsi.clone(),
             esn: metadata.esn,
             meid: None,
-            con_ref: cdma_a9::ConRef(metadata.traffic_walsh_code as u8),
+            con_ref: cdma_a9::ConRef(metadata.con_ref),
             quality_of_service_parameters: None,
             bsc_id: cdma_a9::BscId(b"1XBTS".to_vec()),
             a8_traffic_id: a8_traffic_id(key, &self.config),

@@ -9,6 +9,7 @@ pub mod hrpd;
 pub mod hrpd_a21;
 pub mod hrpd_an;
 pub mod launcher;
+pub mod managed_overhead;
 pub mod management;
 pub mod metrics_service;
 pub mod node;
@@ -23,6 +24,7 @@ pub mod reverse_power_predictor;
 pub mod rx;
 pub mod settings;
 pub mod synthesis_service;
+pub mod time_source;
 pub mod traffic_lac;
 pub use bearer_transport_service::BearerTransportService;
 pub use config::{
@@ -43,6 +45,11 @@ pub use power_control_service::PowerControlService;
 pub use resource_controller::{TrafficResourceController, TrafficResourceService};
 pub use settings::*;
 pub use synthesis_service::SynthesisService;
+pub use time_source::{
+    AirClock, AutoSource, FixedTimeSource, GpsReferenceSource, HostClockSource, OscillatorStatus,
+    RadioReferenceSource, SystemTimeSource, TimeConfig, TimeFix, TimeLock, TimeSourceKind,
+    TimeSourceSetting, TimeStatus,
+};
 
 mod downlink;
 mod synth;
@@ -128,18 +135,18 @@ pub struct Config {
     pub pilot_offset: usize,
     /// MAC service used for paging fragments and overhead availability.
     pub mac_layer: mac::Layer2MacRef,
-    /// When set, the BTS starts from this exact CDMA system time instead of
-    /// sampling wall clock time at runtime. Useful for deterministic tests.
-    pub start_system_time: Option<time::CdmaSystemTime>,
+    /// Supplies CDMA system time. When absent, host UTC is paired with the
+    /// device clock.
+    pub time_source: Option<Box<dyn SystemTimeSource>>,
+    pub time: TimeConfig,
     /// When set, the BTS generates sync channel messages directly instead of
     /// going through the MAC/LAC availability-indication path. The template
     /// is re-stamped with `lc_state` and `sys_time` at each superframe start.
     pub sync_channel_template: Option<SyncChannelMessage>,
-    /// Source policy + overrides for the broadcast `LTM_OFF` / `DAYLT` /
-    /// `LP_SEC` fields. The static fallback values live on `overhead`.
+    /// Source policy + overrides for the broadcast `LTM_OFF` / `DAYLT`
+    /// fields. The static fallback values live on `overhead`. `LP_SEC` is
+    /// reported by the time source.
     pub timezone: cdma_common::timezone::TimezoneConfig,
-    /// Static overhead values (used as the `Overhead` source fallback and
-    /// for `lp_sec` defaults).
     pub overhead: settings::OverheadParameters,
     /// Optional reverse-link RX configuration.
     pub rx: Option<RxSettings>,
@@ -153,6 +160,8 @@ pub struct Bts {
     radio: Option<Box<dyn Radio>>,
     runtime: BtsRuntimeSettings,
     tx_rx_anchor: Arc<timing::TxRxAnchor>,
+    air_clock: AirClock,
+    tx_digital_backoff: handle::TxDigitalBackoff,
     evdo: Option<evdo::ResolvedEvdoConfig>,
     injected_rx: Option<rx::InjectedRxReceiver>,
     metrics: MetricsService,
@@ -202,6 +211,9 @@ pub(crate) struct TxLoopState {
     paging_sent_fragments: usize,
     current_sync_pdu: Option<crate::lac::EncapsulatedPdu>,
     timezone_cache: Option<(Instant, cdma_common::timezone::ResolvedTimezone)>,
+    leap_seconds: u8,
+    /// Set by the time tracker when the air clock is outside its limit.
+    tx_muted: bool,
     hardware_start_tick: u64,
     hardware_start_chip: u64,
     gen_time_sum_us: u64,
@@ -308,6 +320,8 @@ impl Bts {
             power_control: senders.power_control,
             rx_measurements: senders.rx_measurements,
             tx_rx_anchor: Arc::new(timing::TxRxAnchor::new()),
+            air_clock: senders.air_clock,
+            tx_digital_backoff: senders.tx_digital_backoff,
             hrpd_harq_bus: senders.hrpd_harq_bus,
             hrpd_power_control: crate::bts::hrpd::HrpdPowerControlRegistry::default(),
         };
@@ -428,12 +442,16 @@ impl Bts {
         radio_tx: &mut dyn RadioTx,
         clock: &timing::HardwareClockEstimate,
         state: &mut TxLoopState,
-        tx_samples: &[Complex32],
+        tx_samples: &mut [Complex32],
         batch_tx_tick: u64,
         source_chips: usize,
     ) -> Result<(), Error> {
         if tx_samples.is_empty() {
             return Ok(());
+        }
+        // Timed zeros keep the stream and its timestamps continuous while muted.
+        if state.tx_muted {
+            tx_samples.fill(Complex32::default());
         }
 
         let hw_before = clock.now_ticks();
@@ -496,11 +514,8 @@ impl Bts {
         self.config.rx.as_ref().map_or_else(
             || self.tx_thread_budget(),
             |rx| {
-                let read_batch_samples = rx::effective_rx_target_batch_samples(
-                    rx.sample_rate_hz,
-                    rx.chip_rate_hz,
-                    rx.rx_batch_pcgs,
-                );
+                let read_batch_samples =
+                    rx::rx_target_batch_samples(rx.sample_rate_hz, rx.chip_rate_hz);
                 realtime::ThreadBudget::rx_io(read_batch_samples, rx.sample_rate_hz)
             },
         )
@@ -576,6 +591,8 @@ impl Bts {
             paging_sent_fragments: 0,
             current_sync_pdu: None,
             timezone_cache: None,
+            leap_seconds: 0,
+            tx_muted: false,
             hardware_start_tick: 0,
             hardware_start_chip: 0,
             gen_time_sum_us: 0,
@@ -620,19 +637,41 @@ impl Bts {
         }
 
         let tick_rate = radio_tx.tick_rate();
-        let hardware_now = radio_tx.get_hardware_time()?;
-        let start_system_time = self
+        let mut time_source = self
             .config
-            .start_system_time
-            .unwrap_or_else(time::system_time_now);
+            .time_source
+            .take()
+            .unwrap_or_else(|| Box::new(HostClockSource::new()));
+        time_source.set_wait_observer(Box::new({
+            let air_clock = self.air_clock.clone();
+            move |fix, clock, deadline| air_clock.record_waiting(fix, clock, deadline)
+        }));
+        let time_fix = time_source::prime_time_source(
+            &mut *time_source,
+            &mut *radio_tx,
+            std::time::Duration::from_secs(self.config.time.lock_timeout_s),
+        )?;
+        self.air_clock.record_fix(&time_fix);
+        time::set_system_time_leap_seconds(time_fix.leap_seconds);
+        state.leap_seconds = time_fix.leap_seconds;
+        info!(
+            "bts: system time fix source={:?} lock={:?} seconds={} subsecond_ns={} leap_seconds={} device_tick={} uncertainty_ns={}",
+            time_fix.source,
+            time_fix.lock,
+            time_fix.seconds,
+            time_fix.subsecond_ns,
+            time_fix.leap_seconds,
+            time_fix.device_tick,
+            time_fix.uncertainty_ns,
+        );
+        let hardware_now = radio_tx.get_hardware_time()?;
 
         let initial_anchor = timing::compute_initial_tx_anchor(
-            start_system_time,
+            &time_fix,
             state.chip_rate,
             tick_rate,
             hardware_now,
             state.sync_superframe_chips,
-            pilot_offset_chips,
         );
         timing::apply_anchor(&mut state, &initial_anchor);
         timing::log_anchor(
@@ -745,7 +784,6 @@ impl Bts {
                 state.hardware_start_tick,
                 state.hardware_start_chip,
                 state.sync_superframe_chips,
-                pilot_offset_chips,
                 self.runtime.max_tx_lookahead_ms,
             );
             timing::apply_anchor(&mut state, &live_anchor);
@@ -835,8 +873,6 @@ impl Bts {
         } else {
             None
         };
-        let one_x_input_scale =
-            one_x_synth_scale(self.runtime.tx_digital_backoff, evdo_composer.is_some());
         let mut one_x_shaper = TxPulseShaper::new(self.runtime.tx_sample_rate_hz)?;
         let mut hrpd_shaper = if evdo_hrpd_only {
             Some(TxPulseShaper::new(self.runtime.tx_sample_rate_hz)?)
@@ -845,6 +881,9 @@ impl Bts {
         };
         let paging_start_chip = timing::align_to_residue(chip_cursor, state.paging_frame_chips, 0);
         fpch.prefill_silence((paging_start_chip - chip_cursor) as usize);
+        // Sync Channel frames start at the pilot PN offset from System Time
+        // (C.S0002-E §3.1.3.3.2). Every other channel frames on System Time.
+        fsch.prefill_silence(pilot_offset_chips as usize);
         fpch.channel.advance_lc_to_chip(paging_start_chip);
 
         radio_tx.enable_transmit(true)?;
@@ -898,6 +937,15 @@ impl Bts {
         let tx_clock_poller = radio_tx
             .clock_reader()
             .map(|reader| timing::HardwareClockPoller::spawn(Arc::clone(&tx_clock), reader));
+        timing::publish_air_clock(&self.air_clock, &state, &tx_clock, tick_rate);
+        let _time_tracker = time_source::TimeTracker::spawn(
+            time_source,
+            self.config.time.clone(),
+            self.air_clock.clone(),
+            tx_rx_anchor.clone(),
+            state.chip_rate,
+            tick_rate,
+        );
         let mut pacer = timing::LookaheadPacer::new();
         let tx_lookahead_ms = self.runtime.max_tx_lookahead_ms;
         let startup_lookahead_ms = tx_lookahead_ms.saturating_add(
@@ -1132,6 +1180,9 @@ impl Bts {
                 if tx_clock_poller.is_none() {
                     tx_clock.refresh(|| Ok(radio_tx.get_hardware_time()?), true);
                 }
+                timing::publish_air_clock(&self.air_clock, &state, &tx_clock, tick_rate);
+                state.leap_seconds = self.air_clock.leap_seconds();
+                state.tx_muted = self.air_clock.is_tx_muted();
             }
 
             let mut hrpd_forward_ingress_remaining = evdo_idle
@@ -1147,12 +1198,13 @@ impl Bts {
                 let offset = block_idx * bs;
 
                 if one_x_enabled {
+                    let sync_frame_chip = block_chip + state.pilot_offset_chips;
                     downlink::send_availability_indications(
                         &self.config,
                         &self.runtime,
                         boundaries.sync_frame_boundary,
-                        frame_system_time,
-                        block_chip,
+                        time::system_time_from_chips(sync_frame_chip, state.chip_rate),
+                        sync_frame_chip,
                     )?;
 
                     if boundaries.sync_frame_boundary {
@@ -1162,7 +1214,7 @@ impl Bts {
                             &self.runtime,
                             &mut state,
                             &fsch,
-                            block_chip,
+                            sync_frame_chip,
                         )?;
                         state.sync_time_sum_us += t.elapsed().as_micros() as u64;
                     }
@@ -1199,7 +1251,7 @@ impl Bts {
                     let block_gen_start = Instant::now();
                     synth::synthesize_block(
                         &self.runtime,
-                        one_x_input_scale,
+                        one_x_synth_scale(self.tx_digital_backoff.get(), evdo_composer.is_some()),
                         &mut state,
                         gen_start,
                         &pch,
@@ -1390,7 +1442,7 @@ impl Bts {
             ) {
                 let shape_start = Instant::now();
                 hrpd_shaper.shape_into(evdo_tx_batch, &mut tx_shape_buf);
-                let hrpd_scale = hrpd_only_tx_scale(self.runtime.tx_digital_backoff);
+                let hrpd_scale = hrpd_only_tx_scale(self.tx_digital_backoff.get());
                 if (hrpd_scale - 1.0).abs() > f32::EPSILON {
                     for sample in &mut tx_shape_buf {
                         *sample *= hrpd_scale;
@@ -1401,7 +1453,7 @@ impl Bts {
                     &mut *radio_tx,
                     &tx_clock,
                     &mut state,
-                    &tx_shape_buf,
+                    &mut tx_shape_buf,
                     batch_playout_tick,
                     evdo_tx_batch.len(),
                 )?;
@@ -1409,13 +1461,14 @@ impl Bts {
                 (evdo_composer.as_mut(), evdo_tx_batch.as_ref())
             {
                 let shape_start = Instant::now();
+                composer.set_tx_digital_backoff(self.tx_digital_backoff.get());
                 composer.compose_into(&tx_batch, evdo_tx_batch, &mut tx_shape_buf);
                 batch_shape_us = shape_start.elapsed().as_micros() as u64;
                 Self::flush_tx_samples_batch(
                     &mut *radio_tx,
                     &tx_clock,
                     &mut state,
-                    &tx_shape_buf,
+                    &mut tx_shape_buf,
                     batch_playout_tick,
                     tx_batch.len(),
                 )?;
@@ -1427,7 +1480,7 @@ impl Bts {
                     &mut *radio_tx,
                     &tx_clock,
                     &mut state,
-                    &tx_shape_buf,
+                    &mut tx_shape_buf,
                     batch_playout_tick,
                     tx_batch.len(),
                 )?;

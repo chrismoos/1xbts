@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Card, Stat } from "@/components/card";
 import { IqCaptureCard } from "@/components/iq-capture-card";
+import { TxBackoffDialog } from "@/components/tx-backoff-dialog";
 import {
   CarriersCard,
   CodeChannelsCard,
@@ -15,6 +16,7 @@ import {
   TransmitterSection,
   type RadioMetrics,
 } from "@/components/cell-view";
+import { GpsCard, LocationMap } from "@/components/gps-card";
 import { MobilesTable, type MobileInfo } from "@/components/mobiles-table";
 import { useAdmissionVerdicts } from "@/components/access-activity";
 import { useLive } from "@/lib/live";
@@ -45,41 +47,6 @@ function formatDb(value?: number): string {
 }
 
 
-function FemtoLocationMap({ latitude, longitude }: { latitude: number; longitude: number }) {
-  const latitudeDelta = 0.008;
-  const longitudeDelta = 0.012;
-  const bounds = [
-    longitude - longitudeDelta,
-    latitude - latitudeDelta,
-    longitude + longitudeDelta,
-    latitude + latitudeDelta,
-  ].join(",");
-  const marker = `${latitude},${longitude}`;
-  const mapUrl = `https://www.openstreetmap.org/export/embed.html?bbox=${encodeURIComponent(bounds)}&layer=mapnik&marker=${encodeURIComponent(marker)}`;
-  const detailUrl = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(latitude)}&mlon=${encodeURIComponent(longitude)}#map=15/${encodeURIComponent(latitude)}/${encodeURIComponent(longitude)}`;
-
-  return (
-    <div className="mt-4 overflow-hidden rounded-lg border border-border">
-      <iframe
-        title="Femtocell GPS location"
-        src={mapUrl}
-        className="h-64 w-full bg-surface-solid"
-        loading="lazy"
-      />
-      <div className="border-t border-border px-3 py-2 text-right">
-        <a
-          href={detailUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="text-xs text-accent-green hover:text-accent-green"
-        >
-          Open larger map &rarr;
-        </a>
-      </div>
-    </div>
-  );
-}
-
 export default function BtsDetailPage({
   params,
 }: {
@@ -103,8 +70,8 @@ export default function BtsDetailPage({
   const cell = summary?.cell;
   const cellTok = useMemo(() => cellToken(cell), [cell]);
 
-  const [config, setConfig] = useState<BtsConfig | null>(null);
-  const [configError, setConfigError] = useState<unknown>(null);
+  const [backoffOpen, setBackoffOpen] = useState(false);
+  const closeBackoff = useCallback(() => setBackoffOpen(false), []);
   const [metrics, setMetrics] = useState<RadioMetrics | null>(null);
   const [powerControls, setPowerControls] = useState<ReversePowerControlEntry[]>([]);
   const liveMobiles = useLive<ServedMobile[]>("/api/mobiles").data;
@@ -163,25 +130,24 @@ export default function BtsDetailPage({
     }
   }, [baseStation, peerId]);
 
+  // The config includes live status such as the time source and GPS receiver.
+  const liveConfig = useLive<BtsConfig>(
+    summary && !isFemto ? peerHref("/api/bts-config", peerId, baseStation) : null,
+  );
+  // A failed refresh keeps the last config on screen.
+  const [lastConfig, setLastConfig] = useState<BtsConfig | null>(null);
   useEffect(() => {
-    if (!summary || isFemto) return;
-    let cancelled = false;
-    apiFetch<BtsConfig>(peerHref("/api/bts-config", peerId, baseStation), { cache: "no-store" }, "load the BTS config")
-      .then((data) => {
-        if (cancelled) return;
-        setConfig(data);
-        setConfigError(null);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setConfigError(err);
-          setConfig(null);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [peerId, baseStation, summary, isFemto]);
+    if (liveConfig.data) setLastConfig(liveConfig.data);
+  }, [liveConfig.data]);
+  // The backoff the operator just applied, shown until the next refresh reports it.
+  const [appliedBackoff, setAppliedBackoff] = useState<number | null>(null);
+  const baseConfig = liveConfig.data ?? lastConfig;
+  const config =
+    baseConfig && appliedBackoff != null ? { ...baseConfig, txDigitalBackoff: appliedBackoff } : baseConfig;
+  useEffect(() => {
+    setAppliedBackoff(null);
+  }, [liveConfig.data?.txDigitalBackoff]);
+  const configError = liveConfig.errorBody ?? liveConfig.error;
 
   useEffect(() => {
     if (!summary || isFemto) return;
@@ -338,10 +304,13 @@ export default function BtsDetailPage({
             <Stat label="Radio" value={femtoStatus.radioOperationalState || "-"} />
           </div>
           {femtoStatus.gpsLatitude != null && femtoStatus.gpsLongitude != null && (
-            <FemtoLocationMap
-              latitude={femtoStatus.gpsLatitude}
-              longitude={femtoStatus.gpsLongitude}
-            />
+            <div className="mt-4">
+              <LocationMap
+                latitude={femtoStatus.gpsLatitude}
+                longitude={femtoStatus.gpsLongitude}
+                title="Femtocell GPS location"
+              />
+            </div>
           )}
           <ErrorNotice error={femtoStatusError} className="mt-3" />
           <ErrorNotice error={mutationError} className="mt-3" />
@@ -445,9 +414,21 @@ export default function BtsDetailPage({
             <CarriersCard config={config} />
             <CodeChannelsCard config={config} />
           </div>
+          {backoffOpen && (
+            <TxBackoffDialog
+              config={config}
+              label={cell ? cellTitle(cell) : null}
+              endpoint={cellHref("/api/bts/tx-digital-backoff", cellTok, baseStation)}
+              onApplied={(txDigitalBackoff) =>
+                setAppliedBackoff(txDigitalBackoff)
+              }
+              onClose={closeBackoff}
+            />
+          )}
           <div className="space-y-2.5">
+            <GpsCard status={config.timeStatus} carrierHz={config.txCenterFrequencyHz} />
             <ConfigurationSection config={config} softwareVersion={summary?.softwareVersion} />
-            <TransmitterSection config={config} />
+            <TransmitterSection config={config} onEditBackoff={() => setBackoffOpen(true)} />
             <EvdoCarrierSection
               evdo={config.evdo}
               sessions={sessions ? sessions.length : null}

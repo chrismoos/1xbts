@@ -26,6 +26,35 @@ pub fn compute_pgslot(imsi_m_s1: u32, imsi_m_s2: u16) -> u16 {
     ((2048u32 * product) >> 16) as u16
 }
 
+/// Hash multiplier of C.S0003-E §2.2.1.1.2.2.3.4.
+const HASH_MULTIPLIER: u32 = 40_503;
+/// DECORR for Access Channel PN randomization is 14 times the low 12 bits of
+/// the hash key (C.S0003-E Table 2-40).
+const PN_RANDOMIZATION_DECORR_FACTOR: u32 = 14;
+/// The hash works on the 16-bit halves L and H of the key.
+const HASH_WORD_BITS: u32 = 16;
+const HASH_WORD_MASK: u32 = 0xffff;
+/// Low 12 bits of the hash key, which DECORR is formed from.
+const DECORR_KEY_MASK: u32 = 0x0fff;
+/// PROBE_PN_RAN is at most 9, so RN is below 512 chips.
+const MAX_PROBE_PN_RAN: u8 = 9;
+
+/// The hash function of C.S0003-E §2.2.1.1.2.2.3.4 over `n` resources.
+pub fn hash(hash_key: u32, n: u32, decorr: u16) -> u32 {
+    let l = hash_key & HASH_WORD_MASK;
+    let h = (hash_key >> HASH_WORD_BITS) & HASH_WORD_MASK;
+    let mixed = (HASH_MULTIPLIER.wrapping_mul(l ^ h ^ decorr as u32)) & HASH_WORD_MASK;
+    ((n as u64 * mixed as u64) >> HASH_WORD_BITS) as u32
+}
+
+/// RN, the delay in chips a mobile adds to its access probe timing
+/// (C.S0003-E §2.2.1.1.2.2.3).
+pub fn pn_randomization_chips(esn: u32, probe_pn_ran: u8) -> u64 {
+    let n = 1u32 << probe_pn_ran.min(MAX_PROBE_PN_RAN);
+    let decorr = (PN_RANDOMIZATION_DECORR_FACTOR * (esn & DECORR_KEY_MASK)) as u16;
+    hash(esn, n, decorr) as u64
+}
+
 /// Compute SLOT_NUM (0..2047) from an absolute chip position.
 ///
 /// SLOT_NUM = floor(t / 4) mod 2048, where t = chip_cursor / chips_per_20ms.
@@ -270,6 +299,14 @@ pub fn imsi_s_to_digits(imsi_m_s1: u32, imsi_m_s2: u16) -> String {
 mod tests {
     use super::*;
     use crate::consts::SR1_CHIP_RATE_HZ;
+
+    #[test]
+    fn pn_randomization_matches_a_probe_from_a_live_phone() {
+        // ESN 0x4CDC1D09 probed 159 chips late with PROBE_PN_RAN = 9.
+        assert_eq!(pn_randomization_chips(0x4cdc_1d09, 9), 159);
+        assert_eq!(pn_randomization_chips(0x4cdc_1d09, 0), 0);
+        assert!(pn_randomization_chips(0xffff_ffff, 9) < 512);
+    }
 
     #[test]
     fn test_compute_pgslot_range() {

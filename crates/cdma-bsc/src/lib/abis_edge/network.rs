@@ -19,8 +19,8 @@ use cdma_abis::bearer::{ChannelFamily, TrafficFrame};
 use cdma_abis::bearer_transport::BearerTransport;
 use cdma_abis::control::typed::{
     A3RemoveInformation, BurstCommitMessage, BurstRequestMessage, BurstResponseMessage,
-    CdmaServingOneWayDelay, CellId, CellIdWithMscId, ForwardBurstRadioInfo, MobileIdentity,
-    PhysicalChannelInfo, PhysicalChannelType, PilotGatingRate, ServiceOption,
+    CdmaServingOneWayDelay, CdmaTargetOneWayDelay, CellId, CellIdWithMscId, ForwardBurstRadioInfo,
+    MobileIdentity, PhysicalChannelInfo, PhysicalChannelType, PilotGatingRate, ServiceOption,
 };
 use cdma_abis::control::{
     AbisMessage, AchMessageTransferMessage, BtsReleaseMessage, BtsSetupAckMessage, BtsSetupMessage,
@@ -37,7 +37,7 @@ use cdma_common::traffic::TrafficRxRequest;
 
 use super::{
     BearerFrame, BearerStats, BtsBearerClient, BtsControlClient, BtsReleaseRequestEvent,
-    BtsTrafficChannelHandle, ForwardBearerQueue, PchTransferAckEvent,
+    BtsTrafficChannelHandle, ForwardBearerQueue, HandoffLegRequest, PchTransferAckEvent,
 };
 
 /// Pending request waiting for a BTS response keyed by CCR.
@@ -608,7 +608,7 @@ impl NetworkBtsControlClient {
         use cdma_common::lac::message_types::{MessageId, WireChannel};
 
         let now = chrono::Utc::now();
-        let receive_time = Some(cdma_common::time::CdmaSystemTime::from(now));
+        let receive_time = Some(cdma_common::time::system_time_now());
 
         let esn = ach.mobile_identities.iter().find_map(|id| match id {
             MobileIdentity::Esn(e) => Some(*e),
@@ -773,8 +773,29 @@ impl NetworkBtsControlClient {
             })
         });
 
+        let pilot_report = match &pdu {
+            ReverseAccessPdu::Pd01PRev6(p) => p.radio_environment_report.as_ref().map(|report| {
+                cdma_common::events::AccessPilotReport {
+                    active_pilot_strength: report.active_pilot_strength,
+                    pilots: report
+                        .additional_pilots
+                        .iter()
+                        .map(|pilot| cdma_common::events::AccessPilot {
+                            pilot_pn_phase: pilot.pilot_pn_phase,
+                            pilot_strength: pilot.pilot_strength,
+                        })
+                        .collect(),
+                }
+            }),
+            _ => None,
+        };
+
         Ok(AccessChannelEvent {
-            access_signal: Default::default(),
+            pilot_report,
+            access_signal: cdma_common::events::AccessSignal {
+                serving_one_way_delay_100ns: Some(ach.cdma_serving_one_way_delay.delay_100ns),
+                ..Default::default()
+            },
             event_id: uuid::Uuid::new_v4().to_string(),
             chip_start: 0,
             absolute_chip_start: None,
@@ -915,16 +936,21 @@ impl NetworkBtsControlClient {
         include_sch: bool,
         service_option: Option<u16>,
         privacy: Option<std::sync::Arc<cdma_common::phy::long_code_privacy::LongCodePrivacy>>,
+        join: Option<JoinSetup>,
     ) -> Option<SetupResult> {
         if include_sch {
             log::info!(
                 "abis_edge: ignoring legacy setup-time SCH request; SCH uses Abis Burst allocation"
             );
         }
+        let private_active = join.is_some_and(|join| join.private_active);
         let privacy_info = match privacy
             .as_ref()
             .map(|privacy| {
-                cdma_abis::control::typed::PrivacyInfo::private_long_code(privacy.private_mask())
+                cdma_abis::control::typed::PrivacyInfo::private_long_code_with_status(
+                    privacy.private_mask(),
+                    private_active,
+                )
             })
             .transpose()
         {
@@ -934,7 +960,10 @@ impl NetworkBtsControlClient {
                 return None;
             }
         };
-        let physical_channels = vec![PhysicalChannelType::Fch];
+        let physical_channels = vec![match join {
+            Some(JoinSetup { is_95: true, .. }) => PhysicalChannelType::Is95,
+            _ => PhysicalChannelType::Fch,
+        }];
         let setup = BtsSetupMessage {
             call_connection_reference: ccr,
             band_class: None,
@@ -955,9 +984,10 @@ impl NetworkBtsControlClient {
             abis_originating_id: None,
             cdma_serving_one_way_delay: CdmaServingOneWayDelay {
                 cell: self.config.cell_id,
-                delay_100ns: 0,
+                delay_100ns: join.map_or(0, |join| join.serving_delay_100ns),
             },
-            cdma_target_one_way_delay: None,
+            cdma_target_one_way_delay: join
+                .map(|join| CdmaTargetOneWayDelay(join.target_delay_100ns)),
             walsh_code_assignment_request: true,
         };
         let bytes = setup.encode().ok()?;
@@ -1031,10 +1061,22 @@ impl NetworkBtsControlClient {
     }
 }
 
+/// Soft handoff fields of an Abis-BTS Setup (A.S0003-A §6.2.5), sent as the
+/// inter-BTS addition of §5.4.3 describes.
+#[derive(Clone, Copy)]
+struct JoinSetup {
+    /// The call uses RC1 or RC2, which Physical Channel Info expresses as
+    /// the IS-95 channel type.
+    is_95: bool,
+    private_active: bool,
+    serving_delay_100ns: u16,
+    target_delay_100ns: u16,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cdma_abis::control::typed::{AirInterfaceMessagePayload, CdmaServingOneWayDelay};
+    use cdma_abis::control::typed::AirInterfaceMessagePayload;
     use cdma_common::access::AccessMessage;
     use cdma_common::lac::message_types::MessageId;
 
@@ -1297,7 +1339,14 @@ impl BtsControlClient for NetworkBtsControlClient {
             self.allocate_ccr(&mut guard)
         };
         let result = self
-            .send_bts_setup(ccr, esn, false, service_option, lc_generator.privacy())
+            .send_bts_setup(
+                ccr,
+                esn,
+                false,
+                service_option,
+                lc_generator.privacy(),
+                None,
+            )
             .await?;
         {
             let mut guard = self.inner.lock().await;
@@ -1330,7 +1379,14 @@ impl BtsControlClient for NetworkBtsControlClient {
             self.allocate_ccr(&mut guard)
         };
         let result = self
-            .send_bts_setup(ccr, esn, false, service_option, lc_generator.privacy())
+            .send_bts_setup(
+                ccr,
+                esn,
+                false,
+                service_option,
+                lc_generator.privacy(),
+                None,
+            )
             .await?;
         {
             let mut guard = self.inner.lock().await;
@@ -1371,6 +1427,7 @@ impl BtsControlClient for NetworkBtsControlClient {
                 include_sch,
                 service_option,
                 lc_generator.privacy(),
+                None,
             )
             .await?;
         {
@@ -1389,6 +1446,53 @@ impl BtsControlClient for NetworkBtsControlClient {
             rc_label: "RC3",
             power_control_delay_pcgs: 8,
             sch_walsh_code: result.sch_walsh_code,
+        })
+    }
+
+    async fn allocate_handoff_leg(
+        &self,
+        request: HandoffLegRequest,
+    ) -> Option<BtsTrafficChannelHandle> {
+        const FIRST_CDMA2000_RC: u8 = 3;
+        let is_95 = request.for_rc < FIRST_CDMA2000_RC;
+        let ccr = {
+            let mut guard = self.inner.lock().await;
+            self.allocate_ccr(&mut guard)
+        };
+        let result = self
+            .send_bts_setup(
+                ccr,
+                request.esn,
+                false,
+                request.service_option,
+                request.privacy,
+                Some(JoinSetup {
+                    is_95,
+                    private_active: request.private_active,
+                    serving_delay_100ns: request.serving_delay_100ns,
+                    target_delay_100ns: request.target_delay_100ns,
+                }),
+            )
+            .await?;
+        {
+            let mut guard = self.inner.lock().await;
+            guard.walsh_to_ccr.insert(result.walsh_code, ccr);
+        }
+        if self.local_controller.is_some() {
+            self.wait_for_commit(result.walsh_code).await;
+        }
+        Some(BtsTrafficChannelHandle {
+            walsh_code: result.walsh_code,
+            bearer_id: result.walsh_code as u32,
+            for_rc: request.for_rc,
+            rev_rc: request.rev_rc,
+            rc_label: match request.for_rc {
+                1 => "RC1",
+                2 => "RC2",
+                _ => "RC3",
+            },
+            power_control_delay_pcgs: 8,
+            sch_walsh_code: None,
         })
     }
 

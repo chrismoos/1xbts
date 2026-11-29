@@ -72,6 +72,9 @@ pub struct PnLcFinger {
     pub(crate) despread_phase: usize,
     /// Initial `despread_phase`, used only for the output `pilot_phase` tag.
     acquisition_phase: usize,
+    /// How long after its transmit chip the signal arrived at acquisition,
+    /// in thousandths of a chip. Includes the mobile's PN randomization.
+    arrival_delay_millichips: Option<i64>,
     /// Received-sample offset of the next prompt; residual offsets carry
     /// across input blocks.
     pub(crate) next_prompt_offset: f32,
@@ -408,6 +411,8 @@ pub(super) struct PendingCandidate {
     pub(super) pn_reference_kind: Option<PnReferenceKind>,
     pub(super) timing_mu_samples: f32,
     pub(super) timing_score: f32,
+    /// Admitted by the in-traffic scan, which has already checked the delay.
+    pub(super) join: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -557,6 +562,10 @@ impl PnLcFinger {
     #[cfg(test)]
     pub(crate) fn test_tick_and_validate(&mut self, output: &[SampleBlock], processed_chips: u64) {
         self.base.tick_and_validate(output, processed_chips);
+    }
+
+    pub(crate) fn set_arrival_delay_millichips(&mut self, delay: i64) {
+        self.arrival_delay_millichips = Some(delay);
     }
 
     pub(crate) fn set_delay_tracking_enabled(&mut self, enable: bool) {
@@ -983,6 +992,7 @@ impl PnLcFinger {
             center_offset,
             despread_phase: prompt_phase,
             acquisition_phase: prompt_phase,
+            arrival_delay_millichips: None,
             next_prompt_offset: samples_to_skip as f32 + center_offset as f32 + timing_mu_samples,
             previous_input_sample: None,
             timing_mu_samples,
@@ -2551,6 +2561,9 @@ impl PnLcFinger {
         blk.tags.insert("finger_id", self.base.id as i64);
         blk.tags
             .insert("access_oversample", output_oversample as i64);
+        if let Some(delay) = self.arrival_delay_millichips {
+            blk.tags.insert("access_arrival_delay_millichips", delay);
+        }
 
         // Signal quality tags for per-mobile reporting
         let snr_db = 10.0 * self.detection_snr.max(1e-9_f32).log10();

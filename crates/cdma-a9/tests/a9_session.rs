@@ -80,7 +80,10 @@ fn session_lifecycle_tracks_setup_connect_access_link_and_release() {
         }
     );
     assert_eq!(
-        engine.session(&[0x10]).unwrap().phase(),
+        engine
+            .session_by_traffic_id(&setup.a8_traffic_id)
+            .unwrap()
+            .phase(),
         SessionPhase::SetupPending {
             initiated_by_local: true,
             pending: PendingRequestIdentity {
@@ -90,7 +93,10 @@ fn session_lifecycle_tracks_setup_connect_access_link_and_release() {
         }
     );
     assert_eq!(
-        engine.session(&[0x10]).unwrap().access_link_phase(),
+        engine
+            .session_by_traffic_id(&setup.a8_traffic_id)
+            .unwrap()
+            .access_link_phase(),
         AccessLinkPhase::Disconnected
     );
 
@@ -164,7 +170,10 @@ fn session_lifecycle_tracks_setup_connect_access_link_and_release() {
         }))
         .unwrap();
     assert_eq!(
-        engine.session(&[0x10]).unwrap().phase(),
+        engine
+            .session_by_traffic_id(&setup.a8_traffic_id)
+            .unwrap()
+            .phase(),
         SessionPhase::DisconnectPending {
             initiated_by_local: false,
             pending: PendingRequestIdentity {
@@ -200,7 +209,7 @@ fn session_lifecycle_tracks_setup_connect_access_link_and_release() {
             con_ref: vec![0x10],
         }
     );
-    assert!(engine.session(&[0x10]).is_none());
+    assert!(engine.session_by_traffic_id(&setup.a8_traffic_id).is_none());
 }
 
 #[test]
@@ -275,21 +284,30 @@ fn pcf_lifecycle_tracks_directional_mirror_flow() {
             },
         ))
         .unwrap();
-    assert!(engine.session(&[0x10]).is_none());
+    assert!(engine.session_by_traffic_id(&setup.a8_traffic_id).is_none());
 }
 
 #[test]
-fn rejects_duplicate_setup_by_con_ref_and_traffic_id() {
+fn sessions_are_keyed_by_traffic_id_not_con_ref() {
     let setup = setup_message();
     let mut engine = ProcedureEngine::new(ProcedureRole::Pcf);
     engine
         .apply_inbound(ProcedureMessage::SetupA8(setup.clone()))
         .unwrap();
 
-    let duplicate_con_ref = engine
-        .apply_inbound(ProcedureMessage::SetupA8(setup.clone()))
-        .unwrap_err();
-    assert_eq!(duplicate_con_ref, cdma_a9::Error::DuplicateSession);
+    let other_mobile = SetupA8Message {
+        a8_traffic_id: A8TrafficId::gre_ppp(0x0a0b0c0d, [192, 0, 2, 10]),
+        ..setup.clone()
+    };
+    engine
+        .apply_inbound(ProcedureMessage::SetupA8(other_mobile.clone()))
+        .expect("a second mobile may use the same CON_REF");
+    assert!(engine.session_by_traffic_id(&setup.a8_traffic_id).is_some());
+    assert!(
+        engine
+            .session_by_traffic_id(&other_mobile.a8_traffic_id)
+            .is_some()
+    );
 
     let mut traffic_collision = setup.clone();
     traffic_collision.con_ref = ConRef(0x33);
@@ -310,24 +328,37 @@ fn rejects_connect_for_unknown_or_mismatched_session() {
     let unknown = engine
         .apply_inbound(ProcedureMessage::ConnectA8(connect_response(&setup)))
         .unwrap_err();
-    assert_eq!(unknown, cdma_a9::Error::UnknownSession);
+    assert_eq!(
+        unknown,
+        cdma_a9::Error::UnknownTrafficId(setup.a8_traffic_id.key)
+    );
 
     engine
         .apply_outbound(ProcedureMessage::SetupA8(setup.clone()))
         .unwrap();
-    let mismatched = engine
+    let unknown_traffic = engine
         .apply_inbound(ProcedureMessage::ConnectA8(ConnectA8Message {
             a8_traffic_id: A8TrafficId::gre_ppp(0x05060708, [192, 0, 2, 11]),
             ..connect_response(&setup)
         }))
         .unwrap_err();
     assert_eq!(
-        mismatched,
-        cdma_a9::Error::TrafficIdMismatch {
-            expected: setup.a8_traffic_id.key,
-            actual: 0x05060708,
-        }
+        unknown_traffic,
+        cdma_a9::Error::UnknownTrafficId(0x05060708)
     );
+    let mismatched_con_ref = engine
+        .apply_inbound(ProcedureMessage::ConnectA8(ConnectA8Message {
+            con_ref: ConRef(0x33),
+            ..connect_response(&setup)
+        }))
+        .unwrap_err();
+    assert!(matches!(
+        mismatched_con_ref,
+        cdma_a9::Error::InvalidProcedureState {
+            message_type: cdma_a9::MessageType::ConnectA8,
+            ..
+        }
+    ));
 
     let missing_correlation = engine
         .apply_inbound(ProcedureMessage::ConnectA8(ConnectA8Message {
@@ -796,7 +827,10 @@ fn update_a8_tracks_tupd9_against_the_session() {
         }
     );
     assert_eq!(
-        engine.session(&[0x10]).unwrap().session_update_phase(),
+        engine
+            .session_by_traffic_id(&setup.a8_traffic_id)
+            .unwrap()
+            .session_update_phase(),
         SessionUpdatePhase::RequestPending {
             pending: PendingRequestIdentity {
                 call_connection_reference: setup.call_connection_reference,
@@ -821,7 +855,10 @@ fn update_a8_tracks_tupd9_against_the_session() {
         }
     );
     assert_eq!(
-        engine.session(&[0x10]).unwrap().session_update_phase(),
+        engine
+            .session_by_traffic_id(&setup.a8_traffic_id)
+            .unwrap()
+            .session_update_phase(),
         SessionUpdatePhase::Idle
     );
 }

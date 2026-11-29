@@ -68,6 +68,9 @@ pub struct BtsCellParams {
     /// IMSI_11_12 broadcast in the Extended System Parameters Message, used
     /// alongside `mcc` for the same choice.
     pub imsi_11_12: u8,
+    /// T_COMP the cell broadcasts, in 0.5 dB units. `None` when the cell did
+    /// not report it, which leaves a full Active Set unchanged.
+    pub t_comp: Option<u8>,
 }
 
 /// MCC wildcard broadcast when no home MCC is configured.
@@ -92,6 +95,7 @@ impl Default for BtsCellParams {
             timezone: TimezoneConfig::default(),
             mcc: MCC_UNSPECIFIED,
             imsi_11_12: IMSI_11_12_UNSPECIFIED,
+            t_comp: None,
         }
     }
 }
@@ -315,6 +319,8 @@ pub enum EnrollError {
 struct PeerHandle {
     peer_id: String,
     oam_endpoint: String,
+    neighbor_groups: Vec<String>,
+    reg_zone: Option<u16>,
     inner: RwLock<PeerRuntime>,
 }
 
@@ -346,7 +352,25 @@ pub struct BtsRegistry {
     /// before the first one.
     global_challenge: tokio::sync::watch::Sender<Option<bool>>,
     bts_release_requests: Arc<tokio::sync::Notify>,
+    /// Advances whenever a peer enters or leaves service, so every attach
+    /// task pushes its cell's neighbor list again.
+    topology: tokio::sync::watch::Sender<u64>,
+    zone_settings: RwLock<ZoneSettings>,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ZoneSettings {
+    total_zones: Option<u8>,
+    zone_timer: Option<u8>,
+}
+
+/// More neighbors than a mobile is required to store (C.S0005 Table
+/// 2.6.2.2.3-1 sets N8m to 20).
+const MAX_NEIGHBORS: usize = 20;
+/// PILOT_INC is 4 bits and at least 1 (C.S0005 3.7.2.3.2.3).
+const PILOT_INC_MAX: u32 = 15;
+/// PILOT_INC used when no pilot offset constrains it.
+const DEFAULT_PILOT_INC: u32 = 4;
 
 impl BtsRegistry {
     /// An empty registry with no configured peers, for tests and callers that
@@ -364,6 +388,8 @@ impl BtsRegistry {
                 Arc::new(PeerHandle {
                     peer_id: peer.peer_id().to_string(),
                     oam_endpoint: peer.oam_endpoint.clone(),
+                    neighbor_groups: peer.neighbor_groups.clone(),
+                    reg_zone: peer.reg_zone,
                     inner: RwLock::new(PeerRuntime {
                         state: BtsAttachState::Disconnected,
                         status_detail: Some("not yet enrolled".to_string()),
@@ -447,10 +473,12 @@ impl BtsRegistry {
             runtime.status_detail = None;
             runtime.cell = Some(cell);
         }
+        self.topology.send_modify(|generation| *generation += 1);
     }
 
     /// Records that the peer at `oam_endpoint` is offline, with why.
     pub fn set_peer_offline(&self, oam_endpoint: &str, detail: impl Into<String>) {
+        let mut was_in_service = false;
         if let Some(peer) = self
             .peers
             .read()
@@ -458,10 +486,156 @@ impl BtsRegistry {
             .find(|peer| peer.oam_endpoint == oam_endpoint)
         {
             let mut runtime = peer.inner.write();
+            was_in_service = runtime.cell.is_some();
             runtime.state = BtsAttachState::Disconnected;
             runtime.status_detail = Some(detail.into());
             runtime.cell = None;
         }
+        if was_in_service {
+            self.topology.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    /// The registration zone `entry` broadcasts: the zone the BSC
+    /// configuration sets for its peer, otherwise the one the cell reported.
+    fn reg_zone(&self, entry: &BtsEntry) -> u16 {
+        let configured = entry.peer().and_then(|endpoint| {
+            self.peers
+                .read()
+                .iter()
+                .find(|peer| peer.oam_endpoint == endpoint)
+                .and_then(|peer| peer.reg_zone)
+        });
+        configured.unwrap_or_else(|| entry.params().overhead.reg_zone)
+    }
+
+    /// The in-service cells that page a mobile last heard on `cell`: every
+    /// cell in the same SID, NID and registration zone, with `cell` first.
+    /// A mobile moves between them without registering, so any of them may
+    /// be the one it is listening to.
+    pub fn paging_cells(&self, cell: AccessCellId) -> Vec<Arc<BtsEntry>> {
+        let Some(serving) = self.get(cell) else {
+            return Vec::new();
+        };
+        let key = |entry: &BtsEntry| {
+            let params = entry.params();
+            (
+                params.overhead.sid,
+                params.overhead.nid,
+                self.reg_zone(entry),
+            )
+        };
+        let zone = key(&serving);
+        let mut cells: Vec<Arc<BtsEntry>> = self
+            .in_service()
+            .into_iter()
+            .filter(|entry| entry.cell() != cell && key(entry) == zone)
+            .collect();
+        if serving.is_in_service() {
+            cells.insert(0, serving);
+        }
+        cells
+    }
+
+    pub fn subscribe_topology(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.topology.subscribe()
+    }
+
+    pub fn set_zone_settings(&self, total_zones: Option<u8>, zone_timer: Option<u8>) {
+        *self.zone_settings.write() = ZoneSettings {
+            total_zones,
+            zone_timer,
+        };
+    }
+
+    /// The overhead settings the BSC manages for the peer at `oam_endpoint`,
+    /// whose own radio parameters are `own`.
+    ///
+    /// Its neighbors are the other in-service peers that share a neighbor
+    /// group with it, in configuration order.
+    pub fn managed_overhead(
+        &self,
+        oam_endpoint: &str,
+        own: &BtsCellParams,
+    ) -> crate::grpc::bts_management_proto::CellOverhead {
+        use crate::grpc::bts_management_proto::{CellOverhead, Neighbor, NeighborList};
+        let peers = self.peers.read();
+        let this = peers.iter().find(|peer| peer.oam_endpoint == oam_endpoint);
+        let groups: &[String] = this.map_or(&[], |peer| peer.neighbor_groups.as_slice());
+        let mut neighbors: Vec<Neighbor> = peers
+            .iter()
+            .filter(|peer| peer.oam_endpoint != oam_endpoint)
+            .filter(|peer| peer.neighbor_groups.iter().any(|g| groups.contains(g)))
+            .filter_map(|peer| peer.inner.read().cell)
+            .filter_map(|cell| self.get(cell))
+            .map(|entry| {
+                let params = entry.params();
+                Neighbor {
+                    pilot_pn: params.pilot_offset as u32,
+                    band_class: u32::from(params.channel.band_class.field_value()),
+                    cdma_channel: u32::from(params.channel.cdma_channel),
+                }
+            })
+            .collect();
+        let own_neighbor = Neighbor {
+            pilot_pn: own.pilot_offset as u32,
+            band_class: u32::from(own.channel.band_class.field_value()),
+            cdma_channel: u32::from(own.channel.cdma_channel),
+        };
+        if neighbors.contains(&own_neighbor) {
+            warn!(
+                "BSC: cell {} shares pilot PN {} and its carrier with a neighbor, so mobiles cannot tell them apart",
+                own.cell, own.pilot_offset
+            );
+            neighbors.retain(|neighbor| *neighbor != own_neighbor);
+        }
+        if neighbors.len() > MAX_NEIGHBORS {
+            warn!(
+                "BSC: cell {} has {} neighbors, broadcasting the first {MAX_NEIGHBORS}. Split its neighbor groups to choose which",
+                own.cell,
+                neighbors.len()
+            );
+            neighbors.truncate(MAX_NEIGHBORS);
+        }
+        let pilot_inc = pilot_inc(
+            neighbors
+                .iter()
+                .map(|n| n.pilot_pn)
+                .chain(std::iter::once(own_neighbor.pilot_pn)),
+        );
+        let zones = *self.zone_settings.read();
+        CellOverhead {
+            neighbors: Some(NeighborList {
+                pilot_inc,
+                neighbors,
+            }),
+            reg_zone: this.and_then(|peer| peer.reg_zone).map(u32::from),
+            total_zones: zones.total_zones.map(u32::from),
+            zone_timer: zones.zone_timer.map(u32::from),
+        }
+    }
+
+    /// PILOT_INC and the pilot PN offsets of the neighbors of `cell` on its
+    /// own carrier, as its Neighbor List Message lists them.
+    pub fn neighbor_pilots(&self, cell: AccessCellId) -> Option<(u8, Vec<u16>)> {
+        let endpoint = self
+            .peers
+            .read()
+            .iter()
+            .find(|peer| peer.inner.read().cell == Some(cell))?
+            .oam_endpoint
+            .clone();
+        let own = self.get(cell)?.params();
+        let list = self.managed_overhead(&endpoint, &own).neighbors?;
+        let band_class = u32::from(own.channel.band_class.field_value());
+        let cdma_channel = u32::from(own.channel.cdma_channel);
+        let pilots = list
+            .neighbors
+            .iter()
+            .filter(|n| n.band_class == band_class && n.cdma_channel == cdma_channel)
+            .map(|n| n.pilot_pn as u16)
+            .collect();
+        Some((list.pilot_inc as u8, pilots))
     }
 
     /// Cell whose HRPD sector advertises `color_code`.
@@ -682,6 +856,23 @@ impl BtsRegistry {
     }
 }
 
+/// The largest PILOT_INC from 1 to 15 that divides every pilot offset, as
+/// C.S0005 3.7.2.3.2.3 recommends.
+fn pilot_inc(pilot_pns: impl Iterator<Item = u32>) -> u32 {
+    let common = pilot_pns.fold(0, gcd);
+    if common == 0 {
+        return DEFAULT_PILOT_INC;
+    }
+    (1..=PILOT_INC_MAX.min(common))
+        .rev()
+        .find(|inc| common % inc == 0)
+        .unwrap_or(1)
+}
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,6 +888,169 @@ mod tests {
         let mut overhead = OverheadParameters::default();
         overhead.base_id = cell;
         BtsCellParams::from_overhead(overhead)
+    }
+
+    fn peer(endpoint: &str, groups: &[&str], reg_zone: Option<u16>) -> BtsPeerConfig {
+        BtsPeerConfig {
+            id: Some(endpoint.to_string()),
+            oam_endpoint: endpoint.to_string(),
+            neighbor_groups: groups.iter().map(|g| g.to_string()).collect(),
+            reg_zone,
+            ..BtsPeerConfig::default()
+        }
+    }
+
+    fn cell_on(cell: u16, pilot_offset: usize, cdma_channel: u16) -> BtsCellParams {
+        let mut cell_params = params(cell);
+        cell_params.cell = cell_id(cell);
+        cell_params.pilot_offset = pilot_offset;
+        cell_params.channel.cdma_channel = cdma_channel;
+        cell_params
+    }
+
+    fn attach(registry: &BtsRegistry, endpoint: &str, cell_params: BtsCellParams) {
+        let cell = cell_params.cell;
+        registry.enroll(cell_params, None, Some(endpoint)).unwrap();
+        registry.set_peer_in_service(endpoint, cell);
+    }
+
+    fn neighbor_pns(registry: &BtsRegistry, endpoint: &str, own: &BtsCellParams) -> Vec<u32> {
+        registry
+            .managed_overhead(endpoint, own)
+            .neighbors
+            .unwrap()
+            .neighbors
+            .iter()
+            .map(|n| n.pilot_pn)
+            .collect()
+    }
+
+    #[test]
+    fn cells_in_the_default_group_neighbor_each_other() {
+        let registry = BtsRegistry::with_peers(&[peer("a", &[""], None), peer("b", &[""], None)]);
+        let a = cell_on(1, 4, 691);
+        let b = cell_on(2, 12, 691);
+        attach(&registry, "a", a.clone());
+        attach(&registry, "b", b.clone());
+        assert_eq!(neighbor_pns(&registry, "a", &a), vec![12]);
+        assert_eq!(neighbor_pns(&registry, "b", &b), vec![4]);
+        assert_eq!(
+            registry
+                .managed_overhead("a", &a)
+                .neighbors
+                .unwrap()
+                .pilot_inc,
+            4
+        );
+    }
+
+    #[test]
+    fn only_cells_sharing_a_group_are_neighbors() {
+        let registry = BtsRegistry::with_peers(&[
+            peer("north", &["north"], None),
+            peer("edge", &["north", "south"], None),
+            peer("south", &["south"], None),
+        ]);
+        let north = cell_on(1, 4, 691);
+        let edge = cell_on(2, 8, 691);
+        let south = cell_on(3, 12, 691);
+        attach(&registry, "north", north.clone());
+        attach(&registry, "edge", edge.clone());
+        attach(&registry, "south", south.clone());
+        assert_eq!(neighbor_pns(&registry, "north", &north), vec![8]);
+        assert_eq!(neighbor_pns(&registry, "edge", &edge), vec![4, 12]);
+        assert_eq!(neighbor_pns(&registry, "south", &south), vec![8]);
+    }
+
+    #[test]
+    fn a_detached_cell_leaves_its_neighbors_lists() {
+        let registry = BtsRegistry::with_peers(&[peer("a", &[""], None), peer("b", &[""], None)]);
+        let a = cell_on(1, 4, 691);
+        attach(&registry, "a", a.clone());
+        attach(&registry, "b", cell_on(2, 12, 691));
+        let mut topology = registry.subscribe_topology();
+        topology.mark_unchanged();
+        registry.set_peer_offline("b", "test");
+        assert!(topology.has_changed().unwrap());
+        assert!(neighbor_pns(&registry, "a", &a).is_empty());
+    }
+
+    #[test]
+    fn a_neighbor_on_another_carrier_carries_its_channel() {
+        let registry = BtsRegistry::with_peers(&[peer("a", &[""], None), peer("b", &[""], None)]);
+        let a = cell_on(1, 4, 691);
+        attach(&registry, "a", a.clone());
+        attach(&registry, "b", cell_on(2, 12, 649));
+        let list = registry.managed_overhead("a", &a).neighbors.unwrap();
+        assert_eq!(list.neighbors[0].cdma_channel, 649);
+    }
+
+    #[test]
+    fn zone_settings_come_from_the_peer_and_the_bsc() {
+        let registry = BtsRegistry::with_peers(&[peer("a", &[""], Some(3))]);
+        registry.set_zone_settings(Some(2), Some(1));
+        let a = cell_on(1, 4, 691);
+        let overhead = registry.managed_overhead("a", &a);
+        assert_eq!(
+            (overhead.reg_zone, overhead.total_zones, overhead.zone_timer),
+            (Some(3), Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn the_neighbor_list_is_capped() {
+        let peers: Vec<BtsPeerConfig> = (0..=MAX_NEIGHBORS + 1)
+            .map(|index| peer(&format!("p{index}"), &[""], None))
+            .collect();
+        let registry = BtsRegistry::with_peers(&peers);
+        for index in 0..=MAX_NEIGHBORS + 1 {
+            attach(
+                &registry,
+                &format!("p{index}"),
+                cell_on(index as u16 + 1, index * 4, 691),
+            );
+        }
+        let own = cell_on(1, 0, 691);
+        assert_eq!(neighbor_pns(&registry, "p0", &own).len(), MAX_NEIGHBORS);
+    }
+
+    fn attach_in_service(registry: &BtsRegistry, endpoint: &str, cell_params: BtsCellParams) {
+        let cell = cell_params.cell;
+        attach(registry, endpoint, cell_params);
+        registry.get(cell).unwrap().mark_in_service_for_test();
+    }
+
+    #[test]
+    fn a_page_goes_to_every_cell_in_the_mobiles_zone() {
+        let registry = BtsRegistry::with_peers(&[
+            peer("a", &[""], None),
+            peer("b", &[""], None),
+            peer("c", &[""], Some(5)),
+        ]);
+        attach_in_service(&registry, "a", cell_on(1, 4, 691));
+        attach_in_service(&registry, "b", cell_on(2, 12, 691));
+        attach_in_service(&registry, "c", cell_on(3, 8, 691));
+        let cells: Vec<AccessCellId> = registry
+            .paging_cells(cell_id(2))
+            .iter()
+            .map(|entry| entry.cell())
+            .collect();
+        assert_eq!(cells, vec![cell_id(2), cell_id(1)]);
+        let zone_five: Vec<AccessCellId> = registry
+            .paging_cells(cell_id(3))
+            .iter()
+            .map(|entry| entry.cell())
+            .collect();
+        assert_eq!(zone_five, vec![cell_id(3)]);
+    }
+
+    #[test]
+    fn pilot_inc_is_the_largest_common_divisor_up_to_fifteen() {
+        assert_eq!(pilot_inc([4, 12].into_iter()), 4);
+        assert_eq!(pilot_inc([0, 12].into_iter()), 12);
+        assert_eq!(pilot_inc([0, 32].into_iter()), 8);
+        assert_eq!(pilot_inc([0].into_iter()), DEFAULT_PILOT_INC);
+        assert_eq!(pilot_inc([3, 4].into_iter()), 1);
     }
 
     #[test]

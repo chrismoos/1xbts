@@ -412,6 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn neighbor_list_record_is_nghbr_config_then_nghbr_pn() {
+        let sdu = NeighborListMessage {
+            pilot_pn: 12,
+            config_msg_seq: 5,
+            pilot_inc: 4,
+            neighbors: vec![12],
+        }
+        .to_sdu();
+        let bits: String = sdu.bits().iter().map(|bit| bit.to_string()).collect();
+        // PILOT_PN, CONFIG_MSG_SEQ, PILOT_INC, NGHBR_CONFIG, NGHBR_PN.
+        assert_eq!(
+            bits,
+            concat!("000001100", "000101", "0100", "000", "000001100")
+        );
+    }
+
+    #[test]
     fn neighbor_list_roundtrip() {
         let decoded = decode_roundtrip(PagingChannelMessage::NeighborList(NeighborListMessage {
             pilot_pn: 0,

@@ -152,6 +152,7 @@ fn scheduled_pcb_bits(
 
 fn synthetic_origination_so7(esn: u32) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-origination-so7".to_string(),
@@ -948,6 +949,7 @@ fn decode_rc3_bs_ack_from_forward_traffic_iq_samples(
 
 fn synthetic_traffic_preamble(walsh_code: u8) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-preamble".to_string(),
@@ -1025,6 +1027,7 @@ fn synthetic_traffic_preamble(walsh_code: u8) -> AccessChannelEvent {
 
 fn synthetic_ms_ack_order(walsh_code: u8) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-ms-ack".to_string(),
@@ -1102,6 +1105,7 @@ fn synthetic_ms_ack_order(walsh_code: u8) -> AccessChannelEvent {
 
 fn synthetic_service_connect_completion(walsh_code: u8) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-scc".to_string(),
@@ -1353,7 +1357,10 @@ async fn test_e2e_so7_packet_data_full_negotiation() {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer: mac_layer.clone(),
-            start_system_time: Some(start_system_time),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                start_system_time,
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -1417,11 +1424,9 @@ async fn test_e2e_so7_packet_data_full_negotiation() {
                 traffic_channels: None,
                 power_control: None,
                 traffic_rx_removals: None,
-                traffic_rx_continuity: false,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
                 rx_sample_delay: 0,
-                rx_batch_pcgs: 2,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,
@@ -1996,7 +2001,10 @@ async fn test_e2e_so7_packet_data_phy_bidirectional() {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer: mac_layer.clone(),
-            start_system_time: Some(start_system_time),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                start_system_time,
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -2060,11 +2068,9 @@ async fn test_e2e_so7_packet_data_phy_bidirectional() {
                 traffic_channels: None,
                 power_control: None,
                 traffic_rx_removals: None,
-                traffic_rx_continuity: false,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
                 rx_sample_delay: 0,
-                rx_batch_pcgs: 2,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,
@@ -2720,7 +2726,10 @@ async fn test_e2e_so7_rc3_reverse_preamble_queues_bs_ack() {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer: mac_layer.clone(),
-            start_system_time: Some(start_system_time),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                start_system_time,
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -2784,11 +2793,9 @@ async fn test_e2e_so7_rc3_reverse_preamble_queues_bs_ack() {
                 traffic_channels: None,
                 power_control: None,
                 traffic_rx_removals: None,
-                traffic_rx_continuity: false,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
                 rx_sample_delay: 0,
-                rx_batch_pcgs: 2,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,
@@ -3515,6 +3522,7 @@ fn crc16_ccitt(bits: &[u8]) -> u16 {
 
 fn synthetic_origination_so6(esn: u32) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-origination-so6".to_string(),
@@ -3593,6 +3601,7 @@ fn synthetic_origination_so6(esn: u32) -> AccessChannelEvent {
 #[allow(dead_code)]
 fn synthetic_traffic_data_burst(walsh_code: u8, sms_payload: Vec<u8>) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "synth-data-burst".to_string(),
@@ -3946,7 +3955,10 @@ async fn test_e2e_so6_sms_data_burst_phy_bidirectional() {
             tx_center_frequency_hz: 881_520_000,
             pilot_offset: 0,
             mac_layer: mac_layer.clone(),
-            start_system_time: Some(start_system_time),
+            time_source: Some(Box::new(cdma_bts::bts::FixedTimeSource::new(
+                start_system_time,
+            ))),
+            time: cdma_bts::bts::TimeConfig::default(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -4010,11 +4022,9 @@ async fn test_e2e_so6_sms_data_burst_phy_bidirectional() {
                 traffic_channels: None,
                 power_control: None,
                 traffic_rx_removals: None,
-                traffic_rx_continuity: false,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
                 rx_sample_delay: 0,
-                rx_batch_pcgs: 2,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,

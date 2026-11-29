@@ -89,21 +89,34 @@ async fn attach_peer_forever(
                 let mut oam = attached.oam;
                 let mut global_challenge = bts.subscribe_global_challenge();
                 global_challenge.mark_unchanged();
+                let mut topology = bts.subscribe_topology();
+                topology.mark_unchanged();
+                // Probe at once so the cell broadcasts its neighbors and zone
+                // without waiting a poll interval.
+                let mut probe_now = true;
                 // A BTS that loses power sends no FIN, so waiting only on the
                 // Abis link can leave a dead cell in service indefinitely.
                 // Poll the operations plane alongside it. The poll re-enrolls,
                 // which also delivers the MSC's global challenge setting and
                 // reads back the AUTH the cell broadcasts.
                 let reason = loop {
-                    tokio::select! {
-                        // `changed()` errors only if the client was dropped,
-                        // which also means the link is gone.
-                        _ = link_down.changed() => break "Abis link closed",
-                        _ = global_challenge.changed() => {}
-                        _ = tokio::time::sleep(LIVENESS_POLL) => {}
+                    if !probe_now {
+                        tokio::select! {
+                            // `changed()` errors only if the client was dropped,
+                            // which also means the link is gone.
+                            _ = link_down.changed() => break "Abis link closed",
+                            _ = global_challenge.changed() => {}
+                            _ = topology.changed() => {}
+                            _ = tokio::time::sleep(LIVENESS_POLL) => {}
+                        }
                     }
+                    probe_now = false;
+                    let overhead = bts
+                        .get(attached.cell)
+                        .map(|entry| bts.managed_overhead(&peer.oam_endpoint, &entry.params()));
                     let probe = oam.enroll(EnrollRequest {
                         global_challenge: bts.global_challenge(),
+                        overhead,
                     });
                     match tokio::time::timeout(OAM_REQUEST_TIMEOUT, probe).await {
                         Ok(Ok(response)) => {
@@ -177,6 +190,7 @@ async fn attach_peer_once(
     let response = oam
         .enroll(EnrollRequest {
             global_challenge: bts.global_challenge(),
+            overhead: None,
         })
         .await
         .map_err(|e| format!("Enroll: {e}"))?
@@ -324,7 +338,6 @@ fn cell_params_from_enrollment(response: &EnrollResponse) -> Result<BtsCellParam
         auth_mode: Some(overhead_config.auth_mode as u8),
         p_rev: overhead_config.p_rev as u8,
         min_p_rev: overhead_config.min_p_rev as u8,
-        lp_sec: overhead_config.lp_sec as u8,
         ltm_off: overhead_config.ltm_off as i8,
         daylt: overhead_config.daylt as u8,
         cdma_freq: overhead_config.cdma_freq.map(|v| v as u16),
@@ -368,6 +381,9 @@ fn cell_params_from_enrollment(response: &EnrollResponse) -> Result<BtsCellParam
             .unwrap_or(MCC_UNSPECIFIED),
         imsi_11_12: cdma_common::paging::imsi_11_12_from_digits(&overhead_config.imsi_11_12_digits)
             .unwrap_or(IMSI_11_12_UNSPECIFIED),
+        t_comp: overhead_config
+            .t_comp
+            .and_then(|t_comp| u8::try_from(t_comp).ok()),
     })
 }
 

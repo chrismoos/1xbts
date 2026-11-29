@@ -1,0 +1,22 @@
+{
+  "pilot_offset": 4,
+  "sector": 1,
+  "evdo": {
+    "enabled": false
+  },
+  "runtime": {
+    "tx_digital_backoff": 0.15
+  },
+  "time": {
+    "source": "radio"
+  },
+  "radio": {
+    "kind": "network",
+    "addr": "127.0.0.1:50710",
+    "data_host": "127.0.0.1",
+    "samples_per_packet": 2200,
+    "transport": "udp",
+    "rx_enabled": true,
+    "rx_sample_delay": 50
+  }
+}

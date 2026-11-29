@@ -27,6 +27,9 @@ use super::{
     paging_supplier::{PagingRetryConfig, PagingSupplierState, build_bts_paging_supplier},
 };
 
+/// The Serving One Way Delay unit is 100 ns (A.S0003-A §7.24).
+const ONE_WAY_DELAY_UNITS_PER_SECOND: f64 = 10_000_000.0;
+
 /// AUTHs `00`: the base station does not request authentication (C.S0005-E §3.7.2.3.2.2).
 
 pub struct RadioBuildOptions {
@@ -244,6 +247,15 @@ fn log_open_loop_power_init(
 /// Channel Assignment Message, and the operations plane serves them to the BSC
 /// that builds it, so they have to be resolved before anything reads the
 /// config.
+fn build_time_source(setting: super::TimeSourceSetting) -> Box<dyn super::SystemTimeSource> {
+    match setting {
+        super::TimeSourceSetting::Auto => Box::new(super::AutoSource::new()),
+        super::TimeSourceSetting::Host => Box::new(super::HostClockSource::new()),
+        super::TimeSourceSetting::Radio => Box::new(super::RadioReferenceSource::new()),
+        super::TimeSourceSetting::Gps => Box::new(super::GpsReferenceSource::new()),
+    }
+}
+
 pub fn apply_derived_channel_overhead(bts_config: &mut BtsNodeConfig) {
     let channel_plan = bts_config.channel;
     let derived_cdma_freq = channel_plan.cdma_freq_field();
@@ -341,7 +353,6 @@ pub fn build_bts_launch_parts(
             traffic_channels: None,
             power_control: None,
             traffic_rx_removals: None,
-            traffic_rx_continuity: bts_config.radio.traffic_rx_continuity(),
             overhead_mcc: bts_config
                 .runtime
                 .downlink
@@ -357,7 +368,6 @@ pub fn build_bts_launch_parts(
                 .extended_system_parameters
                 .imsi_11_12,
             rx_sample_delay: bts_config.radio.rx_sample_delay(),
-            rx_batch_pcgs: bts_config.radio.rx_batch_pcgs(),
             tx_rx_anchor: None,
             reverse_access_finger_pool_size: bts_config
                 .runtime
@@ -471,7 +481,8 @@ pub fn build_bts_launch_parts(
             tx_center_frequency_hz,
             pilot_offset: bts_config.pilot_offset,
             mac_layer: mac_layer_for_bts,
-            start_system_time: None,
+            time_source: Some(build_time_source(bts_config.time.source)),
+            time: bts_config.time.clone(),
             sync_channel_template: Some(SyncChannelMessage {
                 pd: 0,
                 msg_type: 1,
@@ -482,7 +493,7 @@ pub fn build_bts_launch_parts(
                 pilot_pn: bts_config.pilot_offset as u16,
                 lc_state: 0,
                 sys_time: 0,
-                lp_sec: bts_config.overhead.lp_sec,
+                lp_sec: 0,
                 ltm_off: bts_config.overhead.ltm_off,
                 daylt: bts_config.overhead.daylt,
                 prat: bts_config.overhead.prat,
@@ -533,6 +544,20 @@ pub fn build_bts_launch_parts(
             None => info!("BTS global challenge: AUTH follows the MSC, off until enrollment"),
         }
         state.set_global_challenge(global_challenge);
+        let defaults = &paging_settings.message_defaults;
+        let neighbors_pinned = !defaults.neighbor_list.neighbors.is_empty()
+            || !defaults.extended_neighbor_list.neighbors.is_empty();
+        if neighbors_pinned {
+            warn!(
+                "BTS overhead: the neighbor list is set in the BTS configuration, so neighbor lists from the BSC are ignored"
+            );
+        }
+        state.set_managed_overhead(super::managed_overhead::ManagedOverheadState::new(
+            channel_plan.band_class.field_value(),
+            channel_plan.cdma_channel,
+            overhead.reg_zone,
+            neighbors_pinned,
+        ));
         Arc::new(parking_lot::Mutex::new(state))
     };
     log_open_loop_power_init(
@@ -549,13 +574,16 @@ pub fn build_bts_launch_parts(
     lac_layer.set_paging_supplier(paging_supplier);
     info!("BTS-local paging supplier installed on LAC layer");
 
-    let resource_controller = Arc::new(TrafficResourceController::from_pools(
-        handle.walsh_allocator.clone(),
-        handle.traffic_channels.clone(),
-        handle.traffic_rx_pool.clone(),
-        handle.traffic_rx_removals.clone(),
-        handle.power_control.clone(),
-    ));
+    let resource_controller = Arc::new(
+        TrafficResourceController::from_pools(
+            handle.walsh_allocator.clone(),
+            handle.traffic_channels.clone(),
+            handle.traffic_rx_pool.clone(),
+            handle.traffic_rx_removals.clone(),
+            handle.power_control.clone(),
+        )
+        .with_air_clock(handle.air_clock.clone()),
+    );
 
     Ok(BtsLaunchParts {
         bts,
@@ -580,6 +608,7 @@ pub struct LocalAbisEndpointConfig {
     pub cell_id: cdma_abis::control::typed::CellId,
     pub mscid: u32,
     pub radio_link_loss_release: bool,
+    pub probe_pn_ran: u8,
 }
 
 /// A running Abis endpoint: the listener the BSC connects to, and the bearer
@@ -628,6 +657,7 @@ pub async fn spawn_local_abis_endpoint(
     let bind_addr = listener
         .local_addr()
         .map_err(|e| Error::from(format!("failed to read BTS Abis listener address: {e}")))?;
+    let probe_pn_ran = config.probe_pn_ran;
     let agent_config = AbisAgentConfig {
         pilot_pn: config.pilot_pn,
         cell_id: config.cell_id,
@@ -842,7 +872,11 @@ pub async fn spawn_local_abis_endpoint(
                             cdma_serving_one_way_delay:
                                 cdma_abis::control::typed::CdmaServingOneWayDelay {
                                     cell: agent_cell_id,
-                                    delay_100ns: 0,
+                                    delay_100ns: access_one_way_delay_100ns(
+                                        access_event.access_signal.arrival_delay_chips,
+                                        access_event.esn,
+                                        probe_pn_ran,
+                                    ),
                                 },
                             authentication_challenge_parameter,
                         };
@@ -882,6 +916,27 @@ pub async fn spawn_local_abis_endpoint(
     })
 }
 
+/// The one-way delay to report for an access probe. The probe arrives late
+/// by the mobile's PN randomization plus the round trip (C.S0003-E
+/// §2.2.1.1.2.2.3). The measurement also includes the radio's fixed receive
+/// latency, which a soft handoff leg's traffic receiver sees as well.
+fn access_one_way_delay_100ns(
+    arrival_delay_chips: Option<f32>,
+    esn: Option<u32>,
+    probe_pn_ran: u8,
+) -> u16 {
+    let Some(arrival_chips) = arrival_delay_chips else {
+        return 0;
+    };
+    let randomization_chips = esn.map_or(0, |esn| {
+        cdma_common::paging::pn_randomization_chips(esn, probe_pn_ran)
+    });
+    let one_way_chips = (f64::from(arrival_chips) - randomization_chips as f64).max(0.0) / 2.0;
+    let one_way_100ns = one_way_chips * ONE_WAY_DELAY_UNITS_PER_SECOND
+        / cdma_common::consts::SR1_CHIP_RATE_HZ as f64;
+    one_way_100ns.round().min(f64::from(u16::MAX)) as u16
+}
+
 pub async fn spawn_configured_local_abis_endpoint(
     bts_config: &BtsNodeConfig,
     resource_controller: Arc<TrafficResourceController>,
@@ -911,6 +966,13 @@ pub async fn spawn_configured_local_abis_endpoint(
             },
             mscid: bts_config.overhead.sid as u32,
             radio_link_loss_release: bts_config.abis.radio_link_loss_release,
+            probe_pn_ran: bts_config
+                .runtime
+                .downlink
+                .paging
+                .message_defaults
+                .access_parameters
+                .probe_pn_ran,
         },
         resource_controller,
         reverse_bearer_rx,
@@ -959,6 +1021,23 @@ mod tests {
 
     fn fixture_path(relative: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
+    }
+
+    #[test]
+    fn the_access_delay_less_pn_randomization_is_halved_into_100ns_units() {
+        const ESN: u32 = 0x4cdc_1d09;
+        const PROBE_PN_RAN: u8 = 9;
+        // The probe arrived RN = 159 chips plus a 24.5-chip round trip late.
+        assert_eq!(
+            access_one_way_delay_100ns(Some(183.5), Some(ESN), PROBE_PN_RAN),
+            100
+        );
+        assert_eq!(access_one_way_delay_100ns(Some(24.5), Some(ESN), 0), 100);
+        assert_eq!(
+            access_one_way_delay_100ns(Some(100.0), Some(ESN), PROBE_PN_RAN),
+            0
+        );
+        assert_eq!(access_one_way_delay_100ns(None, Some(ESN), PROBE_PN_RAN), 0);
     }
 
     #[test]
@@ -1082,8 +1161,6 @@ mod tests {
             rx_power_adj: 0.0,
             rx_sample_delay: 0,
             tx_sample_delay: None,
-            rx_batch_pcgs: 2,
-            traffic_rx_continuity: false,
         };
 
         let plan = resolve_reverse_rx_plan(&bts).expect("resolve reverse RX plan");
@@ -1112,8 +1189,6 @@ mod tests {
             rx_power_adj: 0.0,
             rx_sample_delay: 0,
             tx_sample_delay: None,
-            rx_batch_pcgs: 2,
-            traffic_rx_continuity: false,
         };
 
         let plan = resolve_reverse_rx_plan(&bts).expect("resolve reverse RX plan");

@@ -28,14 +28,38 @@ pub struct AccessSignal {
     pub raw_ber_pct: Option<f32>,
     /// Reverse noise floor of the cell when the probe was decoded, in dBFS.
     pub noise_floor_dbfs: Option<f32>,
+    /// How long after its transmit chip the probe arrived, in chips. It
+    /// includes the mobile's PN randomization delay and the round trip.
+    pub arrival_delay_chips: Option<f32>,
+    /// One-way propagation delay from the cell the BTS reported for the probe,
+    /// in units of 100 ns (A.S0003-A §7.24, CDMA Serving One Way Delay).
+    pub serving_one_way_delay_100ns: Option<u16>,
     /// The noise floor has had no quiet period to update from recently, such
     /// as during a call.
     pub noise_floor_stale: bool,
 }
 
 /// Decoded access channel event surfaced from the RX pipeline to higher layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessPilot {
+    /// PN phase in chips.
+    pub pilot_pn_phase: u16,
+    /// In units of -0.5 dB Ec/Io.
+    pub pilot_strength: u8,
+}
+
+/// The pilot report a mobile includes in an access message
+/// (C.S0004 2.1.1.4.1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessPilotReport {
+    /// Strength of the pilot the mobile is on, in units of -0.5 dB Ec/Io.
+    pub active_pilot_strength: u8,
+    pub pilots: Vec<AccessPilot>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AccessChannelEvent {
+    pub pilot_report: Option<AccessPilotReport>,
     /// Backend-stamped event ID assigned when the event is created.
     pub event_id: String,
     /// Chip position of the access message.

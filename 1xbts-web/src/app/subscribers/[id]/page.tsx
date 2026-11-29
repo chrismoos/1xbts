@@ -1,5 +1,6 @@
 "use client";
 
+import { CallButton } from "@/components/call-button";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -289,7 +290,7 @@ export default function SubscriberDetailPage({
     }
   };
 
-  const handleCall = async () => {
+  const handleCall = async (serviceOption: number) => {
     if (!detail?.subscriber) return;
     setCallResult(null);
     const trimmedCaller = callerNumber.trim();
@@ -317,6 +318,7 @@ export default function SubscriberDetailPage({
             subscriberId: detail.subscriber.subscriberId,
             audioFile: callAudioFile.trim() || undefined,
             callerNumber: trimmedCaller || undefined,
+            serviceOption,
           }),
         },
         "place the call",
@@ -851,14 +853,13 @@ export default function SubscriberDetailPage({
                 className="w-full glass-input font-mono"
               />
             </div>
-            <button
-              type="button"
-              onClick={handleCall}
-              disabled={calling || !binding}
-              className="text-xs px-4 py-2 rounded bg-accent-blue hover:bg-accent-blue/80 text-primary disabled:opacity-50 transition-colors"
-            >
-              {calling ? "Calling..." : "Start Call"}
-            </button>
+            <CallButton
+              label="Start Call"
+              pending={calling}
+              disabled={!binding}
+              variant="blue"
+              onCall={(serviceOption) => void handleCall(serviceOption)}
+            />
           </div>
           <p className="text-xs text-muted">
             Places a BS-originated voice call to this subscriber. The subscriber must

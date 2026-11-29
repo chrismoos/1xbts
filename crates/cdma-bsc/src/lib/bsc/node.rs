@@ -53,6 +53,7 @@ pub struct BscNode {
 /// starts and nothing here blocks on it.
 pub fn start_bsc_node(config: &BscNodeConfig, options: BscNodeOptions) -> BscNode {
     let bts = BtsRegistry::with_peers(&config.bts_peers);
+    bts.set_zone_settings(config.total_zones, config.zone_timer);
     let (access_event_tx, access_event_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cell_detach_tx, cell_detach_rx) = tokio::sync::mpsc::unbounded_channel();
     spawn_bts_attach(
@@ -162,11 +163,21 @@ pub async fn connect_smsc_with_backoff(endpoint: &str) -> Arc<dyn SmscRepository
 
 /// Load the configs, connect to peers, start the node, and hold it open
 /// until the process is signalled. The caller owns logging setup.
-pub async fn run_node(config_dir: &Path) -> Result<(), Error> {
-    let bsc_config = BscNodeConfig::load_from_path(&config_dir.join(BSC_CONFIG_FILENAME))?;
+pub async fn run_node(config_dir: &Path, profile: Option<&str>) -> Result<(), Error> {
+    let profile_path = profile
+        .map(|profile| cdma_common::config_load::resolve_profile_path(config_dir, "bsc", profile))
+        .transpose()?;
+    let bsc_config = BscNodeConfig::load_from_path_with_profile(
+        &config_dir.join(BSC_CONFIG_FILENAME),
+        profile_path.as_deref(),
+    )?;
+    if let (Some(profile), Some(path)) = (profile, &profile_path) {
+        info!("BSC profile {profile} applied from {}", path.display());
+    }
     let mgmt_config =
         ManagementConfig::load_from_path(&config_dir.join(MANAGEMENT_CONFIG_FILENAME))?;
     info!("Loading per-node configs from {}", config_dir.display());
+    cdma_common::time::set_system_time_leap_seconds(bsc_config.system_time_leap_seconds);
 
     let hlr_repo = connect_hlr_with_backoff(&bsc_config.hlr_endpoint).await;
     let smsc_repo = connect_smsc_with_backoff(&bsc_config.smsc_endpoint).await;

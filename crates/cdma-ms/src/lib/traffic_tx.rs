@@ -206,6 +206,7 @@ mod tests {
             epl_pilot: true,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
         let mut rx = PipelinedReceiver::new(iq.into_iter())
             .with_input_sample_rate_hz(sample_rate)

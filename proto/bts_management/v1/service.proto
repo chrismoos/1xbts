@@ -42,6 +42,10 @@ service BtsManagementService {
   // Streams BTS-emitted paging-channel transmissions.
   rpc StreamPchTransmissions(CellRequest) returns (stream bsc.v1.PagingEvent);
   rpc ListAccessMeasurements(CellRequest) returns (AccessMeasurementList);
+  // Sets the cell's `tx_digital_backoff`, which scales every forward carrier
+  // the cell transmits. The change takes effect within one transmit block and
+  // is not kept across a restart.
+  rpc SetTxDigitalBackoff(SetTxDigitalBackoffRequest) returns (SetTxDigitalBackoffResponse);
 }
 
 message AccessMeasurement {
@@ -69,6 +73,17 @@ message AccessMeasurement {
   bool noise_floor_stale = 10;
 }
 
+message SetTxDigitalBackoffRequest {
+  optional bsc.v1.CellId cell = 1;
+  // Linear amplitude factor, greater than 0 and at most 1. One is digital
+  // full scale for the average level, which leaves no room for peaks.
+  float tx_digital_backoff = 2;
+}
+
+message SetTxDigitalBackoffResponse {
+  float tx_digital_backoff = 1;
+}
+
 message AccessMeasurementList {
   repeated AccessMeasurement entries = 1;
 }
@@ -87,6 +102,39 @@ message EnrollRequest {
   // configuration does not fix AUTH broadcasts AUTH = '01' when true and '00'
   // when false. Absent leaves AUTH unchanged.
   optional bool global_challenge = 1;
+  // Overhead settings the BSC manages for this cell. Absent leaves the
+  // cell's overhead unchanged. Each part that is present replaces what the
+  // cell broadcasts, and any change advances CONFIG_MSG_SEQ.
+  CellOverhead overhead = 2;
+}
+
+message CellOverhead {
+  // Neighbors this cell broadcasts. Absent leaves the neighbor list
+  // unchanged. Present and empty broadcasts no neighbors. Ignored by a cell
+  // whose own configuration sets a neighbor list.
+  NeighborList neighbors = 1;
+  // REG_ZONE (C.S0005 3.7.2.3.2.1). Absent leaves it unchanged.
+  optional uint32 reg_zone = 2;
+  // TOTAL_ZONES (C.S0005 3.7.2.3.2.1). Absent leaves it unchanged.
+  optional uint32 total_zones = 3;
+  // ZONE_TIMER (C.S0005 3.7.2.3.2.1). Absent leaves it unchanged.
+  optional uint32 zone_timer = 4;
+}
+
+message NeighborList {
+  // PILOT_INC, 1 to 15.
+  uint32 pilot_inc = 1;
+  // Neighbors in search order, strongest expected first.
+  repeated Neighbor neighbors = 2;
+}
+
+message Neighbor {
+  // Pilot PN offset index, in units of 64 chips.
+  uint32 pilot_pn = 1;
+  // CDMA band class number of the neighbor's carrier.
+  uint32 band_class = 2;
+  // CDMA channel number of the neighbor's carrier.
+  uint32 cdma_channel = 3;
 }
 
 // Cell identity and radio configuration supplied by a BTS at attach.

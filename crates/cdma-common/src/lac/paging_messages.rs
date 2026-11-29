@@ -4442,8 +4442,7 @@ impl ExtendedChannelAssignmentMessage {
             encrypt_mode: 0b00,
             d_sig_encrypt_mode: None,
             enc_key_size: None,
-            // FPC values matched to working Anritsu MD8470A trace (RecNo 50).
-            fpc_subchan_gain: 12,
+            fpc_subchan_gain: crate::traffic::FPC_SUBCHAN_GAIN,
             rlgain_adj: if matches!(rev_rc, 1 | 2) {
                 RC1_RC2_INITIAL_TRAFFIC_GAIN_ADJ_DB
             } else {
@@ -6064,6 +6063,12 @@ impl AccessParametersMessage {
     }
 }
 
+/// NGHBR_CONFIG for a neighbor with this base station's frequency assignments
+/// and Paging Channels (C.S0005 Table 3.7.2.3.2.3-1).
+const NLM_NGHBR_CONFIG_SAME: u8 = 0;
+pub const NLM_NGHBR_CONFIG_BITS: usize = 3;
+pub const NLM_NGHBR_PN_BITS: usize = 9;
+
 impl NeighborListMessage {
     pub fn to_sdu(&self) -> Bitstream {
         let mut bs = Bitstream::new();
@@ -6071,7 +6076,8 @@ impl NeighborListMessage {
         bs.write_u8(self.config_msg_seq, 6);
         bs.write_u8(self.pilot_inc, 4);
         for neighbor in &self.neighbors {
-            bs.write_u32(*neighbor as u32, 9);
+            bs.write_u8(NLM_NGHBR_CONFIG_SAME, NLM_NGHBR_CONFIG_BITS);
+            bs.write_u32(*neighbor as u32, NLM_NGHBR_PN_BITS);
         }
         bs
     }
@@ -6081,8 +6087,9 @@ impl NeighborListMessage {
         let config_msg_seq = bs.read_bits(6)? as u8;
         let pilot_inc = bs.read_bits(4)? as u8;
         let mut neighbors = Vec::new();
-        while bs.len() >= 9 {
-            neighbors.push(bs.read_bits(9)? as u16);
+        while bs.len() >= NLM_NGHBR_CONFIG_BITS + NLM_NGHBR_PN_BITS {
+            bs.read_bits(NLM_NGHBR_CONFIG_BITS)?;
+            neighbors.push(bs.read_bits(NLM_NGHBR_PN_BITS)? as u16);
         }
         Ok(Self {
             pilot_pn,

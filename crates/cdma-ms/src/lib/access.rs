@@ -15,11 +15,6 @@ const PSIST_DENIED: u8 = 63;
 /// Multiplier of the C.S0005-E §2.6.9 pseudorandom number generator.
 const PRNG_MULTIPLIER: u64 = 16_807;
 const PRNG_MODULUS: u64 = 2_147_483_647;
-/// Hash multiplier of C.S0003-E §2.2.1.1.2.2.3.4.
-const HASH_MULTIPLIER: u32 = 40_503;
-/// DECORR for Access Channel PN randomization is 14 times the low 12 bits of
-/// the hash key (C.S0003-E Table 2-40).
-const PN_RANDOMIZATION_DECORR_FACTOR: u32 = 14;
 const NOM_PWR_EXT_DB: f32 = 16.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,21 +174,7 @@ impl SpecRng {
     }
 }
 
-/// The hash function of C.S0003-E §2.2.1.1.2.2.3.4 over `n` resources.
-pub fn hash(hash_key: u32, n: u32, decorr: u16) -> u32 {
-    let l = hash_key & 0xffff;
-    let h = (hash_key >> 16) & 0xffff;
-    let mixed = (HASH_MULTIPLIER.wrapping_mul(l ^ h ^ decorr as u32)) & 0xffff;
-    ((n as u64 * mixed as u64) >> 16) as u32
-}
-
-/// RN, the PN randomization delay in chips for this mobile (C.S0003-E
-/// §2.2.1.1.2.2.3).
-pub fn pn_randomization_chips(esn: u32, probe_pn_ran: u8) -> u64 {
-    let n = 1u32 << probe_pn_ran.min(9);
-    let decorr = (PN_RANDOMIZATION_DECORR_FACTOR * (esn & 0x0fff)) as u16;
-    hash(esn, n, decorr) as u64
-}
+pub use cdma_common::paging::{hash, pn_randomization_chips};
 
 /// The offset power term of the open-loop estimate for a band class
 /// (C.S0057 Table 2.3.1-1): -73 dBm for the cellular bands and -76 dBm for

@@ -1,5 +1,6 @@
 //! BSC mobile-station registry queries and lifecycle bookkeeping.
 
+use std::collections::VecDeque;
 use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
@@ -71,11 +72,54 @@ fn access_measurement_from_proto(
                 raw_ber_pct: entry.raw_ber_pct,
                 noise_floor_dbfs: entry.noise_floor_dbfs,
                 noise_floor_stale: entry.noise_floor_stale,
+                arrival_delay_chips: None,
+                serving_one_way_delay_100ns: None,
             },
             message: entry.message,
             timestamp_us: entry.measured_at_us,
         },
     ))
+}
+
+const CELL_HISTORY_LIMIT: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellHistoryKind {
+    Registration {
+        /// REG_TYPE of the Registration Message (C.S0005 2.7.1.3.2.1).
+        reg_type: u8,
+    },
+    Origination,
+    PageResponse,
+    Call {
+        start_cell: AccessCellId,
+        duration_s: u32,
+        handoffs: u32,
+    },
+}
+
+/// A pilot other than the serving one that the mobile reported at an access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeenPilot {
+    pub pilot_pn: u16,
+    /// In units of -0.5 dB Ec/Io.
+    pub strength: u8,
+    /// The in-service cell that transmits the pilot, when there is one.
+    pub cell: Option<AccessCellId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellHistoryEntry {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub cell: AccessCellId,
+    pub kind: CellHistoryKind,
+    /// Strength of the serving pilot as the mobile measured it, in units of
+    /// -0.5 dB Ec/Io.
+    pub pilot_strength: Option<u8>,
+    pub other_pilots: Vec<SeenPilot>,
+    /// The cell of the previous entry, when it was a different one.
+    pub moved_from: Option<AccessCellId>,
 }
 
 /// Public snapshot of a registered mobile, for gRPC/UI consumption.
@@ -139,6 +183,29 @@ pub struct MobileInfo {
     /// Closed-loop power control snapshot. Present iff the mobile has an
     /// active reverse traffic channel.
     pub traffic_power: Option<TrafficChannelPowerSnapshot>,
+    /// Cells serving the call while it is in soft handoff, primary first.
+    pub soft_handoff_legs: Vec<SoftHandoffLegInfo>,
+    /// Soft handoff history of the current call, or of the last call when
+    /// none is up. Oldest first.
+    pub soft_handoff_history: Vec<super::soft_handoff::HandoffHistoryEntry>,
+    /// The cells the mobile was heard on, oldest first.
+    pub cell_history: Vec<CellHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoftHandoffLegInfo {
+    pub cell: AccessCellId,
+    /// Pilot PN offset in units of 64 chips.
+    pub pilot_pn: u16,
+    pub walsh_code: u8,
+    pub state: super::soft_handoff::LegState,
+    pub primary: bool,
+    pub good_frames: u64,
+    pub bad_frames: u64,
+    /// Reverse frames from this cell that were the ones used for the call.
+    pub used_frames: u64,
+    /// One-way delay from this cell in units of 100 ns, when measured.
+    pub one_way_delay_100ns: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -158,6 +225,35 @@ pub(crate) enum RegistrationStatus {
     Pending,
     Accepted,
     Rejected,
+}
+
+impl MobileStation {
+    pub(crate) fn push_cell_history(
+        &mut self,
+        cell: AccessCellId,
+        kind: CellHistoryKind,
+        pilot_strength: Option<u8>,
+        other_pilots: Vec<SeenPilot>,
+    ) {
+        let moved_from = self
+            .cell_history
+            .back()
+            .map(|previous| previous.cell)
+            .filter(|previous| *previous != cell);
+        if self.cell_history.len() == CELL_HISTORY_LIMIT {
+            self.cell_history.pop_front();
+        }
+        self.cell_history.push_back(CellHistoryEntry {
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+            cell,
+            kind,
+            pilot_strength,
+            other_pilots,
+            moved_from,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -222,6 +318,11 @@ pub(crate) struct MobileStation {
     /// Single traffic channel, per C.S0005-E. New allocation tears down any
     /// existing channel first.
     pub(crate) traffic_channel: Option<TrafficChannelInfo>,
+    pub(crate) last_handoff_history: Vec<super::soft_handoff::HandoffHistoryEntry>,
+    pub(crate) cell_history: VecDeque<CellHistoryEntry>,
+    /// One-way delay from the cell that decoded the mobile's last access
+    /// probe, in units of 100 ns.
+    pub(crate) access_one_way_delay: Option<(AccessCellId, u16)>,
 }
 
 impl MobileStation {
@@ -291,6 +392,9 @@ impl MobileStation {
             rev_preferred_rc: None,
             rev_fch_gating_req: false,
             traffic_channel: None,
+            last_handoff_history: Vec::new(),
+            cell_history: VecDeque::new(),
+            access_one_way_delay: None,
         }
     }
 
@@ -791,6 +895,83 @@ impl MobileRegistry {
         })
     }
 
+    /// Primary leg of the call that `walsh_code` on `cell` belongs to,
+    /// whether that is the primary itself or a soft handoff leg.
+    pub(crate) fn primary_leg(
+        &self,
+        cell: AccessCellId,
+        walsh_code: u8,
+    ) -> Option<super::soft_handoff::RadioLeg> {
+        self.entries.iter().find_map(|ms| {
+            let serving = ms.serving_cell?;
+            let tc = ms.traffic_channel.as_ref()?;
+            let is_primary = serving == cell && tc.walsh_code == walsh_code;
+            let is_leg = tc
+                .handoff
+                .legs
+                .iter()
+                .any(|leg| leg.cell == cell && leg.walsh_code == walsh_code);
+            (is_primary || is_leg).then_some(super::soft_handoff::RadioLeg {
+                cell: serving,
+                walsh_code: tc.walsh_code,
+            })
+        })
+    }
+
+    pub(crate) fn for_each_handoff<R>(
+        &mut self,
+        mut f: impl FnMut(
+            super::soft_handoff::RadioLeg,
+            &mut super::soft_handoff::HandoffState,
+        ) -> Option<R>,
+    ) -> Vec<R> {
+        self.entries
+            .iter_mut()
+            .filter_map(|ms| {
+                let cell = ms.serving_cell?;
+                let tc = ms.traffic_channel.as_mut()?;
+                let primary = super::soft_handoff::RadioLeg {
+                    cell,
+                    walsh_code: tc.walsh_code,
+                };
+                f(primary, &mut tc.handoff)
+            })
+            .collect()
+    }
+
+    /// Makes the call's first confirmed soft handoff leg its primary: the
+    /// mobile is then served by that leg's cell and addressed by its Walsh
+    /// code. The old primary is forgotten, so the caller releases it.
+    pub(crate) fn promote_handoff_leg(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+    ) -> Option<super::soft_handoff::RadioLeg> {
+        let ms = self.entries.iter_mut().find(|ms| {
+            ms.serving_cell == Some(cell)
+                && ms
+                    .traffic_channel
+                    .as_ref()
+                    .is_some_and(|tc| tc.walsh_code == walsh_code)
+        })?;
+        let tc = ms.traffic_channel.as_mut()?;
+        let index = tc
+            .handoff
+            .legs
+            .iter()
+            .position(|leg| leg.state == super::soft_handoff::LegState::Active && !leg.lost)?;
+        let leg = tc.handoff.legs.remove(index);
+        tc.walsh_code = leg.walsh_code;
+        tc.bearer_id = u32::from(leg.walsh_code);
+        tc.handoff.adopt_primary_counters(&leg);
+        tc.handoff.primary_delay_100ns = Some(leg.one_way_delay_100ns);
+        ms.serving_cell = Some(leg.cell);
+        Some(super::soft_handoff::RadioLeg {
+            cell: leg.cell,
+            walsh_code: leg.walsh_code,
+        })
+    }
+
     /// Read-only access to the traffic channel on `cell` holding `walsh_code`.
     pub(crate) fn get_traffic_channel(
         &self,
@@ -1039,6 +1220,38 @@ impl<'a> IntoIterator for &'a MobileRegistry {
     }
 }
 
+fn soft_handoff_leg_infos(ms: &MobileStation, bts: &BtsRegistry) -> Vec<SoftHandoffLegInfo> {
+    let (Some(cell), Some(tc)) = (ms.serving_cell, ms.traffic_channel.as_ref()) else {
+        return Vec::new();
+    };
+    if !tc.handoff.in_soft_handoff() {
+        return Vec::new();
+    }
+    let mut legs = vec![SoftHandoffLegInfo {
+        cell,
+        pilot_pn: bts.params(Some(cell)).pilot_offset as u16,
+        walsh_code: tc.walsh_code,
+        state: super::soft_handoff::LegState::Active,
+        primary: true,
+        good_frames: tc.handoff.primary_good_frames,
+        bad_frames: tc.handoff.primary_bad_frames,
+        used_frames: tc.handoff.primary_used_frames,
+        one_way_delay_100ns: tc.handoff.primary_delay_100ns,
+    }];
+    legs.extend(tc.handoff.legs.iter().map(|leg| SoftHandoffLegInfo {
+        cell: leg.cell,
+        pilot_pn: leg.pilot_pn,
+        walsh_code: leg.walsh_code,
+        state: leg.state,
+        primary: false,
+        good_frames: leg.good_frames,
+        bad_frames: leg.bad_frames,
+        used_frames: leg.used_frames,
+        one_way_delay_100ns: Some(leg.one_way_delay_100ns),
+    }));
+    legs
+}
+
 impl MobileRegistry {
     pub(crate) fn snapshot(&self, bts: &BtsRegistry) -> Vec<MobileInfo> {
         self.iter()
@@ -1107,6 +1320,12 @@ impl MobileRegistry {
                         .traffic_channel
                         .as_ref()
                         .map(traffic_channel_power_snapshot),
+                    soft_handoff_legs: soft_handoff_leg_infos(ms, bts),
+                    soft_handoff_history: match ms.traffic_channel.as_ref() {
+                        Some(tc) => tc.handoff.history.iter().cloned().collect(),
+                        None => ms.last_handoff_history.clone(),
+                    },
+                    cell_history: ms.cell_history.iter().cloned().collect(),
                 }
             })
             .collect()
@@ -1129,6 +1348,11 @@ impl MobileRegistry {
         ms.signal_power_db = event.signal_power_db.or(ms.signal_power_db);
         ms.raw_power_db = event.raw_power_db.or(ms.raw_power_db);
         ms.demod_quality_pct = event.demod_quality_pct.or(ms.demod_quality_pct);
+        if let (Some(cell), Some(delay)) =
+            (event.cell, event.access_signal.serving_one_way_delay_100ns)
+        {
+            ms.access_one_way_delay = Some((cell, delay));
+        }
         true
     }
 
@@ -1349,6 +1573,9 @@ impl MobileRegistry {
             rev_preferred_rc: event.rev_rc_pref,
             rev_fch_gating_req: event.rev_fch_gating_req.unwrap_or(false),
             traffic_channel: None,
+            last_handoff_history: Vec::new(),
+            cell_history: VecDeque::new(),
+            access_one_way_delay: None,
         });
         let idx = self.entries.len() - 1;
         if let Some(msg_seq) = event.msg_seq {
@@ -1485,8 +1712,48 @@ impl Bsc {
         now: Instant,
     ) -> bool {
         let last_heard_ms = super::access::event_last_heard_ms(event);
+        self.record_access_cell(addr, event);
         self.mobiles
             .record_activity(addr, event, last_heard_ms, now)
+    }
+
+    fn record_access_cell(&mut self, addr: &MsAddress, event: &AccessChannelEvent) {
+        use cdma_common::access::AccessMessage;
+        let Some(cell) = event.cell else {
+            return;
+        };
+        let kind = match event.decoded_l3.as_ref() {
+            Some(AccessMessage::Registration(message)) => CellHistoryKind::Registration {
+                reg_type: message.reg_type,
+            },
+            Some(AccessMessage::Origination(_)) => CellHistoryKind::Origination,
+            Some(AccessMessage::PageResponse(_)) => CellHistoryKind::PageResponse,
+            _ => return,
+        };
+        let other_pilots = event
+            .pilot_report
+            .iter()
+            .flat_map(|report| &report.pilots)
+            .map(|pilot| {
+                let (pilot_pn, _) = super::soft_handoff::split_pn_phase(pilot.pilot_pn_phase);
+                SeenPilot {
+                    pilot_pn,
+                    strength: pilot.pilot_strength,
+                    cell: self.cell_for_pilot(pilot_pn),
+                }
+            })
+            .collect();
+        self.mobiles.update(addr, |ms| {
+            ms.push_cell_history(
+                cell,
+                kind,
+                event
+                    .pilot_report
+                    .as_ref()
+                    .map(|report| report.active_pilot_strength),
+                other_pilots,
+            );
+        });
     }
 
     /// Abis does not include RX measurements, so a networked BSC fetches them

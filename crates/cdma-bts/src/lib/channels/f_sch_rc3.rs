@@ -44,6 +44,17 @@ const LONG_CODE_PERIOD: u64 = (1u64 << 42) - 1;
 /// Chips per PCG on Spreading Rate 1.
 const PCG_CHIPS: usize = 1536;
 pub(crate) const SCH_START_TIME_MODULUS: u8 = 32;
+/// Frames between choosing an F-SCH start time and the start itself. The lead
+/// covers the Burst Response reaching the BSC and the ESCAM reaching the mobile.
+const SCH_START_LEAD_FRAMES: u64 = 12;
+
+/// FOR_SCH_START_TIME (C.S0005-E §3.7.3.3.2.37) for an assignment made at
+/// `air_chip`, in units of `start_time_unit + 1` frames modulo 32.
+pub(crate) fn sch_start_time_after(air_chip: u64, start_time_unit: u8) -> u8 {
+    let unit_frames = u64::from(start_time_unit) + 1;
+    let start_frame = air_chip / cdma_common::consts::SR1_CHIPS_PER_FRAME + SCH_START_LEAD_FRAMES;
+    (start_frame.div_ceil(unit_frames) % u64::from(SCH_START_TIME_MODULUS)) as u8
+}
 
 pub fn interleaver_params(profile: Rc3FschProfile) -> InterleaverParams {
     match profile.rate_bps {
@@ -424,6 +435,41 @@ impl Channel for ForwardSupplementalChannelRc3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sch_start_time_is_the_lead_ahead_of_the_air_frame_modulo_32() {
+        use cdma_common::consts::SR1_CHIPS_PER_FRAME;
+        // Mid-frame 100 with one-frame units starts at frame 112, which is 16 modulo 32.
+        let air_chip = 100 * SR1_CHIPS_PER_FRAME + 5_000;
+        assert_eq!(sch_start_time_after(air_chip, 0), 16);
+        // Four-frame units round the start up to a whole unit: frame 112 is unit 28.
+        assert_eq!(sch_start_time_after(air_chip, 3), 28);
+        // Frame 101 + 12 = 113 rounds up to unit 29.
+        assert_eq!(sch_start_time_after(air_chip + SR1_CHIPS_PER_FRAME, 3), 29);
+    }
+
+    #[test]
+    fn sch_starts_on_the_frame_its_start_time_states() {
+        use cdma_common::consts::{SR1_CHIP_RATE_HZ, SR1_CHIPS_PER_FRAME};
+        let air_chip = 1_000_003 * SR1_CHIPS_PER_FRAME + 17;
+        let start_time = sch_start_time_after(air_chip, 0);
+        let sch = ForwardSupplementalChannelRc3::new_default(0xDEADBEEF);
+        let mut config = sch.config.lock();
+        config.assignment_start = Some((0, start_time));
+        let starts_at = |frame: u64| {
+            ForwardSupplementalChannelRc3::assignment_start_reached(
+                &config,
+                cdma_common::time::system_time_from_chips(
+                    frame * SR1_CHIPS_PER_FRAME,
+                    SR1_CHIP_RATE_HZ,
+                ),
+            )
+        };
+        let first = (1_000_003..1_000_003 + 64)
+            .find(|frame| starts_at(*frame))
+            .expect("a start frame within two cycles");
+        assert_eq!(first, 1_000_003 + SCH_START_LEAD_FRAMES);
+    }
 
     #[test]
     fn sch_frame_produces_correct_symbol_count() {

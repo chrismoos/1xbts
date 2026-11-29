@@ -23,6 +23,8 @@ use tokio::{
 
 /// How long a child gets to exit on its own after SIGTERM before it is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const COMPONENT_FAILURE_EXIT_CODE: i32 = 1;
+
 /// How often the launcher checks whether a component has exited.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -44,6 +46,7 @@ const COMPONENTS: &[&str] = &[
 const RADIO_COMPONENT: &str = "cdma-bts";
 /// Component that accepts the A1 and management address overrides.
 const MSC_COMPONENT: &str = "cdma-msc";
+const BSC_COMPONENT: &str = "cdma-bsc";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -67,6 +70,10 @@ struct Cli {
     /// Named BTS profile applied after the base config and its local override.
     #[arg(long, value_name = "PROFILE")]
     bts_profile: Option<String>,
+
+    /// Named BSC profile applied after the base config and its local override.
+    #[arg(long, value_name = "PROFILE")]
+    bsc_profile: Option<String>,
 
     /// Use a null radio that drops all TX samples and provides no RX.
     #[arg(long)]
@@ -97,9 +104,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     cdma_common::startup::init_logging();
 
     if let Some(component) = cli.run_component.clone() {
-        return tokio::runtime::Runtime::new()?
-            .block_on(run_component(&component, &cli))
-            .map_err(|error| -> Box<dyn std::error::Error> { error.to_string().into() });
+        let result = tokio::runtime::Runtime::new()?.block_on(run_component(&component, &cli));
+        if let Err(reason) = result {
+            // The launcher interleaves every component's output, so the reason must
+            // say which component it belongs to.
+            error!("{component} failed: {reason}");
+            std::process::exit(COMPONENT_FAILURE_EXIT_CODE);
+        }
+        return Ok(());
     }
 
     let selected: Vec<&'static str> = if cli.components.is_empty() {
@@ -224,7 +236,7 @@ async fn run_component(
             )
             .await
         }
-        "cdma-bsc" => cdma_bsc::run_node(&config_dir).await,
+        "cdma-bsc" => cdma_bsc::run_node(&config_dir, cli.bsc_profile.as_deref()).await,
         other => Err(format!("unknown component {other:?}").into()),
     }
 }
@@ -250,6 +262,11 @@ fn spawn_component(name: &str, cli: &Cli) -> Result<Child, std::io::Error> {
         }
         if cli.null_radio {
             command.arg("--null-radio");
+        }
+    }
+    if name == BSC_COMPONENT {
+        if let Some(profile) = &cli.bsc_profile {
+            command.arg("--bsc-profile").arg(profile);
         }
     }
     if name == MSC_COMPONENT {

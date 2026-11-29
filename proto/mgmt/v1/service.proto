@@ -51,6 +51,8 @@ service NetworkManagementService {
   rpc ListReversePowerControls(CellScopedRequest) returns (bts_management.v1.ReversePowerControlList);
   // Applies or clears a reverse power-control override on one cell.
   rpc SetReversePowerControlOverride(PowerOverrideScopedRequest) returns (bsc.v1.SetTrafficChannelPowerOverrideResponse);
+  // Sets the `tx_digital_backoff` of one running cell.
+  rpc SetTxDigitalBackoff(TxDigitalBackoffScopedRequest) returns (bts_management.v1.SetTxDigitalBackoffResponse);
   // Streams paging-channel transmissions from one cell.
   rpc StreamPchTransmissions(CellScopedRequest) returns (stream bsc.v1.PagingEvent);
 
@@ -143,6 +145,11 @@ message ReversePowerControlScopedRequest {
 message PowerOverrideScopedRequest {
   BsSelector selector = 1;
   bsc.v1.SetTrafficChannelPowerOverrideRequest request = 2;
+}
+
+message TxDigitalBackoffScopedRequest {
+  BsSelector selector = 1;
+  bts_management.v1.SetTxDigitalBackoffRequest request = 2;
 }
 
 // A data-call initiation scoped to one base station.

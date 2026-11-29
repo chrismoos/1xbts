@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use chrono::{DateTime, Duration, Utc};
 
 pub type CdmaSystemTime = DateTime<Utc>;
@@ -11,8 +13,29 @@ pub fn cdma_epoch() -> CdmaSystemTime {
         .expect("CDMA epoch timestamp must be representable")
 }
 
+static SYSTEM_TIME_LEAP_SECONDS: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the seconds [`system_time_now`] adds to host UTC. It must equal the
+/// leap seconds the cells' time source reports: zero for a host-clock source,
+/// GPS minus UTC for a GPS source. A mismatch offsets every system-time
+/// calculation in this process from the cells' air time.
+pub fn set_system_time_leap_seconds(leap_seconds: u8) {
+    SYSTEM_TIME_LEAP_SECONDS.store(leap_seconds, Ordering::Relaxed);
+}
+
+pub fn system_time_leap_seconds() -> u8 {
+    SYSTEM_TIME_LEAP_SECONDS.load(Ordering::Relaxed)
+}
+
+/// CDMA system time estimated from the host clock. Accurate to the host's
+/// clock synchronization, which is enough to choose slots, frames and action
+/// times a few frames ahead. It is not the cell's air clock.
 pub fn system_time_now() -> CdmaSystemTime {
-    Utc::now()
+    Utc::now() + Duration::seconds(i64::from(system_time_leap_seconds()))
+}
+
+pub fn utc_from_system_time(system_time: CdmaSystemTime) -> DateTime<Utc> {
+    system_time - Duration::seconds(i64::from(system_time_leap_seconds()))
 }
 
 pub fn chips_since_epoch(system_time: CdmaSystemTime, chip_rate_hz: u64) -> u64 {

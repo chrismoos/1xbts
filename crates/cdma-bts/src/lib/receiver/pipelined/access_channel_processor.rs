@@ -45,6 +45,7 @@ impl AccessChannelProcessor {
     ) {
         for key in [
             "finger_id",
+            "access_arrival_delay_millichips",
             "pilot_phase",
             "pn_phase",
             "absolute_chip_start",
@@ -139,7 +140,7 @@ impl AccessChannelProcessor {
         Self::adjust_absolute_chip_tag(&mut out, upstream_chip_start, chip_start);
         let milli = |key| out.tags.get(key).map(|v| *v as f64 / 1000.0);
         info!(
-            "access_signal: chip={} crc={} frames={} eb_nt_db={:?} preamble_power_dbfs={:?} raw_ber_pct={:?} band_level_dbfs={:?}",
+            "access_signal: chip={} crc={} frames={} eb_nt_db={:?} preamble_power_dbfs={:?} raw_ber_pct={:?} band_level_dbfs={:?} arrival_delay_chips={:?}",
             chip_start,
             frame.crc_valid,
             self.message_measured_frames,
@@ -149,6 +150,7 @@ impl AccessChannelProcessor {
                 .get("access_raw_ber_ppm")
                 .map(|v| *v as f64 / 10_000.0),
             milli("finger_raw_power_mdb"),
+            milli("access_arrival_delay_millichips"),
         );
 
         if frame.data.len() >= 8 {

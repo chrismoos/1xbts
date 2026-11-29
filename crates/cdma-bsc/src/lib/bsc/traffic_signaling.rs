@@ -663,6 +663,15 @@ impl Bsc {
             }
         }
 
+        if event.ack_req
+            && !event.is_preamble_only
+            && let Some(msg_seq) = event.msg_seq
+        {
+            self.mobiles.update_tc(cell, walsh_code, |_, tc| {
+                tc.handoff.last_reverse_msg_seq = Some(msg_seq);
+            });
+        }
+
         // ACK any r-dsch message that requests it (ack_req=1).
         // This prevents the MS from retransmitting when we don't have a
         // message-specific ACK handler below.
@@ -724,6 +733,29 @@ impl Bsc {
                 || self.answer_long_code_transition_request(cell, walsh_code, event))
         {
             return;
+        }
+
+        match event.decoded_l3.as_ref() {
+            Some(cdma_common::access::AccessMessage::PilotStrengthMeasurement(report))
+                if !reverse_pdu_duplicate =>
+            {
+                self.handle_pilot_strength_measurement(cell, walsh_code, report)
+                    .await;
+                return;
+            }
+            Some(cdma_common::access::AccessMessage::HandoffCompletion(completion))
+                if !reverse_pdu_duplicate =>
+            {
+                self.handle_handoff_completion(
+                    cell,
+                    walsh_code,
+                    completion.last_hdm_seq,
+                    &completion.pilot_pns,
+                )
+                .await;
+                return;
+            }
+            _ => {}
         }
 
         // Dispatch based on message identity.

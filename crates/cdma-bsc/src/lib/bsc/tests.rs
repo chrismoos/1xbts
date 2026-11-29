@@ -274,7 +274,7 @@ fn idle_test_bts_client() -> Arc<dyn BtsControlClient> {
 /// Wrap the four shared pool `Arc`s into a `BtsControlClient` backed by
 /// an in-memory Abis transport and AbisAgent. Uses the same two-phase
 /// allocation path as the real network client.
-fn test_bts_client(
+pub(super) fn test_bts_client(
     walsh_allocator: Arc<Mutex<WalshAllocator>>,
     traffic_channels: TrafficChannelPool,
     traffic_rx_pool: TrafficRxPool,
@@ -339,8 +339,9 @@ fn pch_message_types(
 /// sector 1 on a cell it learns from overhead alone.
 pub(super) const TEST_CELL: AccessCellId = AccessCellId { cell: 1, sector: 1 };
 
-fn test_access_event() -> AccessChannelEvent {
+pub(super) fn test_access_event() -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         cell: Some(TEST_CELL),
         event_id: "test-access-event".to_string(),

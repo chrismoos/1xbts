@@ -679,10 +679,6 @@ pub struct RxSettings {
     pub power_control: Option<BtsPowerControlRegistry>,
     /// Shared list of Walsh codes whose traffic RX receivers should be removed.
     pub traffic_rx_removals: Option<TrafficRxRemovals>,
-    /// When true, reverse-traffic receiver threads locally conceal sample
-    /// discontinuities after they have seen real traffic activity. This does
-    /// not affect the shared access-channel RX path.
-    pub traffic_rx_continuity: bool,
     /// Thread pool size for reverse-access finger feeding.
     pub reverse_access_finger_pool_size: usize,
     /// Default thread pool size for other channels (traffic, etc.).
@@ -696,9 +692,6 @@ pub struct RxSettings {
     /// is labeled with the absolute sample number at which it was transmitted.
     /// Calibrated per-SDR via the `calibrate_rx_delay` bin.
     pub rx_sample_delay: i64,
-    /// Number of PCGs (1536 chips) per RX read batch. Controls the
-    /// granularity of sample delivery to the pipeline. Default: 2.
-    pub rx_batch_pcgs: usize,
     /// Shared TX→RX timing anchor. When `Some`, the RX thread waits for TX to
     /// publish its (tick, chip) anchor before processing samples — until then it
     /// just drains to prevent overflow. `None` for the injected-RX test path.

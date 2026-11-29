@@ -40,7 +40,8 @@ use super::bts_management_proto::bts_management_service_server::{
 use super::bts_management_proto::{
     AccessMeasurementList, BtsAttachState as ProtoBtsAttachState, BtsList, BtsSummary,
     CellCapability, CellKind, CellRequest, EnrollRequest, EnrollResponse, ReversePowerControlEntry,
-    ReversePowerControlList, ReversePowerControlRequest,
+    ReversePowerControlList, ReversePowerControlRequest, SetTxDigitalBackoffRequest,
+    SetTxDigitalBackoffResponse,
 };
 use super::management_proto::management_facade_service_server::{
     ManagementFacadeService, ManagementFacadeServiceServer,
@@ -62,6 +63,9 @@ use cdma_common::formatting::{
 
 /// Channel type label the BTS uses for an active traffic channel.
 const TRAFFIC_CHANNEL_TYPE: &str = "traffic";
+/// Chips between adjacent pilot PN offsets (C.S0005-E 2.7.2.3.2.5).
+const CHIPS_PER_PN_OFFSET: u16 = 64;
+const PN_OFFSET_COUNT: u32 = 512;
 
 /// How often the BSC checks for an enrolled cell it is not yet following
 /// paging-channel transmissions from.
@@ -767,6 +771,34 @@ pub(crate) fn to_proto_access_event(e: &AccessChannelEvent) -> proto::AccessEven
                 proto::AccessAuthChallengeResponse { authu: m.authu },
             ))
         }
+        Some(AccessMessage::PilotStrengthMeasurement(m)) => {
+            Some(proto::access_event::Body::PilotStrengthMeasurement(
+                proto::AccessPilotStrengthMeasurement {
+                    ref_pn: u32::from(m.ref_pn),
+                    pilot_strength: u32::from(m.pilot_strength),
+                    keep: m.keep,
+                    pilots: m
+                        .pilots
+                        .iter()
+                        .map(|p| proto::AccessPilotReport {
+                            pilot_pn_phase: u32::from(p.pilot_pn_phase),
+                            pilot_pn: (u32::from(p.pilot_pn_phase)
+                                + u32::from(CHIPS_PER_PN_OFFSET) / 2)
+                                / u32::from(CHIPS_PER_PN_OFFSET)
+                                % PN_OFFSET_COUNT,
+                            pilot_strength: u32::from(p.pilot_strength),
+                            keep: p.keep,
+                        })
+                        .collect(),
+                },
+            ))
+        }
+        Some(AccessMessage::HandoffCompletion(m)) => Some(
+            proto::access_event::Body::HandoffCompletion(proto::AccessHandoffCompletion {
+                last_hdm_seq: u32::from(m.last_hdm_seq),
+                pilot_pns: m.pilot_pns.iter().map(|&pn| u32::from(pn)).collect(),
+            }),
+        ),
         Some(AccessMessage::PowerMeasurementReport(m)) => {
             Some(proto::access_event::Body::PowerMeasurementReport(
                 proto::AccessPowerMeasurementReport {
@@ -1054,6 +1086,42 @@ pub(crate) fn to_proto_traffic_event(ev: &TrafficEvent) -> proto::TrafficEvent {
                 num_info_records: num_records,
                 signal_info,
                 calling_party,
+            },
+        ))
+    } else if let Some(ref message) = ev.handoff_direction {
+        use cdma_common::lac::handoff_messages::HandoffDirectionKind;
+        let universal = message.kind == HandoffDirectionKind::Universal;
+        Some(proto::traffic_event::Body::HandoffDirection(
+            proto::TrafficHandoffDirection {
+                kind: if universal {
+                    proto::HandoffDirectionKind::Universal
+                } else {
+                    proto::HandoffDirectionKind::Extended
+                } as i32,
+                hdm_seq: u32::from(message.hdm_seq),
+                action_time: message.action_time.map(u32::from),
+                pilots: message
+                    .pilots
+                    .iter()
+                    .map(|pilot| proto::TrafficActiveSetPilot {
+                        pilot_pn: u32::from(pilot.pilot_pn),
+                        pwr_comb_ind: pilot.pwr_comb_ind,
+                        code_chan: u32::from(pilot.code_chan),
+                    })
+                    .collect(),
+                fpc_subchan_gain: universal.then_some(u32::from(message.fpc_subchan_gain)),
+                rev_fch_gating_mode: universal.then_some(message.rev_fch_gating_mode),
+            },
+        ))
+    } else if let Some(ref message) = ev.neighbor_list_update {
+        Some(proto::traffic_event::Body::NeighborListUpdate(
+            proto::TrafficNeighborListUpdate {
+                pilot_inc: u32::from(message.pilot_inc),
+                neighbor_pns: message
+                    .neighbor_pns
+                    .iter()
+                    .map(|&pn| u32::from(pn))
+                    .collect(),
             },
         ))
     } else {
@@ -1666,6 +1734,37 @@ impl BscService for BscServiceImpl {
                             to_proto_access_signal(reading, m.access_rx_reference_dbm)
                         }),
                         recent_access_eb_nt_db: m.recent_access_eb_nt_db.clone(),
+                        soft_handoff_legs: m
+                            .soft_handoff_legs
+                            .iter()
+                            .map(|leg| proto::SoftHandoffLeg {
+                                cell: Some(to_proto_cell_id(leg.cell)),
+                                pilot_pn: u32::from(leg.pilot_pn),
+                                walsh_code: u32::from(leg.walsh_code),
+                                state: match leg.state {
+                                    crate::bsc::soft_handoff::LegState::Adding => {
+                                        proto::SoftHandoffLegState::Adding
+                                    }
+                                    crate::bsc::soft_handoff::LegState::Active => {
+                                        proto::SoftHandoffLegState::Active
+                                    }
+                                    crate::bsc::soft_handoff::LegState::Dropping => {
+                                        proto::SoftHandoffLegState::Dropping
+                                    }
+                                } as i32,
+                                primary: leg.primary,
+                                good_frames: leg.good_frames,
+                                bad_frames: leg.bad_frames,
+                                used_frames: leg.used_frames,
+                                one_way_delay_100ns: leg.one_way_delay_100ns.map(u32::from),
+                            })
+                            .collect(),
+                        soft_handoff_history: m
+                            .soft_handoff_history
+                            .iter()
+                            .map(to_proto_soft_handoff_event)
+                            .collect(),
+                        cell_history: m.cell_history.iter().map(to_proto_cell_history).collect(),
                     }
                 })
                 .collect(),
@@ -2170,6 +2269,20 @@ impl BtsManagementService for BscServiceImpl {
         client.list_access_measurements(cell_request(cell)).await
     }
 
+    async fn set_tx_digital_backoff(
+        &self,
+        request: Request<SetTxDigitalBackoffRequest>,
+    ) -> Result<Response<SetTxDigitalBackoffResponse>, Status> {
+        let req = request.into_inner();
+        let (cell, mut client) = self.oam_for(req.cell.clone())?;
+        client
+            .set_tx_digital_backoff(SetTxDigitalBackoffRequest {
+                cell: Some(cell),
+                ..req
+            })
+            .await
+    }
+
     async fn set_reverse_power_control_override(
         &self,
         request: Request<proto::SetTrafficChannelPowerOverrideRequest>,
@@ -2416,4 +2529,106 @@ pub async fn run_grpc_server(
         .serve(addr)
         .await?;
     Ok(())
+}
+
+fn pilot_strength_db(strength: u8) -> f32 {
+    -f32::from(strength) / 2.0
+}
+
+fn to_proto_cell_history(entry: &crate::bsc::mobiles::CellHistoryEntry) -> proto::CellHistoryEvent {
+    use crate::bsc::mobiles::CellHistoryKind;
+    let mut event = proto::CellHistoryEvent {
+        time_ms: entry.at_ms,
+        cell: Some(to_proto_cell_id(entry.cell)),
+        pilot_ec_io_db: entry.pilot_strength.map(pilot_strength_db),
+        other_pilots: entry
+            .other_pilots
+            .iter()
+            .map(|pilot| proto::SeenPilot {
+                pilot_pn: u32::from(pilot.pilot_pn),
+                ec_io_db: pilot_strength_db(pilot.strength),
+                cell: pilot.cell.map(to_proto_cell_id),
+            })
+            .collect(),
+        moved_from: entry.moved_from.map(to_proto_cell_id),
+        ..Default::default()
+    };
+    event.kind = match entry.kind {
+        CellHistoryKind::Registration { reg_type } => {
+            event.registration_type = Some(i32::from(reg_type));
+            proto::CellHistoryKind::Registration
+        }
+        CellHistoryKind::Origination => proto::CellHistoryKind::Origination,
+        CellHistoryKind::PageResponse => proto::CellHistoryKind::PageResponse,
+        CellHistoryKind::Call {
+            start_cell,
+            duration_s,
+            handoffs,
+        } => {
+            event.call_start_cell = Some(to_proto_cell_id(start_cell));
+            event.call_duration_s = duration_s;
+            event.call_handoffs = handoffs;
+            proto::CellHistoryKind::Call
+        }
+    } as i32;
+    event
+}
+
+fn to_proto_soft_handoff_event(
+    entry: &crate::bsc::soft_handoff::HandoffHistoryEntry,
+) -> proto::SoftHandoffEvent {
+    use crate::bsc::soft_handoff::{HandoffHistoryEvent, LegRemovalReason};
+    let mut event = proto::SoftHandoffEvent {
+        time_ms: entry.at_ms,
+        ..Default::default()
+    };
+    match &entry.event {
+        HandoffHistoryEvent::LegAdded {
+            cell,
+            pilot_pn,
+            walsh_code,
+        } => {
+            event.kind = proto::SoftHandoffEventKind::LegAdded as i32;
+            event.cell = Some(to_proto_cell_id(*cell));
+            event.pilot_pn = u32::from(*pilot_pn);
+            event.walsh_code = u32::from(*walsh_code);
+        }
+        HandoffHistoryEvent::ActiveSetConfirmed { pilot_pns } => {
+            event.kind = proto::SoftHandoffEventKind::ActiveSetConfirmed as i32;
+            event.active_set_pilot_pns = pilot_pns.iter().map(|pn| u32::from(*pn)).collect();
+        }
+        HandoffHistoryEvent::LegRemoved {
+            cell,
+            pilot_pn,
+            walsh_code,
+            reason,
+        } => {
+            event.kind = proto::SoftHandoffEventKind::LegRemoved as i32;
+            event.cell = Some(to_proto_cell_id(*cell));
+            event.pilot_pn = u32::from(*pilot_pn);
+            event.walsh_code = u32::from(*walsh_code);
+            event.removal_reason = match reason {
+                LegRemovalReason::Dropped => proto::SoftHandoffRemovalReason::Dropped,
+                LegRemovalReason::NotConfirmed => proto::SoftHandoffRemovalReason::NotConfirmed,
+                LegRemovalReason::NeverHeard => proto::SoftHandoffRemovalReason::NeverHeard,
+                LegRemovalReason::Lost => proto::SoftHandoffRemovalReason::Lost,
+                LegRemovalReason::CellDetached => proto::SoftHandoffRemovalReason::CellDetached,
+            } as i32;
+        }
+        HandoffHistoryEvent::CallMoved {
+            from_cell,
+            from_walsh_code,
+            to_cell,
+            to_pilot_pn,
+            to_walsh_code,
+        } => {
+            event.kind = proto::SoftHandoffEventKind::CallMoved as i32;
+            event.cell = Some(to_proto_cell_id(*to_cell));
+            event.pilot_pn = u32::from(*to_pilot_pn);
+            event.walsh_code = u32::from(*to_walsh_code);
+            event.from_cell = Some(to_proto_cell_id(*from_cell));
+            event.from_walsh_code = u32::from(*from_walsh_code);
+        }
+    }
+    event
 }

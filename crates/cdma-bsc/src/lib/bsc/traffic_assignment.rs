@@ -37,7 +37,11 @@ fn should_use_ecam(mob_p_rev: u8, legacy_so1_assignment: bool, band_class: u8) -
     mob_p_rev >= 6 && (!legacy_so1_assignment || band_class != 0)
 }
 
-fn reverse_fch_gating_enabled(configured: bool, mobile_requested: bool, rev_rc: u8) -> bool {
+pub(super) fn reverse_fch_gating_enabled(
+    configured: bool,
+    mobile_requested: bool,
+    rev_rc: u8,
+) -> bool {
     configured && mobile_requested && reverse_fch_gating_supported(rev_rc)
 }
 
@@ -287,6 +291,7 @@ impl Bsc {
                     ms_gating_requested,
                     assigned_rcs.1,
                 ),
+                join: None,
             })
             .await;
         info!("BSC: requested reverse traffic RX for walsh={}", walsh_code);
@@ -450,6 +455,7 @@ impl Bsc {
                     ms_gating_requested,
                     assigned_rcs.1,
                 ),
+                join: None,
             })
             .await;
 
@@ -683,6 +689,7 @@ impl Bsc {
                     ms_gating_requested,
                     assigned_rcs.1,
                 ),
+                join: None,
             })
             .await;
         info!(
@@ -858,6 +865,7 @@ impl Bsc {
                     ms_gating_requested,
                     assigned_rcs.1,
                 ),
+                join: None,
             })
             .await;
 

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::global_challenge::GlobalChallenge;
+use super::managed_overhead::{ManagedOverheadState, ManagedOverheadUpdate};
 
 use log::{debug, info, trace, warn};
 use parking_lot::Mutex;
@@ -155,6 +156,7 @@ pub struct PagingSupplierState {
     pch_transmit_tx: Option<tokio::sync::broadcast::Sender<PchTransmitEvent>>,
     /// Global-challenge RAND broadcast in the Access Parameters Message when AUTH is enabled.
     global_challenge: Option<Arc<GlobalChallenge>>,
+    managed_overhead: ManagedOverheadState,
 }
 
 impl PagingSupplierState {
@@ -186,7 +188,22 @@ impl PagingSupplierState {
             pending_retry_events: Vec::new(),
             pch_transmit_tx: None,
             global_challenge: None,
+            managed_overhead: ManagedOverheadState::default(),
         }
+    }
+
+    pub fn set_managed_overhead(&mut self, managed: ManagedOverheadState) {
+        self.managed_overhead = managed;
+    }
+
+    pub fn managed_overhead(&self) -> &ManagedOverheadState {
+        &self.managed_overhead
+    }
+
+    /// Applies BSC-managed overhead settings. Returns true when what the cell
+    /// broadcasts changes.
+    pub fn apply_managed_overhead(&mut self, update: ManagedOverheadUpdate) -> bool {
+        self.managed_overhead.apply(update)
     }
 
     /// Drop every pending L2 ack notification. The BSC that asked for them is
@@ -678,6 +695,54 @@ fn mobile_identity_to_ms_address(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverheadItem {
+    Scheduled(PagingMessageKind),
+    GeneralNeighborList,
+}
+
+/// The overhead messages a cell rotates through, in order. The General
+/// Neighbor List Message follows the neighbor list it extends.
+fn overhead_rotation(
+    paging: &PagingChannelSettings,
+    advertises_evdo: bool,
+    general_neighbor_list: bool,
+) -> Vec<OverheadItem> {
+    let mut rotation: Vec<OverheadItem> = paging
+        .message_defaults
+        .schedule
+        .iter()
+        .copied()
+        .filter(|k| *k != PagingMessageKind::GeneralPage)
+        .filter(|k| advertises_evdo || *k != PagingMessageKind::AlternativeTechnologiesInformation)
+        .map(OverheadItem::Scheduled)
+        .collect();
+    if advertises_evdo
+        && !rotation.contains(&OverheadItem::Scheduled(
+            PagingMessageKind::AlternativeTechnologiesInformation,
+        ))
+    {
+        rotation.push(OverheadItem::Scheduled(
+            PagingMessageKind::AlternativeTechnologiesInformation,
+        ));
+    }
+    if general_neighbor_list {
+        let after = rotation
+            .iter()
+            .position(|item| {
+                matches!(
+                    item,
+                    OverheadItem::Scheduled(
+                        PagingMessageKind::NeighborList | PagingMessageKind::ExtendedNeighborList
+                    )
+                )
+            })
+            .map_or(rotation.len(), |index| index + 1);
+        rotation.insert(after, OverheadItem::GeneralNeighborList);
+    }
+    rotation
+}
+
 /// Build a `PagingSupplierFn` closure that generates the overhead train
 /// and GPMs locally on the BTS, with no BSC involvement.
 ///
@@ -686,32 +751,32 @@ fn mobile_identity_to_ms_address(
 ///   pending page records folded in)
 /// - Remaining frames are filled with overhead rotation (SPM, APM, NLM, etc.)
 pub fn build_bts_paging_supplier(
-    overhead: OverheadParameters,
-    paging: PagingChannelSettings,
+    base_overhead: OverheadParameters,
+    base_paging: PagingChannelSettings,
     pilot_offset: usize,
     evdo_advertisement: Option<Evdo1xAdvertisement>,
     state: Arc<Mutex<PagingSupplierState>>,
 ) -> PagingSupplierFn {
     let chip_rate_hz = 1_228_800u64; // SR1
 
-    let mut overhead_schedule: Vec<PagingMessageKind> = paging
-        .message_defaults
-        .schedule
-        .iter()
-        .copied()
-        .filter(|k| *k != PagingMessageKind::GeneralPage)
-        .filter(|k| {
-            evdo_advertisement.is_some()
-                || *k != PagingMessageKind::AlternativeTechnologiesInformation
-        })
-        .collect();
-    if evdo_advertisement.is_some()
-        && !overhead_schedule.contains(&PagingMessageKind::AlternativeTechnologiesInformation)
-    {
-        overhead_schedule.push(PagingMessageKind::AlternativeTechnologiesInformation);
-    }
-
-    let global_challenge = state.lock().global_challenge.clone();
+    let (global_challenge, mut applied_generation, effective) = {
+        let guard = state.lock();
+        (
+            guard.global_challenge.clone(),
+            guard.managed_overhead.generation(),
+            guard
+                .managed_overhead
+                .effective(&base_overhead, &base_paging, pilot_offset),
+        )
+    };
+    let mut overhead = effective.overhead;
+    let mut paging = effective.paging;
+    let mut general_neighbor_list = effective.general_neighbor_list;
+    let mut overhead_schedule = overhead_rotation(
+        &paging,
+        evdo_advertisement.is_some(),
+        general_neighbor_list.is_some(),
+    );
 
     let mut current_slot_num: Option<u16> = None;
     let mut gpm_sent_this_slot = false;
@@ -727,6 +792,25 @@ pub fn build_bts_paging_supplier(
                 let mut guard = state.lock();
                 guard.check_page_record_failures(chip_cursor, chip_rate_hz);
                 guard.check_slot_retries(chip_cursor, overhead.max_slot_cycle_index, chip_rate_hz);
+                // Overhead changes take effect at a slot boundary, so the
+                // slot's first GPM already has the new CONFIG_MSG_SEQ.
+                if guard.managed_overhead.generation() != applied_generation {
+                    applied_generation = guard.managed_overhead.generation();
+                    let effective = guard.managed_overhead.effective(
+                        &base_overhead,
+                        &base_paging,
+                        pilot_offset,
+                    );
+                    overhead = effective.overhead;
+                    paging = effective.paging;
+                    general_neighbor_list = effective.general_neighbor_list;
+                    overhead_schedule = overhead_rotation(
+                        &paging,
+                        evdo_advertisement.is_some(),
+                        general_neighbor_list.is_some(),
+                    );
+                    overhead_index = 0;
+                }
             }
         }
 
@@ -904,8 +988,17 @@ pub fn build_bts_paging_supplier(
         if overhead_schedule.is_empty() {
             return None;
         }
-        let kind = overhead_schedule[overhead_index % overhead_schedule.len()];
+        let item = overhead_schedule[overhead_index % overhead_schedule.len()];
         overhead_index += 1;
+        let kind = match (item, general_neighbor_list.as_ref()) {
+            (OverheadItem::Scheduled(kind), _) => kind,
+            (OverheadItem::GeneralNeighborList, Some(gnlm)) => {
+                return Some(
+                    PagingChannelMessage::GeneralNeighborList(gnlm.clone()).to_data_request(),
+                );
+            }
+            (OverheadItem::GeneralNeighborList, None) => return None,
+        };
         let mut message =
             build_scheduled_message(kind, pilot_offset, &overhead, &paging, evdo_advertisement);
         if let (PagingChannelMessage::AccessParameters(apm), Some(rand)) =
@@ -928,6 +1021,135 @@ mod tests {
     use super::*;
     use cdma_abis::control::typed::{AirInterfaceMessagePayload, MobileIdentity};
     use cdma_common::consts::SR1_CHIP_RATE_HZ;
+
+    mod managed_overhead_broadcast {
+        use super::*;
+        use crate::bts::managed_overhead::{ManagedNeighbor, ManagedNeighbors};
+        use cdma_common::band_class::BandClass;
+        use cdma_common::lac::paging_messages::NeighborListMessage;
+
+        const OWN_CHANNEL: u16 = 691;
+        const OTHER_CHANNEL: u16 = 649;
+        const CONFIG_SEQ: u8 = 5;
+        const PAGING_FRAME_CHIPS: u64 = 24_576;
+        const FRAMES: u64 = 64;
+
+        struct Broadcast {
+            supplier: PagingSupplierFn,
+            state: Arc<Mutex<PagingSupplierState>>,
+            chip: u64,
+        }
+
+        impl Broadcast {
+            fn new() -> Self {
+                let overhead = OverheadParameters {
+                    config_seq: CONFIG_SEQ,
+                    cdma_freq: Some(OWN_CHANNEL),
+                    ..OverheadParameters::default()
+                };
+                let mut paging = PagingChannelSettings::default();
+                crate::bts::settings::resolve_band_specific_paging(&mut paging, BandClass::Bc0)
+                    .unwrap();
+                let state = Arc::new(Mutex::new(PagingSupplierState::new(0x03ff, 0x7f)));
+                state.lock().set_managed_overhead(ManagedOverheadState::new(
+                    0,
+                    OWN_CHANNEL,
+                    0,
+                    false,
+                ));
+                let supplier = build_bts_paging_supplier(overhead, paging, 4, None, state.clone());
+                Self {
+                    supplier,
+                    state,
+                    chip: 0,
+                }
+            }
+
+            fn frames(&mut self) -> Vec<DataRequest> {
+                (0..FRAMES)
+                    .filter_map(|_| {
+                        self.chip += PAGING_FRAME_CHIPS;
+                        (self.supplier)(self.chip)
+                    })
+                    .collect()
+            }
+        }
+
+        fn neighbor_lists(frames: &[DataRequest]) -> Vec<NeighborListMessage> {
+            frames
+                .iter()
+                .filter(|dr| dr.mcsb.message_id == MessageId::NeighborList)
+                .map(|dr| NeighborListMessage::from_sdu(&mut dr.sdu.clone()).unwrap())
+                .collect()
+        }
+
+        fn pushed(neighbors: Vec<ManagedNeighbor>) -> ManagedOverheadUpdate {
+            ManagedOverheadUpdate {
+                neighbors: Some(ManagedNeighbors {
+                    pilot_inc: 4,
+                    neighbors,
+                }),
+                ..ManagedOverheadUpdate::default()
+            }
+        }
+
+        fn neighbor(pilot_pn: u16, cdma_channel: u16) -> ManagedNeighbor {
+            ManagedNeighbor {
+                pilot_pn,
+                band_class: 0,
+                cdma_channel,
+            }
+        }
+
+        #[test]
+        fn a_pushed_neighbor_list_is_broadcast_with_a_new_config_msg_seq() {
+            let mut broadcast = Broadcast::new();
+            let before = neighbor_lists(&broadcast.frames());
+            assert!(!before.is_empty());
+            assert!(before.iter().all(|nlm| nlm.neighbors.is_empty()));
+            assert!(before.iter().all(|nlm| nlm.config_msg_seq == CONFIG_SEQ));
+
+            broadcast
+                .state
+                .lock()
+                .apply_managed_overhead(pushed(vec![neighbor(12, OWN_CHANNEL)]));
+            let after = neighbor_lists(&broadcast.frames());
+            let last = after.last().expect("NLM after the update");
+            assert_eq!(last.neighbors, vec![12]);
+            assert_eq!(last.config_msg_seq, CONFIG_SEQ + 1);
+            let gpm_seq = broadcast
+                .frames()
+                .iter()
+                .find(|dr| dr.mcsb.message_id == MessageId::GeneralPage)
+                .map(|dr| GeneralPageMessage::from_sdu(&mut dr.sdu.clone()).unwrap())
+                .unwrap()
+                .config_msg_seq;
+            assert_eq!(gpm_seq, CONFIG_SEQ + 1);
+        }
+
+        #[test]
+        fn a_neighbor_on_another_carrier_adds_the_general_neighbor_list() {
+            let mut broadcast = Broadcast::new();
+            assert!(
+                !broadcast
+                    .frames()
+                    .iter()
+                    .any(|dr| dr.mcsb.message_id == MessageId::GeneralNeighborList)
+            );
+            broadcast.state.lock().apply_managed_overhead(pushed(vec![
+                neighbor(12, OWN_CHANNEL),
+                neighbor(8, OTHER_CHANNEL),
+            ]));
+            let frames = broadcast.frames();
+            assert!(
+                frames
+                    .iter()
+                    .any(|dr| dr.mcsb.message_id == MessageId::GeneralNeighborList)
+            );
+            let nlm = neighbor_lists(&frames).pop().unwrap();
+            assert_eq!(nlm.neighbors, vec![12]);
+        }
+    }
 
     fn access_status_request() -> (PagingSupplierState, DataRequest, u64) {
         const ACCESS_MSG_SEQ: u8 = 5;

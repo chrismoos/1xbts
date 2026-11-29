@@ -37,6 +37,8 @@ import {
   CellRequest,
   ReversePowerControlList,
   ReversePowerControlRequest,
+  SetTxDigitalBackoffRequest,
+  SetTxDigitalBackoffResponse,
 } from "../../bts_management/v1/service";
 import { Empty } from "../../google/protobuf/empty";
 import { ManagementEvent } from "../../management/v1/service";
@@ -81,6 +83,11 @@ export interface ReversePowerControlScopedRequest {
 export interface PowerOverrideScopedRequest {
   selector: BsSelector | undefined;
   request: SetTrafficChannelPowerOverrideRequest | undefined;
+}
+
+export interface TxDigitalBackoffScopedRequest {
+  selector: BsSelector | undefined;
+  request: SetTxDigitalBackoffRequest | undefined;
 }
 
 /** A data-call initiation scoped to one base station. */
@@ -476,6 +483,86 @@ export const PowerOverrideScopedRequest: MessageFns<PowerOverrideScopedRequest> 
       : undefined;
     message.request = (object.request !== undefined && object.request !== null)
       ? SetTrafficChannelPowerOverrideRequest.fromPartial(object.request)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseTxDigitalBackoffScopedRequest(): TxDigitalBackoffScopedRequest {
+  return { selector: undefined, request: undefined };
+}
+
+export const TxDigitalBackoffScopedRequest: MessageFns<TxDigitalBackoffScopedRequest> = {
+  encode(message: TxDigitalBackoffScopedRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.selector !== undefined) {
+      BsSelector.encode(message.selector, writer.uint32(10).fork()).join();
+    }
+    if (message.request !== undefined) {
+      SetTxDigitalBackoffRequest.encode(message.request, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TxDigitalBackoffScopedRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTxDigitalBackoffScopedRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.selector = BsSelector.decode(reader, reader.uint32());
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.request = SetTxDigitalBackoffRequest.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TxDigitalBackoffScopedRequest {
+    return {
+      selector: isSet(object.selector) ? BsSelector.fromJSON(object.selector) : undefined,
+      request: isSet(object.request) ? SetTxDigitalBackoffRequest.fromJSON(object.request) : undefined,
+    };
+  },
+
+  toJSON(message: TxDigitalBackoffScopedRequest): unknown {
+    const obj: any = {};
+    if (message.selector !== undefined) {
+      obj.selector = BsSelector.toJSON(message.selector);
+    }
+    if (message.request !== undefined) {
+      obj.request = SetTxDigitalBackoffRequest.toJSON(message.request);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TxDigitalBackoffScopedRequest>): TxDigitalBackoffScopedRequest {
+    return TxDigitalBackoffScopedRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TxDigitalBackoffScopedRequest>): TxDigitalBackoffScopedRequest {
+    const message = createBaseTxDigitalBackoffScopedRequest();
+    message.selector = (object.selector !== undefined && object.selector !== null)
+      ? BsSelector.fromPartial(object.selector)
+      : undefined;
+    message.request = (object.request !== undefined && object.request !== null)
+      ? SetTxDigitalBackoffRequest.fromPartial(object.request)
       : undefined;
     return message;
   },
@@ -1074,6 +1161,15 @@ export const NetworkManagementServiceDefinition = {
       responseStream: false,
       options: {},
     },
+    /** Sets the `tx_digital_backoff` of one running cell. */
+    setTxDigitalBackoff: {
+      name: "SetTxDigitalBackoff",
+      requestType: TxDigitalBackoffScopedRequest as typeof TxDigitalBackoffScopedRequest,
+      requestStream: false,
+      responseType: SetTxDigitalBackoffResponse as typeof SetTxDigitalBackoffResponse,
+      responseStream: false,
+      options: {},
+    },
     /** Streams paging-channel transmissions from one cell. */
     streamPchTransmissions: {
       name: "StreamPchTransmissions",
@@ -1334,6 +1430,11 @@ export interface NetworkManagementServiceImplementation<CallContextExt = {}> {
     request: PowerOverrideScopedRequest,
     context: CallContext & CallContextExt,
   ): Promise<DeepPartial<SetTrafficChannelPowerOverrideResponse>>;
+  /** Sets the `tx_digital_backoff` of one running cell. */
+  setTxDigitalBackoff(
+    request: TxDigitalBackoffScopedRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<SetTxDigitalBackoffResponse>>;
   /** Streams paging-channel transmissions from one cell. */
   streamPchTransmissions(
     request: CellScopedRequest,
@@ -1487,6 +1588,11 @@ export interface NetworkManagementServiceClient<CallOptionsExt = {}> {
     request: DeepPartial<PowerOverrideScopedRequest>,
     options?: CallOptions & CallOptionsExt,
   ): Promise<SetTrafficChannelPowerOverrideResponse>;
+  /** Sets the `tx_digital_backoff` of one running cell. */
+  setTxDigitalBackoff(
+    request: DeepPartial<TxDigitalBackoffScopedRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<SetTxDigitalBackoffResponse>;
   /** Streams paging-channel transmissions from one cell. */
   streamPchTransmissions(
     request: DeepPartial<CellScopedRequest>,

@@ -9,6 +9,7 @@ use cdma_common::lac::paging_messages::{
     AlternativeTechnologiesInformationMessage, ChannelAssignmentMessage,
     ExtendedChannelAssignmentMessage,
 };
+use cdma_common::lac::paging_messages::{NLM_NGHBR_CONFIG_BITS, NLM_NGHBR_PN_BITS};
 use log::debug;
 
 pub fn msg_type_name(msg_type: u8) -> &'static str {
@@ -705,6 +706,8 @@ fn decode_access_parameters(
     }))
 }
 
+const NLM_RECORD_BITS: usize = NLM_NGHBR_CONFIG_BITS + NLM_NGHBR_PN_BITS;
+
 fn decode_neighbor_list(
     header: PagingMessageHeader,
     bs: &mut Bitstream,
@@ -714,8 +717,9 @@ fn decode_neighbor_list(
     let pilot_inc = read(bs, 4, "PILOT_INC")? as u8;
 
     let mut neighbors = Vec::new();
-    while bs.len() >= 9 {
-        let nghbr_pn = read(bs, 9, "NGHBR_PN")? as u16;
+    while bs.len() >= NLM_RECORD_BITS {
+        read(bs, NLM_NGHBR_CONFIG_BITS, "NGHBR_CONFIG")?;
+        let nghbr_pn = read(bs, NLM_NGHBR_PN_BITS, "NGHBR_PN")? as u16;
         neighbors.push(NeighborEntry { nghbr_pn });
     }
 

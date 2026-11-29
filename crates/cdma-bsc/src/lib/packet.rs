@@ -31,7 +31,9 @@ pub struct PacketSessionMetadata {
     pub imsi: Option<String>,
     /// ESN of the handset, if available.
     pub esn: Option<u32>,
-    pub traffic_walsh_code: u32,
+    /// CON_REF of the packet data service option connection on the air
+    /// (C.S0005 3.7.2.3.2.21). Sent as the A9 CON_REF (A.S0016-D §4.2.14).
+    pub con_ref: u8,
 }
 
 /// BSC-facing packet control boundary.

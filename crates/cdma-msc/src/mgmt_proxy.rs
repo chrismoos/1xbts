@@ -309,6 +309,18 @@ impl NetworkManagementService for NetworkManagement {
             .map_err(|status| self.base_station_error(status, &req.selector))
     }
 
+    async fn set_tx_digital_backoff(
+        &self,
+        request: Request<mgmt::TxDigitalBackoffScopedRequest>,
+    ) -> Result<Response<bts_mgmt::SetTxDigitalBackoffResponse>, Status> {
+        let req = request.into_inner();
+        let inner = req.request.unwrap_or_default();
+        self.bts(&req.selector)?
+            .set_tx_digital_backoff(inner)
+            .await
+            .map_err(|status| self.base_station_error(status, &req.selector))
+    }
+
     async fn stream_pch_transmissions(
         &self,
         request: Request<mgmt::CellScopedRequest>,

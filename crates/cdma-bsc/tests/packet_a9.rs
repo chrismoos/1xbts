@@ -19,7 +19,7 @@ async fn packet_session_sets_up_a8_runs_rlp_and_releases() {
     let metadata = PacketSessionMetadata {
         imsi: Some("310009176936269".to_string()),
         esn: Some(0x4cdc_1d09),
-        traffic_walsh_code: 12,
+        con_ref: 0,
         ..PacketSessionMetadata::default()
     };
     let (_uplink, mut downlink) = tokio::time::timeout(

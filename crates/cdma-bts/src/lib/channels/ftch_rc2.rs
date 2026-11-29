@@ -266,6 +266,13 @@ struct PreparedFrameRc2 {
     next_pcg: usize,
     frame_start_chip: u64,
     source: FrameSourceRc2,
+    fsn: Option<u8>,
+}
+
+impl super::frame_schedule::ScheduledFrame for PreparedFrameRc2 {
+    fn fsn(&self) -> Option<u8> {
+        self.fsn
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,12 +381,19 @@ impl ForwardTrafficChannelRc2 {
             next_pcg: 0,
             frame_start_chip: 0,
             source,
+            fsn: None,
         }
     }
 
     /// Queue a traffic frame for transmission.
     pub fn send_frame(&self, frame: TrafficFrameRc2) {
-        let prepared = {
+        self.send_frame_at(frame, None);
+    }
+
+    /// Queue a traffic frame for the frame `fsn` counts, or the next free
+    /// frame when `fsn` is `None`.
+    pub fn send_frame_at(&self, frame: TrafficFrameRc2, fsn: Option<u8>) {
+        let mut prepared = {
             let mut framer = self.framer.lock();
             Self::prepare(
                 &mut framer,
@@ -388,18 +402,25 @@ impl ForwardTrafficChannelRc2 {
                 FrameSourceRc2::Traffic,
             )
         };
+        prepared.fsn = fsn;
         self.frames.lock().push_back(prepared);
         *self.last_enqueue_at.lock() = Some(std::time::Instant::now());
     }
 
     /// Queue a full-rate signaling frame.
     pub fn send_signaling_bits(&self, bits: Vec<u8>) {
-        // Signaling frames at RC2 full rate carry 267 info bits; the framer
-        // zero-pads if the caller supplies fewer.
-        let prepared = {
+        self.send_signaling_bits_at(bits, None);
+    }
+
+    /// Queue a full-rate signaling frame for the frame `fsn` counts, or the
+    /// next free frame when `fsn` is `None`. The framer zero-pads fewer than
+    /// 267 information bits.
+    pub fn send_signaling_bits_at(&self, bits: Vec<u8>, fsn: Option<u8>) {
+        let mut prepared = {
             let mut framer = self.framer.lock();
             Self::prepare(&mut framer, &bits, Rc2Rate::Full, FrameSourceRc2::Signaling)
         };
+        prepared.fsn = fsn;
         self.signaling_frames.lock().push_back(prepared);
         *self.last_enqueue_at.lock() = Some(std::time::Instant::now());
     }
@@ -451,11 +472,8 @@ impl ForwardTrafficChannelRc2 {
         pc_start_from_decimated_lc(&lc_decimated)
     }
 
-    fn pop_next_frame(&self) -> Option<PreparedFrameRc2> {
-        self.signaling_frames
-            .lock()
-            .pop_front()
-            .or_else(|| self.frames.lock().pop_front())
+    fn pop_next_frame(&self, frame_start_chip: u64) -> Option<PreparedFrameRc2> {
+        super::frame_schedule::pop_due(&self.signaling_frames, &self.frames, frame_start_chip)
     }
 
     fn build_null_frame(framer: &mut Rc2Framer) -> PreparedFrameRc2 {
@@ -468,7 +486,7 @@ impl ForwardTrafficChannelRc2 {
     fn emit_next_pcg(&self, config: &mut ConfigRc2, tx_state: &mut TxStateRc2) {
         if tx_state.prepared_frame.is_none() {
             let mut prepared = self
-                .pop_next_frame()
+                .pop_next_frame(config.lc_chip_cursor)
                 .unwrap_or_else(|| self.null_frame.clone());
             prepared.frame_start_chip = config.lc_chip_cursor;
             if prepared.source != FrameSourceRc2::Null {

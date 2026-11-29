@@ -1,4 +1,7 @@
 # HEAD
+- Added soft handoff for voice calls between cells on one carrier. The BSC sets each cell's neighbors and registration zone from `bsc.json`, and pages reach every cell in the mobile's zone.
+- Added GPS time for UHD radios (`"gps": "pps"` or `"gpsdo"` in the radio config), and a `time` block in `bts.json` that selects the system time source. LP_SEC now comes from the time source, so `overhead.lp_sec` can be removed.
+- Improved error logging when a component started by `cdma-nib` fails.
 - Fixed registration for mobiles with a blank IMSI, which are now addressed by ESN.
 - Fixed EV-DO sessions showing a refusal for unprovisioned mobiles in open mode.
 - Increased bladeRF micro stream buffering to reduce RX overflows.

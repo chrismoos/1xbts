@@ -33,6 +33,67 @@ pub fn load_json_with_local_override(path: &Path) -> io::Result<Value> {
     Ok(base)
 }
 
+/// Like [`load_json_with_local_override`], but a missing base file is not an
+/// error when its `.local.json` override exists. The override alone is then
+/// the config.
+pub fn load_json_or_local_only(path: &Path) -> io::Result<Value> {
+    if path.exists() {
+        return load_json_with_local_override(path);
+    }
+    match local_override_path(path) {
+        Some(local_path) if local_path.exists() => {
+            let raw = fs::read_to_string(&local_path)?;
+            parse_json(&local_path, &raw)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{}: no such file, and no .local.json override",
+                path.display()
+            ),
+        )),
+    }
+}
+
+/// Resolves a profile name to the file holding `component`'s settings in
+/// `config_dir`.
+///
+/// A profile name is one or more `/`-separated parts of lowercase letters,
+/// digits and hyphens, so it cannot address a file outside `config_dir`. When
+/// the whole name is a directory, the file is `<component>.json` inside it.
+/// Otherwise the last part names the file `<component>.<last>.json` in the
+/// directory the other parts give: `sprint` is `bts.sprint.json`, and
+/// `one-radio/cell2` is `one-radio/bts.cell2.json`.
+pub fn resolve_profile_path(
+    config_dir: &Path,
+    component: &str,
+    profile: &str,
+) -> Result<std::path::PathBuf, String> {
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    let parts: Vec<&str> = profile.split('/').collect();
+    if !parts.iter().all(|part| valid_part(part)) {
+        return Err(format!(
+            "invalid {component} profile {profile:?}; use lowercase letters, digits and hyphens, with `/` between directories"
+        ));
+    }
+    let directory = parts
+        .iter()
+        .fold(config_dir.to_path_buf(), |path, part| path.join(part));
+    if directory.is_dir() {
+        return Ok(directory.join(format!("{component}.json")));
+    }
+    let (name, parents) = parts.split_last().expect("split always yields a part");
+    let parent = parents
+        .iter()
+        .fold(config_dir.to_path_buf(), |path, part| path.join(part));
+    Ok(parent.join(format!("{component}.{name}.json")))
+}
+
 fn parse_json(path: &Path, raw: &str) -> io::Result<Value> {
     serde_json::from_str(raw)
         .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))

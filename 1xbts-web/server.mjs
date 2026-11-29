@@ -45,6 +45,7 @@ const POLL_MS = [
   ["/api/channels", 1000],
   ["/api/packet-sessions", 2000],
   ["/api/bts", 5000],
+  ["/api/bts-config", 1000],
   ["/api/base-stations", 5000],
 ];
 

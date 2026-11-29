@@ -1,5 +1,6 @@
 pub mod f_sch_rc3;
 pub mod fpch;
+pub mod frame_schedule;
 pub mod fsch;
 pub mod ftch;
 pub mod ftch_rc2;

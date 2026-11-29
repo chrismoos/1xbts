@@ -46,6 +46,22 @@ impl LongCodePrivacy {
         }
     }
 
+    /// Privacy for a channel added to a call already on the private long
+    /// code. It is private from the first chip.
+    pub fn new_private(public_mask: u64, private_mask: u64) -> Self {
+        let privacy = Self::new(public_mask, private_mask);
+        privacy
+            .transitions
+            .lock()
+            .expect("privacy transition lock")
+            .accepted
+            .push(LongCodeTransition {
+                action_chip: 0,
+                private: true,
+            });
+        privacy
+    }
+
     pub fn private_mask(&self) -> u64 {
         self.private_mask
     }

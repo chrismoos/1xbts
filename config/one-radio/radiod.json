@@ -1,0 +1,12 @@
+{
+  "listen": "127.0.0.1:50710",
+  "data_listen": "127.0.0.1:50711",
+  "composite": {
+    "device_rate_hz": 9830400,
+    "tx_center_hz": 890065000,
+    "rx_center_hz": 845065000,
+    "tx_digital_backoff_db": -10.6,
+    "block_duration_ms": 1.0,
+    "tx_deadline_ms": 1.0
+  }
+}

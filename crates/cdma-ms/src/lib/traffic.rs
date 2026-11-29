@@ -958,6 +958,7 @@ impl TrafficSession {
             }
             FdschMessage::InTrafficSystemParameters(_) => {}
             FdschMessage::ServiceRequest(_) | FdschMessage::ServiceResponse(_) => {}
+            FdschMessage::HandoffDirection(_) | FdschMessage::NeighborListUpdate(_) => {}
         }
         if pdu.arq.ack_req && !answered {
             self.queue_ack_if_idle();

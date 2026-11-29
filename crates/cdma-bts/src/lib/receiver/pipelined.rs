@@ -520,6 +520,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()))
     }
 
+    mod midcall_join;
+
     fn init_test_logger() {
         let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info"))
             .is_test(true)
@@ -4491,6 +4493,7 @@ mod tests {
             epl_pilot: true,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
 
         let mut receiver = PipelinedReceiver::new(iq_samples.into_iter())
@@ -4591,6 +4594,7 @@ mod tests {
             epl_pilot: true,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
 
         let mut receiver = PipelinedReceiver::new(iq_samples.into_iter())
@@ -5760,6 +5764,7 @@ mod tests {
             epl_pilot: true,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
 
         let mut receiver = PipelinedReceiver::new(iq_samples.into_iter())
@@ -6552,6 +6557,7 @@ mod tests {
                 epl_pilot: false,
                 rev_fch_gating_mode: false,
                 finger_pool_size: 1,
+                traffic_join: None,
             });
 
             let wav_duration_secs = iq_samples.len() as f64 / sample_rate as f64;
@@ -6886,6 +6892,7 @@ mod tests {
             epl_pilot: false,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
         let mut receiver = PipelinedReceiver::new(iq_stream)
             .with_batch_size(32_768)

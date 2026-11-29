@@ -30,6 +30,7 @@ pub struct TrafficResourceService {
     traffic_rx_removals: TrafficRxRemovals,
     power_control: BtsPowerControlRegistry,
     privacy: Arc<Mutex<HashMap<u8, super::voice_privacy::ForwardPrivacy>>>,
+    air_clock: super::AirClock,
 }
 
 impl TrafficResourceService {
@@ -49,7 +50,19 @@ impl TrafficResourceService {
             traffic_rx_removals,
             power_control,
             privacy: Arc::new(Mutex::new(HashMap::new())),
+            air_clock: super::AirClock::new(cdma_common::consts::SR1_CHIP_RATE_HZ),
         }
+    }
+
+    /// Uses `air_clock` as the cell's system time. Without it, system time
+    /// is the host clock's estimate.
+    pub fn with_air_clock(mut self, air_clock: super::AirClock) -> Self {
+        self.air_clock = air_clock;
+        self
+    }
+
+    pub fn air_clock(&self) -> &super::AirClock {
+        &self.air_clock
     }
 
     /// Build a controller with fresh empty pools. Used by tests that
@@ -62,6 +75,7 @@ impl TrafficResourceService {
             traffic_rx_removals: Arc::new(Mutex::new(Vec::new())),
             power_control: BtsPowerControlRegistry::default(),
             privacy: Arc::new(Mutex::new(HashMap::new())),
+            air_clock: super::AirClock::new(cdma_common::consts::SR1_CHIP_RATE_HZ),
         }
     }
 
@@ -102,7 +116,7 @@ impl TrafficResourceService {
         if let Some(privacy) = lc_generator.privacy() {
             self.privacy.lock().insert(
                 walsh_code,
-                super::voice_privacy::ForwardPrivacy::new(privacy),
+                super::voice_privacy::ForwardPrivacy::new(privacy, self.air_clock.clone()),
             );
         }
         commit_traffic_channel(
@@ -124,7 +138,7 @@ impl TrafficResourceService {
         if let Some(privacy) = lc_generator.privacy() {
             self.privacy.lock().insert(
                 walsh_code,
-                super::voice_privacy::ForwardPrivacy::new(privacy),
+                super::voice_privacy::ForwardPrivacy::new(privacy, self.air_clock.clone()),
             );
         }
         commit_traffic_channel_rc2(
@@ -146,7 +160,7 @@ impl TrafficResourceService {
         if let Some(privacy) = lc_generator.privacy() {
             self.privacy.lock().insert(
                 walsh_code,
-                super::voice_privacy::ForwardPrivacy::new(privacy),
+                super::voice_privacy::ForwardPrivacy::new(privacy, self.air_clock.clone()),
             );
         }
         commit_traffic_channel_rc3(

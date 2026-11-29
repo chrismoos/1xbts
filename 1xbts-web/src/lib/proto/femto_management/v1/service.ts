@@ -50,6 +50,16 @@ export function femtoRadioAdministrativeStateToJSON(object: FemtoRadioAdministra
   }
 }
 
+export interface ReloadConfigRequest {
+}
+
+export interface ReloadConfigResponse {
+  reloaded: boolean;
+  message: string;
+  fapCount: number;
+  siteCount: number;
+}
+
 export interface SetFemtoRadioAdministrativeStateRequest {
   cell: CellRequest | undefined;
   state: FemtoRadioAdministrativeState;
@@ -80,6 +90,165 @@ export interface FemtoCellStatus {
   gpsLatitude?: number | undefined;
   gpsLongitude?: number | undefined;
 }
+
+function createBaseReloadConfigRequest(): ReloadConfigRequest {
+  return {};
+}
+
+export const ReloadConfigRequest: MessageFns<ReloadConfigRequest> = {
+  encode(_: ReloadConfigRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ReloadConfigRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseReloadConfigRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(_: any): ReloadConfigRequest {
+    return {};
+  },
+
+  toJSON(_: ReloadConfigRequest): unknown {
+    const obj: any = {};
+    return obj;
+  },
+
+  create(base?: DeepPartial<ReloadConfigRequest>): ReloadConfigRequest {
+    return ReloadConfigRequest.fromPartial(base ?? {});
+  },
+  fromPartial(_: DeepPartial<ReloadConfigRequest>): ReloadConfigRequest {
+    const message = createBaseReloadConfigRequest();
+    return message;
+  },
+};
+
+function createBaseReloadConfigResponse(): ReloadConfigResponse {
+  return { reloaded: false, message: "", fapCount: 0, siteCount: 0 };
+}
+
+export const ReloadConfigResponse: MessageFns<ReloadConfigResponse> = {
+  encode(message: ReloadConfigResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.reloaded !== false) {
+      writer.uint32(8).bool(message.reloaded);
+    }
+    if (message.message !== "") {
+      writer.uint32(18).string(message.message);
+    }
+    if (message.fapCount !== 0) {
+      writer.uint32(24).uint32(message.fapCount);
+    }
+    if (message.siteCount !== 0) {
+      writer.uint32(32).uint32(message.siteCount);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ReloadConfigResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseReloadConfigResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.reloaded = reader.bool();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.message = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.fapCount = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.siteCount = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): ReloadConfigResponse {
+    return {
+      reloaded: isSet(object.reloaded) ? globalThis.Boolean(object.reloaded) : false,
+      message: isSet(object.message) ? globalThis.String(object.message) : "",
+      fapCount: isSet(object.fapCount)
+        ? globalThis.Number(object.fapCount)
+        : isSet(object.fap_count)
+        ? globalThis.Number(object.fap_count)
+        : 0,
+      siteCount: isSet(object.siteCount)
+        ? globalThis.Number(object.siteCount)
+        : isSet(object.site_count)
+        ? globalThis.Number(object.site_count)
+        : 0,
+    };
+  },
+
+  toJSON(message: ReloadConfigResponse): unknown {
+    const obj: any = {};
+    if (message.reloaded !== false) {
+      obj.reloaded = message.reloaded;
+    }
+    if (message.message !== "") {
+      obj.message = message.message;
+    }
+    if (message.fapCount !== 0) {
+      obj.fapCount = Math.round(message.fapCount);
+    }
+    if (message.siteCount !== 0) {
+      obj.siteCount = Math.round(message.siteCount);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<ReloadConfigResponse>): ReloadConfigResponse {
+    return ReloadConfigResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<ReloadConfigResponse>): ReloadConfigResponse {
+    const message = createBaseReloadConfigResponse();
+    message.reloaded = object.reloaded ?? false;
+    message.message = object.message ?? "";
+    message.fapCount = object.fapCount ?? 0;
+    message.siteCount = object.siteCount ?? 0;
+    return message;
+  },
+};
 
 function createBaseSetFemtoRadioAdministrativeStateRequest(): SetFemtoRadioAdministrativeStateRequest {
   return { cell: undefined, state: 0 };
@@ -685,6 +854,18 @@ export const FemtoManagementServiceDefinition = {
       responseStream: false,
       options: {},
     },
+    /**
+     * Re-read the femtocell config and hot-swap the provisioning state (FAP
+     * profiles, sites, definitions) without restarting.
+     */
+    reloadConfig: {
+      name: "ReloadConfig",
+      requestType: ReloadConfigRequest as typeof ReloadConfigRequest,
+      requestStream: false,
+      responseType: ReloadConfigResponse as typeof ReloadConfigResponse,
+      responseStream: false,
+      options: {},
+    },
   },
 } as const;
 
@@ -705,6 +886,14 @@ export interface FemtoManagementServiceImplementation<CallContextExt = {}> {
     request: CellRequest,
     context: CallContext & CallContextExt,
   ): Promise<DeepPartial<FemtoCommandResponse>>;
+  /**
+   * Re-read the femtocell config and hot-swap the provisioning state (FAP
+   * profiles, sites, definitions) without restarting.
+   */
+  reloadConfig(
+    request: ReloadConfigRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<ReloadConfigResponse>>;
 }
 
 export interface FemtoManagementServiceClient<CallOptionsExt = {}> {
@@ -724,6 +913,14 @@ export interface FemtoManagementServiceClient<CallOptionsExt = {}> {
     request: DeepPartial<CellRequest>,
     options?: CallOptions & CallOptionsExt,
   ): Promise<FemtoCommandResponse>;
+  /**
+   * Re-read the femtocell config and hot-swap the provisioning state (FAP
+   * profiles, sites, definitions) without restarting.
+   */
+  reloadConfig(
+    request: DeepPartial<ReloadConfigRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<ReloadConfigResponse>;
 }
 
 type Builtin = Date | Function | Uint8Array | string | number | boolean | undefined;

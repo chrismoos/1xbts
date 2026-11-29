@@ -65,8 +65,10 @@ use bts_management_proto::bts_management_service_server::{
 use bts_management_proto::{
     AccessMeasurement, AccessMeasurementList, BtsAttachState, BtsList, BtsSummary, CellRequest,
     EnrollRequest, EnrollResponse, ReversePowerControlEntry, ReversePowerControlList,
-    ReversePowerControlRequest, access_measurement,
+    ReversePowerControlRequest, SetTxDigitalBackoffRequest, SetTxDigitalBackoffResponse,
+    access_measurement,
 };
+
 use proto::CellId;
 
 type GrpcStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -90,6 +92,7 @@ pub struct BtsManagementState {
     pub evdo: Option<ResolvedEvdoConfig>,
     pub overhead: OverheadParameters,
     pub timezone: TimezoneConfig,
+    pub air_clock: crate::bts::AirClock,
     pub pilot_offset: usize,
     /// Reverse-link power reference, when the radio is calibrated.
     pub rx_reference_dbm: Option<f64>,
@@ -111,6 +114,10 @@ pub struct BtsManagementState {
     /// Broadcast AUTH and RAND. `Enroll` sets AUTH when `overhead.auth_mode` is omitted.
     pub global_challenge: Option<Arc<super::global_challenge::GlobalChallenge>>,
     pub rx_measurements: Option<super::settings::RxMeasurementStore>,
+    /// Paging supplier state, which holds the overhead settings the BSC
+    /// manages for this cell.
+    pub paging_state: Option<Arc<parking_lot::Mutex<super::paging_supplier::PagingSupplierState>>>,
+    pub tx_digital_backoff: Option<crate::bts::TxDigitalBackoff>,
 }
 
 impl BtsManagementState {
@@ -157,6 +164,7 @@ impl BtsManagementState {
             evdo,
             overhead: node.overhead.clone(),
             timezone: node.timezone.clone(),
+            air_clock: crate::bts::AirClock::new(cdma_common::consts::SR1_CHIP_RATE_HZ),
             pilot_offset: node.pilot_offset,
             rx_reference_dbm: node.radio.rx_reference_dbm(),
             an_grpc_addr: None,
@@ -169,6 +177,8 @@ impl BtsManagementState {
             bearer: None,
             global_challenge: None,
             rx_measurements: None,
+            paging_state: None,
+            tx_digital_backoff: None,
         })
     }
 
@@ -226,12 +236,27 @@ impl BtsManagementState {
         }
     }
 
+    fn apply_managed_overhead(&self, requested: Option<bts_management_proto::CellOverhead>) {
+        let (Some(requested), Some(paging_state)) = (requested, &self.paging_state) else {
+            return;
+        };
+        paging_state
+            .lock()
+            .apply_managed_overhead(managed_overhead_update(requested));
+    }
+
     fn bts_config(&self) -> proto::BtsConfig {
-        let mut overhead = self.overhead.clone();
+        let mut overhead = match &self.paging_state {
+            Some(paging_state) => paging_state
+                .lock()
+                .managed_overhead()
+                .effective_overhead(&self.overhead),
+            None => self.overhead.clone(),
+        };
         if let Some(challenge) = &self.global_challenge {
             overhead.auth_mode = Some(challenge.auth());
         }
-        to_proto_config(
+        let mut config = to_proto_config(
             &self.config,
             self.channel,
             self.tx_center_frequency_hz,
@@ -239,8 +264,13 @@ impl BtsManagementState {
             self.evdo.as_ref(),
             &overhead,
             &self.timezone,
+            self.air_clock.status(),
             self.pilot_offset,
-        )
+        );
+        if let Some(backoff) = &self.tx_digital_backoff {
+            config.tx_digital_backoff = backoff.get();
+        }
+        config
     }
 
     fn radio_metrics(&self) -> proto::RadioMetrics {
@@ -349,8 +379,9 @@ impl BtsManagementService for BtsManagementServiceImpl {
         &self,
         request: Request<EnrollRequest>,
     ) -> Result<Response<EnrollResponse>, Status> {
-        self.state
-            .apply_global_challenge(request.into_inner().global_challenge);
+        let request = request.into_inner();
+        self.state.apply_global_challenge(request.global_challenge);
+        self.state.apply_managed_overhead(request.overhead);
         Ok(Response::new(EnrollResponse {
             cell: Some(self.state.cell_id()),
             config: Some(self.state.bts_config()),
@@ -614,6 +645,34 @@ impl BtsManagementService for BtsManagementServiceImpl {
                     )),
                 })
                 .collect(),
+        }))
+    }
+
+    async fn set_tx_digital_backoff(
+        &self,
+        request: Request<SetTxDigitalBackoffRequest>,
+    ) -> Result<Response<SetTxDigitalBackoffResponse>, Status> {
+        let req = request.into_inner();
+        self.state.check_cell(req.cell)?;
+        if !(req.tx_digital_backoff > 0.0 && req.tx_digital_backoff <= 1.0) {
+            return Err(BTS.invalid_field(
+                "tx_digital_backoff",
+                "The backoff must be greater than 0 and at most 1",
+            ));
+        }
+        let Some(backoff) = &self.state.tx_digital_backoff else {
+            return Err(BTS.internal("This BTS has no transmitter"));
+        };
+        let previous = backoff.get();
+        backoff.set(req.tx_digital_backoff);
+        info!(
+            "BTS: tx_digital_backoff changed from {:.3} to {:.3} ({:+.1} dB)",
+            previous,
+            req.tx_digital_backoff,
+            20.0 * (req.tx_digital_backoff / previous).log10()
+        );
+        Ok(Response::new(SetTxDigitalBackoffResponse {
+            tx_digital_backoff: backoff.get(),
         }))
     }
 
@@ -981,10 +1040,16 @@ fn to_proto_config(
     evdo: Option<&ResolvedEvdoConfig>,
     overhead: &OverheadParameters,
     timezone: &TimezoneConfig,
+    time_status: crate::bts::TimeStatus,
     pilot_offset: usize,
 ) -> proto::BtsConfig {
     use cdma_common::timezone::TimezoneSource;
-    let resolved = cdma_common::timezone::resolve(timezone, overhead, chrono::Utc::now());
+    let resolved = cdma_common::timezone::resolve(
+        timezone,
+        overhead,
+        time_status.leap_seconds,
+        chrono::Utc::now(),
+    );
     let (source_str, tz_name) = match &timezone.source {
         TimezoneSource::Overhead => ("overhead".to_string(), None),
         TimezoneSource::System => (
@@ -1005,6 +1070,7 @@ fn to_proto_config(
         cdma_channel: u32::from(channel.cdma_channel),
         band_subclass: u32::from(channel.band_subclass),
         tx_digital_backoff: cfg.tx_digital_backoff,
+        configured_tx_digital_backoff: cfg.tx_digital_backoff,
         block_size_chips: cfg.block_size_chips as u32,
         pilot: Some(proto::PilotConfig {
             walsh_code: cfg.downlink.pilot.walsh_code as u32,
@@ -1035,7 +1101,7 @@ fn to_proto_config(
             power_up_reg: overhead.power_up_reg,
             parameter_reg: overhead.parameter_reg,
             auth_mode: u32::from(overhead.auth_mode.unwrap_or_default()),
-            lp_sec: u32::from(overhead.lp_sec),
+            lp_sec: u32::from(time_status.leap_seconds),
             ltm_off: i32::from(overhead.ltm_off),
             daylt: u32::from(overhead.daylt),
             p_rev: u32::from(overhead.p_rev),
@@ -1043,6 +1109,13 @@ fn to_proto_config(
             cdma_freq: overhead.cdma_freq.map(u32::from),
             ext_cdma_freq: overhead.ext_cdma_freq.map(u32::from),
             band_class_override: overhead.band_class.map(u32::from),
+            t_comp: Some(u32::from(
+                cfg.downlink
+                    .paging
+                    .message_defaults
+                    .system_parameters
+                    .t_comp,
+            )),
             mcc_digits: {
                 let esp = &cfg
                     .downlink
@@ -1075,7 +1148,50 @@ fn to_proto_config(
             lp_sec: u32::from(resolved.lp_sec),
             utc_offset_seconds: i32::from(resolved.local_time_offset_minutes) * 60,
         }),
+        time_status: Some(to_proto_time_status(time_status)),
         evdo: evdo.map(to_proto_evdo),
+    }
+}
+
+fn to_proto_time_status(status: crate::bts::TimeStatus) -> proto::TimeStatus {
+    use crate::bts::{TimeLock, TimeSourceKind};
+    proto::TimeStatus {
+        source: match status.source {
+            TimeSourceKind::HostClock => proto::TimeSource::HostClock,
+            TimeSourceKind::Gps => proto::TimeSource::Gps,
+        } as i32,
+        lock: match status.lock {
+            TimeLock::Locked => proto::TimeLock::Locked,
+            TimeLock::Holdover => proto::TimeLock::Holdover,
+            TimeLock::Unlocked => proto::TimeLock::Unlocked,
+        } as i32,
+        leap_seconds: u32::from(status.leap_seconds),
+        offset_ns: status.offset_ns,
+        tx_muted: status.tx_muted,
+        oscillator_error_ppb: status
+            .oscillator
+            .map(|oscillator| oscillator.rate_error_ppb),
+        pulse_offset_ns: status
+            .oscillator
+            .map(|oscillator| oscillator.pulse_offset_ns),
+        uncertainty_ns: status.uncertainty_ns,
+        gps: status.gps.map(|gps| proto::GpsStatus {
+            receiver_fix: gps.clock.receiver_fix,
+            satellites: gps.clock.satellites.map(u32::from),
+            hdop: gps.clock.hdop,
+            latitude_deg: gps.clock.position.map(|position| position.latitude_deg),
+            longitude_deg: gps.clock.position.map(|position| position.longitude_deg),
+            altitude_m: gps.clock.position.and_then(|position| position.altitude_m),
+            receiver_unix_seconds: gps.clock.receiver_unix_seconds,
+            accepted_pulses: gps.clock.accepted_pulses,
+            rejected_pulses: gps.clock.rejected_pulses,
+            settled: gps.clock.settled,
+            lock_changed_unix_ms: gps.lock_changed_unix_ms,
+            lock_deadline_unix_ms: gps.lock_deadline_unix_ms,
+            warn_offset_ns: gps.warn_offset_ns,
+            mute_offset_ns: gps.mute_offset_ns,
+            frequency_stability_ppb: gps.clock.rate_stability_ppb,
+        }),
     }
 }
 
@@ -1461,6 +1577,45 @@ fn power_control_not_found(walsh_code: u8) -> Status {
     .with("walsh_code", walsh_code)
     .status()
 }
+
+/// Converts the BSC's overhead settings, clamping each field to its width on
+/// the air.
+fn managed_overhead_update(
+    requested: bts_management_proto::CellOverhead,
+) -> super::managed_overhead::ManagedOverheadUpdate {
+    use super::managed_overhead::{ManagedNeighbor, ManagedNeighbors, ManagedOverheadUpdate};
+    ManagedOverheadUpdate {
+        neighbors: requested.neighbors.map(|list| ManagedNeighbors {
+            pilot_inc: list.pilot_inc.clamp(PILOT_INC_MIN, PILOT_INC_MAX) as u8,
+            neighbors: list
+                .neighbors
+                .into_iter()
+                .map(|n| ManagedNeighbor {
+                    pilot_pn: (n.pilot_pn & PILOT_PN_MASK) as u16,
+                    band_class: (n.band_class & BAND_CLASS_MASK) as u8,
+                    cdma_channel: (n.cdma_channel & CDMA_CHANNEL_MASK) as u16,
+                })
+                .collect(),
+        }),
+        reg_zone: requested.reg_zone.map(|zone| (zone & REG_ZONE_MASK) as u16),
+        total_zones: requested
+            .total_zones
+            .map(|zones| (zones & TOTAL_ZONES_MASK) as u8),
+        zone_timer: requested
+            .zone_timer
+            .map(|timer| (timer & ZONE_TIMER_MASK) as u8),
+    }
+}
+
+/// Field widths from C.S0005 3.7.2.3.2.1 and 3.7.2.3.2.22.
+const PILOT_INC_MIN: u32 = 1;
+const PILOT_INC_MAX: u32 = 15;
+const PILOT_PN_MASK: u32 = 0x1FF;
+const BAND_CLASS_MASK: u32 = 0x1F;
+const CDMA_CHANNEL_MASK: u32 = 0x7FF;
+const REG_ZONE_MASK: u32 = 0xFFF;
+const TOTAL_ZONES_MASK: u32 = 0x7;
+const ZONE_TIMER_MASK: u32 = 0x7;
 
 #[cfg(test)]
 mod tests {

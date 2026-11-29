@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::receiver::pipelined::pn_lc_correlator::MILLICHIPS_PER_CHIP;
 use cdma_common::{
     bits::Bitstream,
     paging::{imsi_11_12_to_digits, imsi_s_to_digits_checked, mcc_to_digits},
@@ -160,6 +161,7 @@ pub(super) fn build_access_event(
     );
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: cdma_common::events::AccessSignal {
             eb_nt_db: blk
                 .tags
@@ -173,6 +175,10 @@ pub(super) fn build_access_event(
                 .tags
                 .get("access_raw_ber_ppm")
                 .map(|v| *v as f32 / 10_000.0),
+            arrival_delay_chips: blk
+                .tags
+                .get("access_arrival_delay_millichips")
+                .map(|v| *v as f32 / MILLICHIPS_PER_CHIP as f32),
             ..Default::default()
         },
         event_id: super::next_access_event_id(),
@@ -330,6 +336,7 @@ pub(super) fn build_traffic_event(
     );
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: super::next_access_event_id(),
         cell: None,
@@ -458,6 +465,7 @@ pub(super) fn build_traffic_phy_status_event(
     });
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: super::next_access_event_id(),
         cell: None,
@@ -586,6 +594,7 @@ pub(super) fn build_traffic_voice_event(
     });
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: super::next_access_event_id(),
         cell: None,
@@ -682,6 +691,7 @@ pub(super) fn build_traffic_preamble_event(
     preamble_pcgs: i64,
 ) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: super::next_access_event_id(),
         cell: None,
@@ -792,6 +802,7 @@ pub(super) fn build_traffic_pcg_measurement_event(
         absolute_chip_start.map(|chip| processing_absolute_chip_end.saturating_sub(chip));
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: super::next_access_event_id(),
         cell: None,

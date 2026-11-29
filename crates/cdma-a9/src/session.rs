@@ -238,7 +238,8 @@ impl Session {
         self.session_update_phase
     }
 
-    fn con_ref(&self) -> &ConRef {
+    /// Returns the connection reference.
+    pub const fn con_ref(&self) -> &ConRef {
         &self.con_ref
     }
 
@@ -251,8 +252,9 @@ impl Session {
 #[derive(Debug)]
 pub struct ProcedureEngine {
     role: ProcedureRole,
+    /// Keyed by A8_Traffic_ID. CON_REF identifies a connection only within
+    /// one mobile (C.S0005), so two mobiles can share a value.
     sessions: BTreeMap<Vec<u8>, Session>,
-    traffic_index: BTreeMap<Vec<u8>, Vec<u8>>,
     call_ref_index: BTreeMap<[u8; 8], Vec<u8>>,
     correlation_index: BTreeMap<[u8; 4], Vec<u8>>,
     bs_service_phase: BsServicePhase,
@@ -266,7 +268,6 @@ impl ProcedureEngine {
         Self {
             role,
             sessions: BTreeMap::new(),
-            traffic_index: BTreeMap::new(),
             call_ref_index: BTreeMap::new(),
             correlation_index: BTreeMap::new(),
             bs_service_phase: BsServicePhase::Idle,
@@ -285,16 +286,9 @@ impl ProcedureEngine {
         self.apply(message, false)
     }
 
-    /// Returns a tracked session by connection reference bytes.
-    pub fn session(&self, con_ref: &[u8]) -> Option<&Session> {
-        self.sessions.get(con_ref)
-    }
-
     /// Returns a tracked session by `A8_Traffic_ID`.
     pub fn session_by_traffic_id(&self, traffic_id: &A8TrafficId) -> Option<&Session> {
-        let key = traffic_key(traffic_id);
-        let con_ref = self.traffic_index.get(&key)?;
-        self.sessions.get(con_ref)
+        self.sessions.get(&traffic_key(traffic_id))
     }
 
     /// Retargets a connected A8 procedure to the `ConRef` and `A8_Traffic_ID`
@@ -348,25 +342,15 @@ impl ProcedureEngine {
 
         let old_traffic_key = traffic_key(existing_traffic_id);
         let new_traffic_key = traffic_key(&setup.a8_traffic_id);
-        let old_con_ref = self
-            .traffic_index
-            .get(&old_traffic_key)
-            .cloned()
-            .ok_or(Error::UnknownTrafficId(existing_traffic_id.key))?;
-        let new_con_ref = con_ref_key(&setup.con_ref);
-        if old_con_ref != new_con_ref && self.sessions.contains_key(&new_con_ref) {
-            return Err(Error::DuplicateSession);
-        }
-        if old_traffic_key != new_traffic_key && self.traffic_index.contains_key(&new_traffic_key) {
+        if old_traffic_key != new_traffic_key && self.sessions.contains_key(&new_traffic_key) {
             return Err(Error::DuplicateTrafficId(setup.a8_traffic_id.key));
         }
 
         let mut session = self
             .sessions
-            .get(&old_con_ref)
+            .get(&old_traffic_key)
             .cloned()
-            .ok_or(Error::UnknownSession)?;
-        ensure_matching_traffic_id(&session, existing_traffic_id)?;
+            .ok_or(Error::UnknownTrafficId(existing_traffic_id.key))?;
         if !matches!(session.phase, SessionPhase::Connected) {
             return Err(Error::InvalidProcedureState {
                 message_type: MessageType::SetupA8,
@@ -374,16 +358,16 @@ impl ProcedureEngine {
             });
         }
 
-        self.sessions.remove(&old_con_ref);
-        self.remove_indexes(&old_con_ref, &session);
+        self.sessions.remove(&old_traffic_key);
+        self.remove_indexes(&session);
         session.con_ref = setup.con_ref;
         session.call_connection_reference = setup.call_connection_reference;
         session.correlation_id = setup.correlation_id;
         session.a8_traffic_id = setup.a8_traffic_id.clone();
-        self.insert_indexes(&new_con_ref, &session);
-        self.sessions.insert(new_con_ref.clone(), session.clone());
+        self.insert_indexes(&new_traffic_key, &session);
+        self.sessions.insert(new_traffic_key, session.clone());
         Ok(ProcedureEvent::SessionUpdated {
-            con_ref: new_con_ref,
+            con_ref: con_ref_key(&setup.con_ref),
             phase: session.phase,
             access_link_phase: session.access_link_phase,
         })
@@ -462,14 +446,11 @@ impl ProcedureEngine {
         message: SetupA8Message,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let con_ref = con_ref_key(&message.con_ref);
-        if self.sessions.contains_key(&con_ref) {
-            return Err(Error::DuplicateSession);
-        }
-        let traffic_key = traffic_key(&message.a8_traffic_id);
-        if self.traffic_index.contains_key(&traffic_key) {
+        let key = traffic_key(&message.a8_traffic_id);
+        if self.sessions.contains_key(&key) {
             return Err(Error::DuplicateTrafficId(message.a8_traffic_id.key));
         }
+        let con_ref = con_ref_key(&message.con_ref);
 
         let session = Session {
             con_ref: message.con_ref,
@@ -486,8 +467,8 @@ impl ProcedureEngine {
             access_link_phase: AccessLinkPhase::Disconnected,
             session_update_phase: SessionUpdatePhase::Idle,
         };
-        self.insert_indexes(&con_ref, &session);
-        self.sessions.insert(con_ref.clone(), session.clone());
+        self.insert_indexes(&key, &session);
+        self.sessions.insert(key, session.clone());
         Ok(ProcedureEvent::SessionCreated {
             con_ref,
             phase: session.phase,
@@ -499,9 +480,9 @@ impl ProcedureEngine {
         message: ConnectA8Message,
         _initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let (con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
-            let session = self.session_mut_by_con_ref(&message.con_ref)?;
-            ensure_matching_traffic_id(session, &message.a8_traffic_id)?;
+        let (key, con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
+            let session = self.session_mut_by_traffic_id(&message.a8_traffic_id)?;
+            ensure_matching_con_ref(session, message.con_ref, MessageType::ConnectA8)?;
             let pending = match session.phase {
                 SessionPhase::SetupPending { pending, .. } => pending,
                 _ => {
@@ -536,6 +517,7 @@ impl ProcedureEngine {
                 session.correlation_id = message.correlation_id;
             }
             (
+                traffic_key(session.traffic_id()),
                 con_ref_key(session.con_ref()),
                 session.phase,
                 session.access_link_phase,
@@ -543,7 +525,7 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -556,9 +538,9 @@ impl ProcedureEngine {
         message: DisconnectA8Message,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let (con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
-            let session = self.session_mut_by_con_ref(&message.con_ref)?;
-            ensure_matching_traffic_id(session, &message.a8_traffic_id)?;
+        let (key, con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
+            let session = self.session_mut_by_traffic_id(&message.a8_traffic_id)?;
+            ensure_matching_con_ref(session, message.con_ref, MessageType::DisconnectA8)?;
             if !matches!(session.phase, SessionPhase::Connected) {
                 return Err(Error::InvalidProcedureState {
                     message_type: MessageType::DisconnectA8,
@@ -589,6 +571,7 @@ impl ProcedureEngine {
                 session.correlation_id = message.correlation_id;
             }
             (
+                traffic_key(session.traffic_id()),
                 con_ref_key(session.con_ref()),
                 session.phase,
                 session.access_link_phase,
@@ -596,7 +579,7 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -609,9 +592,9 @@ impl ProcedureEngine {
         message: ReleaseA8Message,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let (con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
-            let session = self.session_mut_by_con_ref(&message.con_ref)?;
-            ensure_matching_traffic_id(session, &message.a8_traffic_id)?;
+        let (key, con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
+            let session = self.session_mut_by_traffic_id(&message.a8_traffic_id)?;
+            ensure_matching_con_ref(session, message.con_ref, MessageType::ReleaseA8)?;
             if matches!(session.phase, SessionPhase::ReleasePending { .. }) {
                 return Err(Error::InvalidProcedureState {
                     message_type: MessageType::ReleaseA8,
@@ -649,6 +632,7 @@ impl ProcedureEngine {
                 session.correlation_id = message.correlation_id;
             }
             (
+                traffic_key(session.traffic_id()),
                 con_ref_key(session.con_ref()),
                 session.phase,
                 session.access_link_phase,
@@ -656,7 +640,7 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -668,12 +652,12 @@ impl ProcedureEngine {
         &mut self,
         message: ReleaseA8CompleteMessage,
     ) -> Result<ProcedureEvent> {
-        let con_ref = self.lookup_con_ref_by_response(
+        let key = self.lookup_session_key(
             message.call_connection_reference,
             message.correlation_id,
             MessageType::ReleaseA8Complete,
         )?;
-        let session = self.sessions.get(&con_ref).ok_or(Error::UnknownSession)?;
+        let session = self.sessions.get(&key).ok_or(Error::UnknownSession)?;
         let pending = match session.phase {
             SessionPhase::ReleasePending { pending, .. } => pending,
             _ => {
@@ -690,12 +674,11 @@ impl ProcedureEngine {
             MessageType::ReleaseA8Complete,
             "release complete",
         )?;
-        let session = self
-            .sessions
-            .remove(&con_ref)
-            .ok_or(Error::UnknownSession)?;
-        self.remove_indexes(&con_ref, &session);
-        Ok(ProcedureEvent::SessionReleased { con_ref })
+        let session = self.sessions.remove(&key).ok_or(Error::UnknownSession)?;
+        self.remove_indexes(&session);
+        Ok(ProcedureEvent::SessionReleased {
+            con_ref: con_ref_key(session.con_ref()),
+        })
     }
 
     fn apply_bs_service_request(
@@ -766,7 +749,7 @@ impl ProcedureEngine {
         message: AlConnectedMessage,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let (con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
+        let (key, con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
             let session = self.session_mut_by_traffic_id(&message.a8_traffic_id)?;
             if !matches!(session.phase, SessionPhase::Connected) {
                 return Err(Error::InvalidProcedureState {
@@ -804,6 +787,7 @@ impl ProcedureEngine {
                 session.correlation_id = message.correlation_id;
             }
             (
+                traffic_key(session.traffic_id()),
                 con_ref_key(session.con_ref()),
                 session.phase,
                 session.access_link_phase,
@@ -811,7 +795,7 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -824,16 +808,13 @@ impl ProcedureEngine {
         message: AlConnectedAckMessage,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let con_ref = self.lookup_con_ref_by_response(
+        let key = self.lookup_session_key(
             message.call_connection_reference,
             message.correlation_id,
             MessageType::AlConnectedAck,
         )?;
         let (phase, access_link_phase, call_connection_reference, correlation_id) = {
-            let session = self
-                .sessions
-                .get_mut(&con_ref)
-                .ok_or(Error::UnknownSession)?;
+            let session = self.sessions.get_mut(&key).ok_or(Error::UnknownSession)?;
             match session.access_link_phase {
                 AccessLinkPhase::ConnectPending {
                     pending,
@@ -874,7 +855,8 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
+        let con_ref = con_ref_key(self.sessions[&key].con_ref());
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -887,7 +869,7 @@ impl ProcedureEngine {
         message: AlDisconnectedMessage,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let (con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
+        let (key, con_ref, phase, access_link_phase, call_connection_reference, correlation_id) = {
             let session = self.session_mut_by_traffic_id(&message.a8_traffic_id)?;
             if !matches!(session.access_link_phase, AccessLinkPhase::Connected) {
                 return Err(Error::InvalidProcedureState {
@@ -919,6 +901,7 @@ impl ProcedureEngine {
                 session.correlation_id = message.correlation_id;
             }
             (
+                traffic_key(session.traffic_id()),
                 con_ref_key(session.con_ref()),
                 session.phase,
                 session.access_link_phase,
@@ -926,7 +909,7 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -939,16 +922,13 @@ impl ProcedureEngine {
         message: AlDisconnectedAckMessage,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let con_ref = self.lookup_con_ref_by_response(
+        let key = self.lookup_session_key(
             message.call_connection_reference,
             message.correlation_id,
             MessageType::AlDisconnectedAck,
         )?;
         let (phase, access_link_phase, call_connection_reference, correlation_id) = {
-            let session = self
-                .sessions
-                .get_mut(&con_ref)
-                .ok_or(Error::UnknownSession)?;
+            let session = self.sessions.get_mut(&key).ok_or(Error::UnknownSession)?;
             match session.access_link_phase {
                 AccessLinkPhase::DisconnectPending {
                     pending,
@@ -989,7 +969,8 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
+        let con_ref = con_ref_key(self.sessions[&key].con_ref());
         Ok(ProcedureEvent::SessionUpdated {
             con_ref,
             phase,
@@ -1059,16 +1040,13 @@ impl ProcedureEngine {
         message: UpdateA8Message,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let con_ref = self.lookup_con_ref_by_identity(
+        let key = self.lookup_session_key(
             message.call_connection_reference,
             message.correlation_id,
             MessageType::UpdateA8,
         )?;
         let (phase, call_connection_reference, correlation_id) = {
-            let session = self
-                .sessions
-                .get_mut(&con_ref)
-                .ok_or(Error::UnknownSession)?;
+            let session = self.sessions.get_mut(&key).ok_or(Error::UnknownSession)?;
             if !matches!(session.session_update_phase, SessionUpdatePhase::Idle) {
                 return Err(Error::InvalidProcedureState {
                     message_type: MessageType::UpdateA8,
@@ -1104,7 +1082,8 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
+        let con_ref = con_ref_key(self.sessions[&key].con_ref());
         Ok(ProcedureEvent::SessionUpdateUpdated { con_ref, phase })
     }
 
@@ -1113,16 +1092,13 @@ impl ProcedureEngine {
         message: UpdateA8AckMessage,
         initiated_by_local: bool,
     ) -> Result<ProcedureEvent> {
-        let con_ref = self.lookup_con_ref_by_response(
+        let key = self.lookup_session_key(
             message.call_connection_reference,
             message.correlation_id,
             MessageType::UpdateA8Ack,
         )?;
         let (phase, call_connection_reference, correlation_id) = {
-            let session = self
-                .sessions
-                .get_mut(&con_ref)
-                .ok_or(Error::UnknownSession)?;
+            let session = self.sessions.get_mut(&key).ok_or(Error::UnknownSession)?;
             match session.session_update_phase {
                 SessionUpdatePhase::RequestPending {
                     pending,
@@ -1162,7 +1138,8 @@ impl ProcedureEngine {
                 session.correlation_id,
             )
         };
-        self.refresh_indexes_for_refs(&con_ref, call_connection_reference, correlation_id);
+        self.refresh_indexes_for_refs(&key, call_connection_reference, correlation_id);
+        let con_ref = con_ref_key(self.sessions[&key].con_ref());
         Ok(ProcedureEvent::SessionUpdateUpdated { con_ref, phase })
     }
 
@@ -1253,23 +1230,13 @@ impl ProcedureEngine {
         }
     }
 
-    fn session_mut_by_con_ref(&mut self, con_ref: &ConRef) -> Result<&mut Session> {
-        self.sessions
-            .get_mut(&con_ref_key(con_ref))
-            .ok_or(Error::UnknownSession)
-    }
-
     fn session_mut_by_traffic_id(&mut self, traffic_id: &A8TrafficId) -> Result<&mut Session> {
-        let key = traffic_key(traffic_id);
-        let con_ref = self
-            .traffic_index
-            .get(&key)
-            .cloned()
-            .ok_or(Error::UnknownTrafficId(traffic_id.key))?;
-        self.sessions.get_mut(&con_ref).ok_or(Error::UnknownSession)
+        self.sessions
+            .get_mut(&traffic_key(traffic_id))
+            .ok_or(Error::UnknownTrafficId(traffic_id.key))
     }
 
-    fn lookup_con_ref_by_response(
+    fn lookup_session_key(
         &self,
         call_connection_reference: Option<CallConnectionReference>,
         correlation_id: Option<CorrelationId>,
@@ -1302,31 +1269,18 @@ impl ProcedureEngine {
         }
     }
 
-    fn lookup_con_ref_by_identity(
-        &self,
-        call_connection_reference: Option<CallConnectionReference>,
-        correlation_id: Option<CorrelationId>,
-        message_type: MessageType,
-    ) -> Result<Vec<u8>> {
-        self.lookup_con_ref_by_response(call_connection_reference, correlation_id, message_type)
-    }
-
-    fn insert_indexes(&mut self, con_ref: &[u8], session: &Session) {
-        self.traffic_index
-            .insert(traffic_key(&session.a8_traffic_id), con_ref.to_vec());
+    fn insert_indexes(&mut self, key: &[u8], session: &Session) {
         if let Some(call_connection_reference) = session.call_connection_reference {
             self.call_ref_index
-                .insert(call_connection_reference.encode(), con_ref.to_vec());
+                .insert(call_connection_reference.encode(), key.to_vec());
         }
         if let Some(correlation_id) = session.correlation_id {
             self.correlation_index
-                .insert(correlation_id.0, con_ref.to_vec());
+                .insert(correlation_id.0, key.to_vec());
         }
     }
 
-    fn remove_indexes(&mut self, _con_ref: &[u8], session: &Session) {
-        self.traffic_index
-            .remove(&traffic_key(&session.a8_traffic_id));
+    fn remove_indexes(&mut self, session: &Session) {
         if let Some(call_connection_reference) = session.call_connection_reference {
             self.call_ref_index
                 .remove(&call_connection_reference.encode());
@@ -1338,17 +1292,17 @@ impl ProcedureEngine {
 
     fn refresh_indexes_for_refs(
         &mut self,
-        con_ref: &[u8],
+        key: &[u8],
         call_connection_reference: Option<CallConnectionReference>,
         correlation_id: Option<CorrelationId>,
     ) {
         if let Some(call_connection_reference) = call_connection_reference {
             self.call_ref_index
-                .insert(call_connection_reference.encode(), con_ref.to_vec());
+                .insert(call_connection_reference.encode(), key.to_vec());
         }
         if let Some(correlation_id) = correlation_id {
             self.correlation_index
-                .insert(correlation_id.0, con_ref.to_vec());
+                .insert(correlation_id.0, key.to_vec());
         }
     }
 }
@@ -1370,12 +1324,15 @@ fn same_connection(a: &A8TrafficId, b: &A8TrafficId) -> bool {
     traffic_key(a) == traffic_key(b)
 }
 
-fn ensure_matching_traffic_id(session: &Session, actual: &A8TrafficId) -> Result<()> {
-    let expected = session.traffic_id();
-    if !same_connection(expected, actual) {
-        return Err(Error::TrafficIdMismatch {
-            expected: expected.key,
-            actual: actual.key,
+fn ensure_matching_con_ref(
+    session: &Session,
+    actual: ConRef,
+    message_type: MessageType,
+) -> Result<()> {
+    if session.con_ref != actual {
+        return Err(Error::InvalidProcedureState {
+            message_type,
+            state: "connection reference does not match the A8 connection",
         });
     }
     Ok(())
@@ -1823,14 +1780,14 @@ mod tests {
             .retarget_connected_a8(&retarget_setup, &retarget_connect)
             .unwrap();
 
-        assert!(engine.session(&[5]).is_none());
-        assert_eq!(
-            engine.session(&[6]).map(Session::phase),
-            Some(SessionPhase::Connected)
-        );
+        let session = engine
+            .session_by_traffic_id(&retarget_setup.a8_traffic_id)
+            .unwrap();
+        assert_eq!(session.con_ref(), &ConRef(6));
+        assert_eq!(session.phase(), SessionPhase::Connected);
         assert!(matches!(
             engine.apply_outbound(ProcedureMessage::DisconnectA8(disconnect(&initial_setup))),
-            Err(Error::UnknownSession)
+            Err(Error::InvalidProcedureState { .. })
         ));
         assert!(
             engine

@@ -16,10 +16,12 @@ import type {
   AccessAuthentication,
   AccessDataBurst,
   AccessEvent,
+  AccessHandoffCompletion,
   AccessMobileReject,
   AccessOrder,
   AccessOrigination,
   AccessPageResponse,
+  AccessPilotStrengthMeasurement,
   AccessPowerMeasurementReport,
   AccessRegistration,
   AccessServiceConnectCompletion,
@@ -33,9 +35,12 @@ import type {
   PageRecord,
   TrafficAlertWithInfo,
   TrafficEvent,
+  TrafficHandoffDirection,
+  TrafficNeighborListUpdate,
   TrafficServiceConnect,
   TrafficServiceRequest,
 } from "@/lib/proto/bsc/v1/service";
+import { HandoffDirectionKind } from "@/lib/proto/bsc/v1/service";
 import { formatNumberPlan, formatNumberType } from "@/lib/number-format";
 import { teleserviceKind, teleserviceName } from "@/lib/teleservice";
 import { parseMNotificationInd } from "@/lib/wap-push";
@@ -280,6 +285,10 @@ export function DetailSection({ title, compact, children }: { title: string; com
 const PILOT_STRENGTH_DB_PER_STEP = 0.5;
 const PILOT_BAR_FLOOR_DB = -20;
 
+function formatPilotDb(raw: number): string {
+  return `${(-raw * PILOT_STRENGTH_DB_PER_STEP).toFixed(1)} dB`;
+}
+
 function PilotStrength({ raw }: { raw: number }) {
   const db = -raw * PILOT_STRENGTH_DB_PER_STEP;
   const fill = Math.max(0, Math.min(100, (1 - db / PILOT_BAR_FLOOR_DB) * 100));
@@ -384,6 +393,16 @@ export function formatAccessSummary(event: AccessEvent): string {
       : "";
     return `PMRM | errors=${m.errorsDetected} frames=${m.pwrMeasFrames} pilots=${m.pilotStrengths.length}${fer}`;
   }
+  if (event.pilotStrengthMeasurement) {
+    const m = event.pilotStrengthMeasurement;
+    const ref = `ref PN ${m.refPn} ${formatPilotDb(m.pilotStrength)}`;
+    const others = m.pilots.map((p) => `PN ${p.pilotPn} ${formatPilotDb(p.pilotStrength)}`);
+    return `PSMM | ${[ref, ...others].join(", ")}`;
+  }
+  if (event.handoffCompletion) {
+    const m = event.handoffCompletion;
+    return `Handoff Completion | HDM_SEQ=${m.lastHdmSeq} | active set PN ${m.pilotPns.join(", ")}`;
+  }
   if (event.rdschSummary) {
     return event.rdschSummary;
   }
@@ -472,6 +491,14 @@ export function formatTrafficSummary(event: TrafficEvent): string {
     }
     if (event.l3Summary) return event.l3Summary;
     return `${event.dataBurst.burstType === 3 ? "SMS" : `burst=${event.dataBurst.burstType}`} | ${event.dataBurst.payloadBytes}B`;
+  }
+  if (event.handoffDirection) {
+    const m = event.handoffDirection;
+    const pilots = m.pilots.map((p) => `PN ${p.pilotPn} W${p.codeChan}`).join(", ");
+    return `${handoffDirectionName(m.kind)} | HDM_SEQ=${m.hdmSeq} | ${pilots}`;
+  }
+  if (event.neighborListUpdate) {
+    return `Neighbor List Update | PN ${event.neighborListUpdate.neighborPns.join(", ")}`;
   }
   if (event.serviceRequest) {
     const sr = event.serviceRequest;
@@ -826,6 +853,94 @@ function AccessPowerMeasurementReportDetail({ message }: { message: AccessPowerM
   );
 }
 
+function AccessPilotStrengthMeasurementDetail({ message }: { message: AccessPilotStrengthMeasurement }) {
+  return (
+    <div className="space-y-1">
+      <FieldGrid>
+        <Field label="REF_PN" value={message.refPn} />
+        <Field label="PILOT_STRENGTH" value={<PilotStrength raw={message.pilotStrength} />} />
+        <Field label="KEEP" value={formatBool(message.keep)} />
+        <Field label="NUM_PILOTS" value={message.pilots.length} />
+      </FieldGrid>
+      {message.pilots.length > 0 && (
+        <DetailSection title="Reported pilots">
+          <FieldGrid>
+            {message.pilots.map((pilot, i) => (
+              <Field
+                key={i}
+                label={`PN ${pilot.pilotPn} (phase ${pilot.pilotPnPhase})${pilot.keep ? "" : " drop"}`}
+                value={<PilotStrength raw={pilot.pilotStrength} />}
+              />
+            ))}
+          </FieldGrid>
+        </DetailSection>
+      )}
+    </div>
+  );
+}
+
+function AccessHandoffCompletionDetail({ message }: { message: AccessHandoffCompletion }) {
+  return (
+    <FieldGrid>
+      <Field label="LAST_HDM_SEQ" value={message.lastHdmSeq} />
+      <Field label="NUM_PILOTS" value={message.pilotPns.length} />
+      {message.pilotPns.map((pn, i) => (
+        <Field key={i} label={`PILOT_PN[${i}]`} value={pn} />
+      ))}
+    </FieldGrid>
+  );
+}
+
+function handoffDirectionName(kind: HandoffDirectionKind): string {
+  return kind === HandoffDirectionKind.HANDOFF_DIRECTION_KIND_UNIVERSAL
+    ? "Universal Handoff Direction"
+    : "Extended Handoff Direction";
+}
+
+function TrafficHandoffDirectionDetail({ message }: { message: TrafficHandoffDirection }) {
+  return (
+    <div className="space-y-1">
+      <FieldGrid>
+        <Field label="USE_TIME" value={formatBool(message.actionTime != null)} />
+        <Field label="ACTION_TIME" value={message.actionTime ?? null} />
+        <Field label="HDM_SEQ" value={message.hdmSeq} />
+        <Field label="NUM_PILOTS" value={message.pilots.length} />
+        <Field
+          label="FPC_SUBCHAN_GAIN"
+          value={message.fpcSubchanGain != null ? `${message.fpcSubchanGain} (${(message.fpcSubchanGain * 0.25).toFixed(2)} dB)` : null}
+        />
+        <Field
+          label="REV_FCH_GATING_MODE"
+          value={message.revFchGatingMode != null ? formatBool(message.revFchGatingMode) : null}
+        />
+      </FieldGrid>
+      <DetailSection title="Active Set">
+        <FieldGrid>
+          {message.pilots.map((pilot, i) => (
+            <Field
+              key={i}
+              label={`PN ${pilot.pilotPn}`}
+              value={`W${pilot.codeChan}${pilot.pwrCombInd ? " (same power control bits)" : ""}`}
+            />
+          ))}
+        </FieldGrid>
+      </DetailSection>
+    </div>
+  );
+}
+
+function TrafficNeighborListUpdateDetail({ message }: { message: TrafficNeighborListUpdate }) {
+  return (
+    <FieldGrid>
+      <Field label="PILOT_INC" value={message.pilotInc} />
+      <Field label="NUM_NGHBR" value={message.neighborPns.length} />
+      {message.neighborPns.map((pn, i) => (
+        <Field key={i} label={`NGHBR_PN[${i}]`} value={pn} />
+      ))}
+    </FieldGrid>
+  );
+}
+
 function AccessServiceResponseDetail({ message }: { message: AccessServiceResponse }) {
   return (
     <FieldGrid>
@@ -1006,6 +1121,8 @@ export function AccessDetail({ event, verdict }: { event: AccessEvent; verdict?:
     event.serviceConnectCompletion ||
     event.serviceResponse ||
     event.powerMeasurementReport ||
+    event.pilotStrengthMeasurement ||
+    event.handoffCompletion ||
     event.authChallengeResponse;
   const kind = verdict ? verdictKind(verdict) : null;
   const raw = [
@@ -1076,6 +1193,12 @@ export function AccessDetail({ event, verdict }: { event: AccessEvent; verdict?:
           {event.serviceResponse && <AccessServiceResponseDetail message={event.serviceResponse} />}
           {event.powerMeasurementReport && (
             <AccessPowerMeasurementReportDetail message={event.powerMeasurementReport} />
+          )}
+          {event.pilotStrengthMeasurement && (
+            <AccessPilotStrengthMeasurementDetail message={event.pilotStrengthMeasurement} />
+          )}
+          {event.handoffCompletion && (
+            <AccessHandoffCompletionDetail message={event.handoffCompletion} />
           )}
           {event.authChallengeResponse && (
             <FieldGrid>
@@ -1226,6 +1349,10 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
         );
       })()}
       {event.serviceRequest && <TrafficServiceRequestDetail message={event.serviceRequest} />}
+      {event.handoffDirection && <TrafficHandoffDirectionDetail message={event.handoffDirection} />}
+      {event.neighborListUpdate && (
+        <TrafficNeighborListUpdateDetail message={event.neighborListUpdate} />
+      )}
       {event.serviceConnect && <TrafficServiceConnectDetail message={event.serviceConnect} />}
       {event.alertWithInfo && <AlertWithInfoDetail message={event.alertWithInfo} />}
       {event.voiceCallState && (

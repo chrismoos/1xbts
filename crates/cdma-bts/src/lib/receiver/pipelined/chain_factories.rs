@@ -62,6 +62,9 @@ pub struct ReverseTrafficSettings {
     pub rev_fch_gating_mode: bool,
     /// Maximum RAKE finger workers. A value of one processes inline.
     pub finger_pool_size: usize,
+    /// Acquire a call that is already in traffic, as a base station added in
+    /// soft handoff must. `None` acquires on the Traffic Channel preamble.
+    pub traffic_join: Option<pn_lc_correlator::TrafficJoinConfig>,
 }
 
 /// Settings for an HRPD Reverse Access Channel receiver.
@@ -396,7 +399,8 @@ pub fn reverse_traffic_chain(settings: ReverseTrafficSettings) -> Vec<PipelinePr
             .with_delay_tracking(true)
             // RC1 has no pilot, so this keeps the prompt centered as the
             // sample clocks drift apart.
-            .with_nonpilot_cfo_tracking(true),
+            .with_nonpilot_cfo_tracking(true)
+            .with_traffic_join(settings.traffic_join),
         LongCodeGenerator::new_traffic_channel(settings.esn)
             .with_privacy(settings.long_code_privacy.clone()),
         Box::new(move || {
@@ -449,7 +453,8 @@ pub fn reverse_traffic_chain_rc2(settings: ReverseTrafficSettings) -> Vec<Pipeli
             // Path delay steps by whole chips during a call, which a
             // quarter-chip early/late gate cannot see.
             .with_delay_tracking(true)
-            .with_nonpilot_cfo_tracking(false),
+            .with_nonpilot_cfo_tracking(false)
+            .with_traffic_join(settings.traffic_join),
         LongCodeGenerator::new_traffic_channel(settings.esn)
             .with_privacy(settings.long_code_privacy.clone()),
         Box::new(move || {
@@ -519,7 +524,8 @@ pub fn reverse_traffic_chain_rc3(settings: ReverseTrafficSettings) -> Vec<Pipeli
             .with_epl_pilot(settings.epl_pilot)
             .with_rc3_pilot_gating_mode(rev_fch_gating_mode)
             // Without slewing, clock drift moves the despreader off the pilot.
-            .with_epl_slew(settings.epl_pilot),
+            .with_epl_slew(settings.epl_pilot)
+            .with_traffic_join(settings.traffic_join),
         LongCodeGenerator::new_traffic_channel(settings.esn)
             .with_privacy(settings.long_code_privacy.clone()),
         Box::new(move || {

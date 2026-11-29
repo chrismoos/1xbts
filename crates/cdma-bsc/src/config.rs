@@ -104,6 +104,47 @@ pub struct TrafficAssignmentConfig {
     /// refresh. Default 50.
     #[serde(default = "default_mt_alert_refresh_s")]
     pub mt_alert_refresh_s: u64,
+    pub soft_handoff: SoftHandoffConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoftHandoffConfig {
+    /// Most cells one call uses at once, 1 to 6. 1 disables soft handoff.
+    pub max_active_set: u8,
+    /// How many 20 ms frames ahead of the current frame the BSC schedules each
+    /// forward frame of every call, 1 to 6. A frame is stamped at any point in
+    /// the current frame, so 2 is the least that still reaches a cell before
+    /// its transmit lookahead. Each cell of a call then sends it in the same
+    /// frame. Each frame of lead adds 20 ms of forward voice delay.
+    pub forward_lead_frames: u8,
+    /// Milliseconds to wait for a Handoff Completion Message before the
+    /// Handoff Direction Message is sent again.
+    pub completion_timeout_ms: u64,
+    /// Times a Handoff Direction Message is sent before the handoff is
+    /// abandoned.
+    pub max_direction_attempts: u8,
+    /// Milliseconds an added cell may go without a good reverse frame before
+    /// it is dropped from the call.
+    pub leg_acquire_timeout_ms: u64,
+}
+
+const DEFAULT_MAX_ACTIVE_SET: u8 = 2;
+const DEFAULT_FORWARD_LEAD_FRAMES: u8 = 2;
+const DEFAULT_COMPLETION_TIMEOUT_MS: u64 = 2_000;
+const DEFAULT_MAX_DIRECTION_ATTEMPTS: u8 = 3;
+const DEFAULT_LEG_ACQUIRE_TIMEOUT_MS: u64 = 3_000;
+
+impl Default for SoftHandoffConfig {
+    fn default() -> Self {
+        Self {
+            max_active_set: DEFAULT_MAX_ACTIVE_SET,
+            forward_lead_frames: DEFAULT_FORWARD_LEAD_FRAMES,
+            completion_timeout_ms: DEFAULT_COMPLETION_TIMEOUT_MS,
+            max_direction_attempts: DEFAULT_MAX_DIRECTION_ATTEMPTS,
+            leg_acquire_timeout_ms: DEFAULT_LEG_ACQUIRE_TIMEOUT_MS,
+        }
+    }
 }
 
 impl Default for TrafficAssignmentConfig {
@@ -125,6 +166,7 @@ impl Default for TrafficAssignmentConfig {
             rc12_rlgain_adj_db: default_rc12_rlgain_adj_db(),
             bypass_alert_answer: false,
             mt_alert_refresh_s: default_mt_alert_refresh_s(),
+            soft_handoff: SoftHandoffConfig::default(),
         }
     }
 }
@@ -337,6 +379,18 @@ pub struct BtsPeerConfig {
     /// The port is not used.
     #[serde(default = "default_bts_bearer_remote_addr")]
     pub bearer_remote_addr: SocketAddr,
+    /// Neighbor groups this cell belongs to. Each cell broadcasts every other
+    /// attached cell that shares a group with it. Defaults to one unnamed
+    /// group, so every cell is a neighbor of every other.
+    #[serde(default = "default_neighbor_groups")]
+    pub neighbor_groups: Vec<String>,
+    /// REG_ZONE the cell broadcasts. When omitted, the cell keeps the zone in
+    /// its own configuration.
+    pub reg_zone: Option<u16>,
+}
+
+fn default_neighbor_groups() -> Vec<String> {
+    vec![String::new()]
 }
 
 impl Default for BtsPeerConfig {
@@ -347,6 +401,8 @@ impl Default for BtsPeerConfig {
             abis_addr: default_bts_abis_addr(),
             bearer_bind_addr: default_bts_bearer_bind_addr(),
             bearer_remote_addr: default_bts_bearer_remote_addr(),
+            neighbor_groups: default_neighbor_groups(),
+            reg_zone: None,
         }
     }
 }
@@ -383,6 +439,10 @@ pub struct BscNodeConfig {
     /// The BTSs this BSC serves, one entry per cell.
     #[serde(default = "default_bts_peers")]
     pub bts_peers: Vec<BtsPeerConfig>,
+    /// TOTAL_ZONES every cell broadcasts. When omitted, each cell keeps its own.
+    pub total_zones: Option<u8>,
+    /// ZONE_TIMER every cell broadcasts. When omitted, each cell keeps its own.
+    pub zone_timer: Option<u8>,
     /// Address the A1 signaling listener accepts the MSC on. The MSC learns
     /// it from enrollment and dials in.
     #[serde(default = "default_a1_bind_addr")]
@@ -411,6 +471,11 @@ pub struct BscNodeConfig {
     pub a21: Option<crate::bsc::hrpd_coord::A21Config>,
     #[serde(default)]
     pub packet_a9: crate::a9_edge::PacketA9Config,
+    /// Seconds the cells' system time is ahead of UTC. Zero for cells on a
+    /// host-clock time source. Set to the leap seconds the cells broadcast
+    /// when they run on GPS time.
+    #[serde(default)]
+    pub system_time_leap_seconds: u8,
 }
 
 fn default_a21() -> Option<crate::bsc::hrpd_coord::A21Config> {
@@ -436,6 +501,8 @@ impl Default for BscNodeConfig {
             mobile_idle_timeout_s: default_mobile_idle_timeout_s(),
             abis_timers: BscAbisTimers::default(),
             bts_peers: default_bts_peers(),
+            total_zones: None,
+            zone_timer: None,
             a1_bind_addr: default_a1_bind_addr(),
             a1p: cdma_ios::transport::A1pConfig::default(),
             hlr_endpoint: default_hlr_endpoint(),
@@ -445,6 +512,7 @@ impl Default for BscNodeConfig {
             node_id: default_node_id(),
             a21: default_a21(),
             packet_a9: Default::default(),
+            system_time_leap_seconds: 0,
         }
     }
 }
@@ -456,7 +524,20 @@ fn default_mobile_idle_timeout_s() -> u64 {
 impl BscNodeConfig {
     /// Load and validate a `BscNodeConfig` from a JSON file.
     pub fn load_from_path(path: &Path) -> Result<Self, Error> {
-        let merged = cdma_common::config_load::load_json_with_local_override(path)?;
+        Self::load_from_path_with_profile(path, None)
+    }
+
+    /// Loads `path` and its local override, then the profile at
+    /// `profile_path` and its local override on top.
+    pub fn load_from_path_with_profile(
+        path: &Path,
+        profile_path: Option<&Path>,
+    ) -> Result<Self, Error> {
+        let mut merged = cdma_common::config_load::load_json_with_local_override(path)?;
+        if let Some(profile_path) = profile_path {
+            let profile = cdma_common::config_load::load_json_or_local_only(profile_path)?;
+            cdma_common::config_load::merge_json(&mut merged, profile);
+        }
         warn_on_removed_keys(&merged);
         let cfg: Self = serde_json::from_value(merged)?;
         cfg.validate()?;
@@ -467,6 +548,16 @@ impl BscNodeConfig {
     pub fn validate(&self) -> Result<(), Error> {
         validate_traffic_assignment(&self.traffic_assignment)?;
         validate_bts_peers(&self.bts_peers)?;
+        validate_zone_field(
+            "bsc.total_zones",
+            self.total_zones.map(u16::from),
+            ZONE_COUNT_MAX,
+        )?;
+        validate_zone_field(
+            "bsc.zone_timer",
+            self.zone_timer.map(u16::from),
+            ZONE_TIMER_MAX,
+        )?;
         Ok(())
     }
 }
@@ -505,8 +596,26 @@ fn warn_on_removed_keys(merged: &serde_json::Value) {
 
 /// Every peer needs its own OAM endpoint and bearer socket, so duplicates are
 /// rejected at load rather than at attach time.
+/// Field limits from C.S0005 3.7.2.3.2.1: REG_ZONE is 12 bits, TOTAL_ZONES
+/// and ZONE_TIMER are 3 bits.
+const REG_ZONE_MAX: u16 = 0xFFF;
+const ZONE_COUNT_MAX: u16 = 7;
+const ZONE_TIMER_MAX: u16 = 7;
+
+fn validate_zone_field(name: &str, value: Option<u16>, max: u16) -> Result<(), Error> {
+    match value {
+        Some(value) if value > max => Err(format!("{name} {value} is above {max}").into()),
+        _ => Ok(()),
+    }
+}
+
 fn validate_bts_peers(peers: &[BtsPeerConfig]) -> Result<(), Error> {
     for (index, peer) in peers.iter().enumerate() {
+        validate_zone_field(
+            &format!("bsc.bts_peers[{index}].reg_zone"),
+            peer.reg_zone,
+            REG_ZONE_MAX,
+        )?;
         if let Some(other) = peers[..index]
             .iter()
             .position(|earlier| earlier.oam_endpoint == peer.oam_endpoint)
@@ -590,6 +699,26 @@ impl ManagementConfig {
 }
 
 fn validate_traffic_assignment(cfg: &TrafficAssignmentConfig) -> Result<(), Error> {
+    const MAX_ACTIVE_SET: u8 = 6;
+    const MAX_FORWARD_LEAD_FRAMES: u8 = 6;
+    let handoff = &cfg.soft_handoff;
+    if !(1..=MAX_ACTIVE_SET).contains(&handoff.max_active_set) {
+        return Err(Error::from(format!(
+            "bsc.traffic_assignment.soft_handoff.max_active_set={} must be 1 to {MAX_ACTIVE_SET}",
+            handoff.max_active_set
+        )));
+    }
+    if !(1..=MAX_FORWARD_LEAD_FRAMES).contains(&handoff.forward_lead_frames) {
+        return Err(Error::from(format!(
+            "bsc.traffic_assignment.soft_handoff.forward_lead_frames={} must be 1 to {MAX_FORWARD_LEAD_FRAMES}",
+            handoff.forward_lead_frames
+        )));
+    }
+    if handoff.max_direction_attempts == 0 {
+        return Err(Error::from(
+            "bsc.traffic_assignment.soft_handoff.max_direction_attempts must be at least 1",
+        ));
+    }
     if cfg.enable_f_sch && Rc3FschProfile::from_rate_bps(cfg.f_sch_rate_bps).is_none() {
         return Err(format!(
             "bsc.traffic_assignment.f_sch_rate_bps={} is unsupported; F-SCH is supplemental-channel data, not the 9600 bps FCH data rate; supported RC3 F-SCH rates are 19200, 38400, 76800, and 153600",
@@ -778,6 +907,34 @@ mod tests {
         assert!(cfg.traffic_assignment.supported_for_rcs.contains(&2));
         assert!(cfg.traffic_assignment.supported_rev_rcs.contains(&2));
         validate_traffic_assignment(&cfg.traffic_assignment).expect("valid traffic policy");
+    }
+
+    #[test]
+    fn shipped_one_radio_profile_lists_three_cells() {
+        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let dir = std::env::temp_dir().join(format!("bsc-one-radio-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("one-radio")).expect("create config dir");
+        for file in ["bsc.json", "one-radio/bsc.json"] {
+            std::fs::copy(config_dir.join(file), dir.join(file)).expect("copy config");
+        }
+        let profile_path = cdma_common::config_load::resolve_profile_path(&dir, "bsc", "one-radio")
+            .expect("valid profile");
+        let cfg =
+            BscNodeConfig::load_from_path_with_profile(&dir.join("bsc.json"), Some(&profile_path))
+                .expect("load one-radio profile");
+        let ids: Vec<_> = cfg.bts_peers.iter().map(|peer| peer.id.clone()).collect();
+        assert_eq!(
+            ids,
+            [Some("cell-1"), Some("cell-2"), Some("cell-3")].map(|id| id.map(String::from))
+        );
+        let zones: Vec<_> = cfg.bts_peers.iter().map(|peer| peer.reg_zone).collect();
+        assert_eq!(zones, [Some(0), Some(1), Some(2)]);
+        assert_eq!(cfg.total_zones, Some(1));
+        assert!(
+            cfg.traffic_assignment.supported_for_rcs.contains(&2),
+            "base settings are kept"
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

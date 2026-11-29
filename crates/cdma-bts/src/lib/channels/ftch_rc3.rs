@@ -180,6 +180,13 @@ struct PreparedFrameRc3 {
     next_pcg: usize,
     frame_start_chip: u64,
     is_queued: bool,
+    fsn: Option<u8>,
+}
+
+impl super::frame_schedule::ScheduledFrame for PreparedFrameRc3 {
+    fn fsn(&self) -> Option<u8> {
+        self.fsn
+    }
 }
 
 struct TxState {
@@ -398,20 +405,34 @@ impl ForwardTrafficChannelRc3 {
 
     /// Queue a traffic frame for transmission.
     pub fn send_frame(&self, frame: TrafficFrameRc3) {
-        let prepared = {
+        self.send_frame_at(frame, None);
+    }
+
+    /// Queue a traffic frame for the frame `fsn` counts, or the next free
+    /// frame when `fsn` is `None`.
+    pub fn send_frame_at(&self, frame: TrafficFrameRc3, fsn: Option<u8>) {
+        let mut prepared = {
             let mut prep = self.prep.lock();
             Self::prepare_frame_static(&mut prep, &frame.data, frame.rate, true)
         };
+        prepared.fsn = fsn;
         self.frames.lock().push_back(prepared);
         *self.last_enqueue_at.lock() = Some(std::time::Instant::now());
     }
 
     /// Queue a signaling frame for transmission before any queued voice frames.
     pub fn send_signaling_bits(&self, bits: Vec<u8>) {
-        let prepared = {
+        self.send_signaling_bits_at(bits, None);
+    }
+
+    /// Queue a signaling frame for the frame `fsn` counts, or the next free
+    /// frame when `fsn` is `None`.
+    pub fn send_signaling_bits_at(&self, bits: Vec<u8>, fsn: Option<u8>) {
+        let mut prepared = {
             let mut prep = self.prep.lock();
             Self::prepare_frame_static(&mut prep, &bits, TrafficRate::Full, true)
         };
+        prepared.fsn = fsn;
         self.signaling_frames.lock().push_back(prepared);
         *self.last_enqueue_at.lock() = Some(std::time::Instant::now());
     }
@@ -452,6 +473,7 @@ impl ForwardTrafficChannelRc3 {
             next_pcg: 0,
             frame_start_chip: 0,
             is_queued,
+            fsn: None,
         }
     }
 
@@ -571,11 +593,8 @@ impl ForwardTrafficChannelRc3 {
         ((b3 << 3) | (b2 << 2) | (b1 << 1) | b0) * 2
     }
 
-    fn pop_next_frame(&self) -> Option<PreparedFrameRc3> {
-        self.signaling_frames
-            .lock()
-            .pop_front()
-            .or_else(|| self.frames.lock().pop_front())
+    fn pop_next_frame(&self, frame_start_chip: u64) -> Option<PreparedFrameRc3> {
+        super::frame_schedule::pop_due(&self.signaling_frames, &self.frames, frame_start_chip)
     }
 
     fn note_frame_source(&self, is_queued: bool, rate: TrafficRate, frame_start_chip: u64) {
@@ -662,13 +681,14 @@ impl ForwardTrafficChannelRc3 {
             next_pcg: 0,
             frame_start_chip: 0,
             is_queued: false,
+            fsn: None,
         }
     }
 
     fn emit_next_pcg(&self, config: &mut ConfigRc3, tx_state: &mut TxState) {
         if tx_state.prepared_frame.is_none() {
             let mut prepared = self
-                .pop_next_frame()
+                .pop_next_frame(config.lc_chip_cursor)
                 .unwrap_or_else(|| Self::build_null_frame(config));
             prepared.frame_start_chip = config.lc_chip_cursor;
             self.note_frame_source(prepared.is_queued, prepared.rate, prepared.frame_start_chip);

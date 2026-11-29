@@ -28,6 +28,7 @@ use crate::addressing::{format_ms_address, is_packet_data_so};
 use cdma_common::sch::Rc3FschProfile;
 
 use super::traffic_bearer::send_forward_fch_bits_with_bearer_client;
+use super::traffic_channel::PRIMARY_SERVICE_CON_REF;
 use super::{AccessCellId, Bsc, MsState, VOICE_TRAFFIC_CON_REF, VOICE_TRAFFIC_SR_ID, VoiceLegRole};
 
 const FSCH_ESCAM_START_DELAY_FRAMES: u64 = 12;
@@ -97,6 +98,19 @@ fn rlp_blob_for_service_option(service_option: u16) -> Option<Vec<u8>> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TrafficSignalingDetail {
+    pub(crate) order: Option<OrderMessage>,
+    pub(crate) service_connect: Option<ServiceConnectParams>,
+    pub(crate) service_request: Option<ServiceRequestParams>,
+    pub(crate) data_burst: Option<ForwardDataBurstMessage>,
+    pub(crate) alert_with_info: Option<AlertWithInformationMessage>,
+    pub(crate) handoff_direction:
+        Option<cdma_common::lac::handoff_messages::HandoffDirectionMessage>,
+    pub(crate) neighbor_list_update:
+        Option<cdma_common::lac::handoff_messages::NeighborListUpdateMessage>,
+}
+
 impl Bsc {
     fn traffic_service_connections(
         &self,
@@ -127,7 +141,7 @@ impl Bsc {
         let mut connections = Vec::new();
         let rlp_blob = rlp_blob_for_service_option(tc.service_option);
         connections.push(ServiceConnectConnectionRecord {
-            con_ref: 0,
+            con_ref: PRIMARY_SERVICE_CON_REF,
             service_option: tc.service_option,
             for_traffic: service_traffic_type(tc.service_option),
             rev_traffic: service_traffic_type(tc.service_option),
@@ -700,6 +714,36 @@ impl Bsc {
         data_burst: Option<ForwardDataBurstMessage>,
         alert_with_info: Option<AlertWithInformationMessage>,
     ) -> Result<u8, Error> {
+        self.send_traffic_signaling_with_detail(
+            cell,
+            walsh_code,
+            sdu,
+            msg_id,
+            ack_seq,
+            ack_req,
+            TrafficSignalingDetail {
+                order,
+                service_connect,
+                service_request,
+                data_burst,
+                alert_with_info,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Send a signaling L3 SDU on the forward traffic channel of every cell
+    /// the call is on. `detail` is the decoded message for the event stream.
+    pub(crate) fn send_traffic_signaling_with_detail(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+        sdu: cdma_common::bits::Bitstream,
+        msg_id: MessageId,
+        ack_seq: u8,
+        ack_req: bool,
+        detail: TrafficSignalingDetail,
+    ) -> Result<u8, Error> {
         let (addr, rc_label, tc_walsh, tc_for_rc, tc_so, tc_voice_label) = {
             let ms = self
                 .mobiles
@@ -742,7 +786,16 @@ impl Bsc {
             format_ms_address(&addr),
         );
 
+        let legs = self.forward_legs(cell, walsh_code);
+        let now_frame = super::soft_handoff::forward_frame_now();
+        let lead_frames = self.forward_lead_frames();
         for mux_frame in &mux_frames {
+            let fsn = self
+                .mobiles
+                .update_tc(cell, walsh_code, |_, tc| {
+                    tc.handoff.stamp_signaling(now_frame, lead_frames)
+                })
+                .ok_or("no traffic channel assigned")?;
             let frame_bits = mux_frame.bits();
             let frame_bytes: Vec<u8> = frame_bits
                 .chunks(8)
@@ -755,16 +808,31 @@ impl Bsc {
                     }
                 })
                 .collect();
-            send_forward_fch_bits_with_bearer_client(
-                self.client_for_cell(cell).as_ref(),
-                0,
-                tc_walsh,
-                tc_for_rc,
-                frame_bytes,
-                TrafficRate::Full,
-                ForwardBearerQueue::Signaling,
-            )?;
+            for (index, leg) in legs.iter().enumerate() {
+                let sent = send_forward_fch_bits_with_bearer_client(
+                    self.client_for_cell(leg.cell).as_ref(),
+                    0,
+                    leg.walsh_code,
+                    tc_for_rc,
+                    fsn,
+                    frame_bytes.clone(),
+                    TrafficRate::Full,
+                    ForwardBearerQueue::Signaling,
+                );
+                // Only the primary leg decides whether the send failed.
+                if index == 0 {
+                    sent?;
+                } else if let Err(error) = sent {
+                    log::debug!(
+                        "BSC: signaling frame not sent on soft handoff leg {:?} walsh={}: {}",
+                        leg.cell,
+                        leg.walsh_code,
+                        error
+                    );
+                }
+            }
         }
+        debug_assert_eq!(tc_walsh, walsh_code);
 
         let cell_params = self.params_for_cell(cell);
         let traffic_mcsb = MessageControlStatusBlock {
@@ -794,11 +862,7 @@ impl Bsc {
             &addr,
             &sdu,
             &sdu,
-            order,
-            service_connect,
-            service_request,
-            data_burst,
-            alert_with_info,
+            detail,
             tc_voice_label,
         );
 

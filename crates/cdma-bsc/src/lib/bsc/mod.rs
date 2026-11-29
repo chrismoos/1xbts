@@ -28,6 +28,7 @@ pub(crate) mod paging;
 pub(crate) mod runtime;
 #[allow(dead_code)]
 pub(crate) mod sms;
+pub(crate) mod soft_handoff;
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) mod test_utils;
 #[allow(dead_code)]
@@ -126,5 +127,7 @@ pub(crate) const TRAFFIC_MSG_SEQ_MASK: u8 = 0b111;
 // build_scheduled_message is now in cdma-bts/src/lib/bts/settings.rs
 // and re-exported via `cdma_bts::bts::build_scheduled_message`.
 
+#[cfg(test)]
+mod soft_handoff_tests;
 #[cfg(test)]
 mod tests;

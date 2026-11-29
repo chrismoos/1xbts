@@ -15,7 +15,7 @@ use crate::overhead::OverheadParameters;
 /// Where the broadcast `LTM_OFF` / `DAYLT` come from.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum TimezoneSource {
-    /// Use the values configured under `overhead.{ltm_off, daylt, lp_sec}`.
+    /// Use the values configured under `overhead.{ltm_off, daylt}`.
     #[default]
     Overhead,
     /// Resolve the host's IANA zone at sync-frame build time.
@@ -155,9 +155,9 @@ pub fn validate(cfg: &TimezoneConfig) -> Result<(), TimezoneError> {
 pub fn resolve(
     cfg: &TimezoneConfig,
     overhead: &OverheadParameters,
+    lp_sec: u8,
     now_utc: DateTime<Utc>,
 ) -> ResolvedTimezone {
-    let lp_sec = overhead.lp_sec;
     match &cfg.source {
         TimezoneSource::Overhead => ResolvedTimezone {
             ltm_off: overhead.ltm_off,
@@ -302,11 +302,12 @@ mod tests {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
     }
 
-    fn overhead_with(ltm_off: i8, daylt: u8, lp_sec: u8) -> OverheadParameters {
+    const LP_SEC: u8 = 18;
+
+    fn overhead_with(ltm_off: i8, daylt: u8) -> OverheadParameters {
         let mut o = OverheadParameters::default();
         o.ltm_off = ltm_off;
         o.daylt = daylt;
-        o.lp_sec = lp_sec;
         o
     }
 
@@ -315,10 +316,11 @@ mod tests {
         let cfg = TimezoneConfig {
             source: TimezoneSource::Overhead,
         };
-        let oh = overhead_with(-14, 0, 7);
+        let oh = overhead_with(-14, 0);
         let r = resolve(
             &cfg,
             &oh,
+            LP_SEC,
             Utc.with_ymd_and_hms(2026, 5, 7, 0, 0, 0).unwrap(),
         );
         assert_eq!(
@@ -326,7 +328,7 @@ mod tests {
             ResolvedTimezone {
                 ltm_off: -14,
                 daylt: 0,
-                lp_sec: 7,
+                lp_sec: LP_SEC,
                 local_time_offset_minutes: -420,
             }
         );
@@ -339,8 +341,8 @@ mod tests {
                 tz: "America/Los_Angeles".into(),
             },
         };
-        let oh = overhead_with(0, 0, 0);
-        let r = resolve(&cfg, &oh, at("2026-01-15T12:00:00Z"));
+        let oh = overhead_with(0, 0);
+        let r = resolve(&cfg, &oh, LP_SEC, at("2026-01-15T12:00:00Z"));
         // PST = UTC-8 = -16 half-hours, no DST.
         assert_eq!(r.ltm_off, -16);
         assert_eq!(r.daylt, 0);
@@ -354,8 +356,8 @@ mod tests {
                 tz: "America/Los_Angeles".into(),
             },
         };
-        let oh = overhead_with(0, 0, 0);
-        let r = resolve(&cfg, &oh, at("2026-07-15T12:00:00Z"));
+        let oh = overhead_with(0, 0);
+        let r = resolve(&cfg, &oh, LP_SEC, at("2026-07-15T12:00:00Z"));
         // PDT = UTC-7 = -14 half-hours, DST active.
         assert_eq!(r.ltm_off, -14);
         assert_eq!(r.daylt, 1);
@@ -371,12 +373,12 @@ mod tests {
                 tz: "Australia/Sydney".into(),
             },
         };
-        let oh = overhead_with(0, 0, 0);
-        let r_jan = resolve(&cfg, &oh, at("2026-01-15T12:00:00Z"));
+        let oh = overhead_with(0, 0);
+        let r_jan = resolve(&cfg, &oh, LP_SEC, at("2026-01-15T12:00:00Z"));
         assert_eq!(r_jan.ltm_off, 22);
         assert_eq!(r_jan.daylt, 1);
         assert_eq!(r_jan.local_time_offset_minutes, 660);
-        let r_jul = resolve(&cfg, &oh, at("2026-07-15T12:00:00Z"));
+        let r_jul = resolve(&cfg, &oh, LP_SEC, at("2026-07-15T12:00:00Z"));
         assert_eq!(r_jul.ltm_off, 20);
         assert_eq!(r_jul.daylt, 0);
         assert_eq!(r_jul.local_time_offset_minutes, 600);
@@ -413,7 +415,12 @@ mod tests {
                 tz: "Asia/Kathmandu".into(),
             },
         };
-        let r = resolve(&cfg, &overhead_with(0, 0, 18), at("2026-07-15T12:00:00Z"));
+        let r = resolve(
+            &cfg,
+            &overhead_with(0, 0),
+            LP_SEC,
+            at("2026-07-15T12:00:00Z"),
+        );
         assert_eq!(r.ltm_off, 12);
         assert_eq!(r.local_time_offset_minutes, 345);
     }
@@ -429,20 +436,18 @@ mod tests {
                 tz: "Not/AZone".into(),
             },
         };
-        let oh = overhead_with(-14, 1, 3);
-        let _ = resolve(&cfg, &oh, at("2026-05-07T12:00:00Z"));
+        let oh = overhead_with(-14, 1);
+        let _ = resolve(&cfg, &oh, LP_SEC, at("2026-05-07T12:00:00Z"));
     }
 
     #[test]
-    fn lp_sec_always_comes_from_overhead() {
-        // LP_SEC lives only on the static overhead config; the timezone
-        // section never overrides it.
+    fn lp_sec_is_the_value_passed_in() {
         let cfg = TimezoneConfig {
             source: TimezoneSource::Overhead,
         };
-        let oh = overhead_with(-14, 0, 18);
-        let r = resolve(&cfg, &oh, at("2026-05-07T12:00:00Z"));
-        assert_eq!(r.lp_sec, 18);
+        let oh = overhead_with(-14, 0);
+        let r = resolve(&cfg, &oh, LP_SEC, at("2026-05-07T12:00:00Z"));
+        assert_eq!(r.lp_sec, LP_SEC);
     }
 
     #[test]

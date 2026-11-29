@@ -1129,7 +1129,7 @@ impl Layer2Lac {
                 let has_deadline = pdu.message.mcsb.tx_deadline.is_some();
                 let requested_tx_time = pdu.message.mcsb.requested_tx_time;
                 let tx_deadline = pdu.message.mcsb.tx_deadline;
-                let enqueue_now = chrono::Utc::now();
+                let enqueue_now = time::system_time_now();
                 let req_chip = requested_tx_time.map(|ts| time::chips_since_epoch(ts, 1_228_800));
                 let deadline_chip = tx_deadline.map(|ts| time::chips_since_epoch(ts, 1_228_800));
                 let enqueue_now_chip = time::chips_since_epoch(enqueue_now, 1_228_800);

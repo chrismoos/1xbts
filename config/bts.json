@@ -50,7 +50,6 @@
     "parameter_reg": true,
     "p_rev": 6,
     "min_p_rev": 1,
-    "lp_sec": 18,
     "ltm_off": -14,
     "daylt": 0,
     "prat": 0
@@ -155,7 +154,7 @@
             "packet_zone_id": 0,
             "max_num_alt_so": 0,
             "reselect_included": false,
-            "pilot_report": false,
+            "pilot_report": true,
             "nghbr_set_entry_info": false,
             "nghbr_set_access_info": false,
             "broadcast_gps_asst": false,

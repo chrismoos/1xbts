@@ -15,7 +15,5 @@
   "rx_max_gain_reference_dbm": -65.0,
   "rx_power_adj": 0.0,
   "rx_sample_delay": 50,
-  "tx_sample_delay": -65,
-  "traffic_rx_continuity": true,
-  "rx_batch_pcgs": 2
+  "tx_sample_delay": -65
 }

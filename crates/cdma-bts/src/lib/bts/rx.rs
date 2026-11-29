@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::receiver::pipelined::pn_lc_correlator::MILLICHIPS_PER_CHIP;
 use cdma_abis::{
     bearer::{ChannelFamily, Direction, FrameContent, ReverseFchDcchFrame, TrafficFrame},
     udp_bearer::UdpBearerDatagram,
@@ -181,7 +182,10 @@ fn emit_reverse_primary_bearer(
     let frame = TrafficFrame::ReverseFchDcch(ReverseFchDcchFrame {
         channel_family: ChannelFamily::Fch,
         soft_handoff_leg: 0,
-        fsn: 0,
+        fsn: event
+            .absolute_chip_start
+            .map(crate::channels::frame_schedule::received_frame_sequence_number)
+            .unwrap_or(0),
         fqi: event
             .traffic_fqi_valid
             .unwrap_or(event.traffic_phy_valid.unwrap_or(true)),
@@ -426,9 +430,8 @@ struct HrpdTrafficRxThread {
     queue: RxQueueTracker,
 }
 
-const PCG_CHIPS: usize = 1536;
 const HRPD_SLOT_CHIPS: usize = 2048;
-const RX_TARGET_BATCH_MAX_CHIPS: usize = HRPD_SLOT_CHIPS;
+const RX_TARGET_BATCH_CHIPS: usize = HRPD_SLOT_CHIPS;
 const HRPD_TRAFFIC_MAX_INTERPOLATED_GAP_SLOTS: usize = 8;
 #[allow(dead_code)]
 const HRPD_TRAFFIC_FRAME_CHIPS: usize = HRPD_SLOT_CHIPS * 16;
@@ -436,20 +439,9 @@ const HRPD_TRAFFIC_FRAME_CHIPS: usize = HRPD_SLOT_CHIPS * 16;
 /// `rx_sample_delay` is calibrated at the single-carrier 4× chip rate.
 const RX_SAMPLE_DELAY_CALIBRATION_OVERSAMPLE: i64 = 4;
 
-fn rx_target_batch_samples(sample_rate_hz: usize, chip_rate_hz: usize, batch_pcgs: usize) -> usize {
+pub(crate) fn rx_target_batch_samples(sample_rate_hz: usize, chip_rate_hz: usize) -> usize {
     let oversample = (sample_rate_hz / chip_rate_hz.max(1)).max(1);
-    oversample.saturating_mul(PCG_CHIPS * batch_pcgs.max(1))
-}
-
-pub(crate) fn effective_rx_target_batch_samples(
-    sample_rate_hz: usize,
-    chip_rate_hz: usize,
-    batch_pcgs: usize,
-) -> usize {
-    let configured = rx_target_batch_samples(sample_rate_hz, chip_rate_hz, batch_pcgs);
-    let oversample = (sample_rate_hz / chip_rate_hz.max(1)).max(1);
-    let max_batch_samples = oversample.saturating_mul(RX_TARGET_BATCH_MAX_CHIPS);
-    configured.min(max_batch_samples.max(1))
+    oversample.saturating_mul(RX_TARGET_BATCH_CHIPS)
 }
 
 fn scaled_rx_sample_delay(rx_sample_delay: i64, rx_oversample: usize) -> i64 {
@@ -461,6 +453,25 @@ fn continuous_rx_absolute_sample_start(timestamp_start: u64, expected_start: Opt
     expected_start.unwrap_or(timestamp_start)
 }
 
+/// Half-width of the delay window a base station added in soft handoff
+/// searches. It covers the error of the delay estimate and this receive
+/// path's own latency.
+const JOIN_SEARCH_HALF_WINDOW_CHIPS: i32 = 32;
+
+fn join_search_window(
+    join: cdma_common::traffic::TrafficJoin,
+    oversample: usize,
+) -> crate::receiver::pipelined::pn_lc_correlator::TrafficJoinConfig {
+    let oversample = oversample as i32;
+    // The window edges are in samples, so the center is bound to keep them in range.
+    let largest_center = i32::MAX / oversample - JOIN_SEARCH_HALF_WINDOW_CHIPS;
+    let center = join.expected_delay_chips.min(largest_center as u32) as i32;
+    crate::receiver::pipelined::pn_lc_correlator::TrafficJoinConfig {
+        delay_min_samples: (center - JOIN_SEARCH_HALF_WINDOW_CHIPS) * oversample,
+        delay_max_samples: (center + JOIN_SEARCH_HALF_WINDOW_CHIPS) * oversample,
+    }
+}
+
 fn spawn_traffic_rx_thread(
     oversample: usize,
     walsh_code: u8,
@@ -469,8 +480,8 @@ fn spawn_traffic_rx_thread(
     preamble_num_pcgs: Option<usize>,
     assigned_rev_rc: u8,
     rev_fch_gating_mode: bool,
+    join: Option<cdma_common::traffic::TrafficJoin>,
     finger_pool_size: usize,
-    traffic_rx_continuity: bool,
     event_tx: Option<tokio_mpsc::UnboundedSender<AccessChannelEvent>>,
     reverse_bearer_tx: Option<mpsc::Sender<UdpBearerDatagram>>,
     traffic_channels: Option<TrafficChannelPool>,
@@ -490,6 +501,7 @@ fn spawn_traffic_rx_thread(
         epl_pilot: assigned_rev_rc >= 3,
         rev_fch_gating_mode,
         finger_pool_size,
+        traffic_join: join.map(|join| join_search_window(join, oversample)),
     };
     let (iq_tx, iq_rx) = mpsc::channel::<TrafficRxBlock>();
     let queue = queue_registry.register(
@@ -499,7 +511,6 @@ fn spawn_traffic_rx_thread(
     let worker_queue = queue.clone();
     let thread_shutdown = Arc::new(AtomicBool::new(false));
     let thread_shutdown_clone = thread_shutdown.clone();
-    let continuity_configured = traffic_rx_continuity;
 
     std::thread::Builder::new()
         .name(format!("traffic-rx-w{}", walsh_code))
@@ -521,7 +532,6 @@ fn spawn_traffic_rx_thread(
                 assigned_rev_rc >= 3,
                 assigned_rev_rc <= 1,
                 rev_fch_gating_mode,
-                continuity_configured,
                 thread_shutdown_clone,
                 traffic_ack_seq_tx,
                 worker_queue,
@@ -677,7 +687,7 @@ fn spawn_hrpd_traffic_rx_thread(
             let mut rake_total_us = 0u64;
             let mut rake_max_us = 0u64;
             let mut discontinuity_count = 0u64;
-            let mut continuity_state = TrafficContinuityState::new(true);
+            let mut continuity_state = TrafficContinuityState::default();
             continuity_state.enabled = true;
             while !shutdown.load(Ordering::Relaxed) {
                 // DRC only governs the next DRCLength slots, so avoid RX
@@ -1517,20 +1527,10 @@ struct TrafficContinuityBlock {
 
 #[derive(Debug, Default)]
 struct TrafficContinuityState {
-    configured: bool,
     enabled: bool,
     expected_absolute_sample_start: Option<u64>,
     last_tail_sample: Option<Complex32>,
     next_relative_sample_start: Option<usize>,
-}
-
-impl TrafficContinuityState {
-    fn new(configured: bool) -> Self {
-        Self {
-            configured,
-            ..Self::default()
-        }
-    }
 }
 
 fn reconcile_traffic_stream_continuity(
@@ -2040,22 +2040,14 @@ pub(super) fn run_rx_loop(
 ) -> Result<(), Error> {
     let mut runtime = open_rx_runtime(rx)?;
     start_hrpd_access_worker(&mut runtime, shutdown.clone());
-    let configured_batch_samples = rx_target_batch_samples(
-        runtime.config.sample_rate_hz,
-        runtime.config.chip_rate_hz,
-        runtime.config.rx_batch_pcgs,
-    );
     let hrpd_enabled = runtime.hrpd_rx_slice.is_some();
-    let target_batch_samples = effective_rx_target_batch_samples(
-        runtime.config.sample_rate_hz,
-        runtime.config.chip_rate_hz,
-        runtime.config.rx_batch_pcgs,
-    );
+    let target_batch_samples =
+        rx_target_batch_samples(runtime.config.sample_rate_hz, runtime.config.chip_rate_hz);
     let target_batch_ms =
         target_batch_samples as f64 * 1000.0 / runtime.config.sample_rate_hz.max(1) as f64;
     info!(
-        "rx: live SDR target_batch_samples={} target_batch_ms={:.3} configured_batch_samples={} hrpd_enabled={}",
-        target_batch_samples, target_batch_ms, configured_batch_samples, hrpd_enabled
+        "rx: live SDR target_batch_samples={} target_batch_ms={:.3} hrpd_enabled={}",
+        target_batch_samples, target_batch_ms, hrpd_enabled
     );
 
     // Drain samples while waiting for TX to publish its timing anchor.
@@ -2715,8 +2707,17 @@ fn process_rx_message(
                 _ => "RC1",
             };
             info!(
-                "rx: starting reverse traffic channel receiver walsh={} esn=0x{:08X} rc={}",
-                req.walsh_code, req.esn, rc_label,
+                "rx: starting reverse traffic channel receiver walsh={} esn=0x{:08X} rc={}{}",
+                req.walsh_code,
+                req.esn,
+                rc_label,
+                match req.join {
+                    Some(join) => format!(
+                        ", joining a call in traffic near {} chips",
+                        join.expected_delay_chips
+                    ),
+                    None => String::new(),
+                },
             );
             traffic_threads.push(spawn_traffic_rx_thread(
                 runtime.pipeline_oversample,
@@ -2726,8 +2727,8 @@ fn process_rx_message(
                 req.preamble_num_pcgs,
                 req.assigned_rev_rc,
                 req.rev_fch_gating_mode,
+                req.join,
                 runtime.config.global_finger_pool_size,
-                runtime.config.traffic_rx_continuity,
                 runtime.config.access_event_tx.clone(),
                 runtime.config.reverse_bearer_tx.clone(),
                 runtime.config.traffic_channels.clone(),
@@ -3946,16 +3947,12 @@ fn run_traffic_rx_thread(
     is_rc3: bool,
     is_rc1: bool,
     rev_fch_gating_mode: bool,
-    continuity_configured: bool,
     shutdown: Arc<AtomicBool>,
     traffic_ack_seq_tx: Option<tokio::sync::mpsc::Sender<(u8, u8)>>,
     queue: RxQueueTracker,
     long_code_privacy: Option<Arc<cdma_common::phy::long_code_privacy::LongCodePrivacy>>,
 ) {
-    info!(
-        "rx_traffic[w{}]: thread started traffic_rx_continuity={}",
-        walsh_code, continuity_configured
-    );
+    info!("rx_traffic[w{}]: thread started", walsh_code);
 
     let mut timing_interval_start = Instant::now();
     let mut timing_reads: usize = 0;
@@ -3982,7 +3979,7 @@ fn run_traffic_rx_thread(
     };
     let mut rc3_power_metric_buckets = Rc3PowerMetricBuckets::new(rev_fch_gating_mode);
     let mut rc3_pilot_availability = Rc3PilotAvailability::new(rev_fch_gating_mode);
-    let mut continuity_state = TrafficContinuityState::new(continuity_configured);
+    let mut continuity_state = TrafficContinuityState::default();
     let mut traffic_preamble_forwarded = false;
     let mut traffic_fer_gate = TrafficFerGate::new(is_rc3);
     let mut emit_outputs = |outputs: Vec<SampleBlock>,
@@ -4446,7 +4443,7 @@ fn run_traffic_rx_thread(
             break;
         }
 
-        if continuity_state.configured && !continuity_state.enabled && saw_traffic_activity {
+        if !continuity_state.enabled && saw_traffic_activity {
             continuity_state.enabled = true;
             continuity_state.expected_absolute_sample_start =
                 Some(absolute_sample_start.saturating_add(n as u64));
@@ -4838,6 +4835,7 @@ fn build_access_event(
     );
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: cdma_common::events::AccessSignal {
             eb_nt_db: blk
                 .tags
@@ -4851,6 +4849,10 @@ fn build_access_event(
                 .tags
                 .get("access_raw_ber_ppm")
                 .map(|v| *v as f32 / 10_000.0),
+            arrival_delay_chips: blk
+                .tags
+                .get("access_arrival_delay_millichips")
+                .map(|v| *v as f32 / MILLICHIPS_PER_CHIP as f32),
             ..Default::default()
         },
         event_id: next_access_event_id(),
@@ -5008,6 +5010,7 @@ fn build_traffic_event(
     );
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: next_access_event_id(),
         cell: None,
@@ -5136,6 +5139,7 @@ fn build_traffic_phy_status_event(
     });
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: next_access_event_id(),
         cell: None,
@@ -5264,6 +5268,7 @@ fn build_traffic_voice_event(
     });
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: next_access_event_id(),
         cell: None,
@@ -5360,6 +5365,7 @@ fn build_traffic_preamble_event(
     preamble_pcgs: i64,
 ) -> AccessChannelEvent {
     AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: next_access_event_id(),
         cell: None,
@@ -5470,6 +5476,7 @@ fn build_traffic_pcg_measurement_event(
         absolute_chip_start.map(|chip| processing_absolute_chip_end.saturating_sub(chip));
 
     Some(AccessChannelEvent {
+        pilot_report: None,
         access_signal: Default::default(),
         event_id: next_access_event_id(),
         cell: None,
@@ -6018,14 +6025,14 @@ mod tests {
     use super::rx_events::extract_access_rc_preferences;
     use super::{
         HRPD_SLOT_CHIPS, HRPD_TRAFFIC_FRAME_CHIPS, HRPD_TRAFFIC_MAX_INTERPOLATED_GAP_SLOTS,
-        HrpdTrafficMaskCandidate, PCG_CHIPS, Rc3PilotAvailability, RxCarrierSlice, RxQueueRegistry,
+        HrpdTrafficMaskCandidate, Rc3PilotAvailability, RxCarrierSlice, RxQueueRegistry,
         StageTiming, TrafficFerDecision, TrafficFerGate, build_access_event,
         build_hrpd_access_indication, build_traffic_event, build_traffic_voice_event,
         carrier_slice_anti_alias_taps, continuous_rx_absolute_sample_start,
-        effective_rx_target_batch_samples, extract_addressing_fields,
-        extract_imsi_from_class_fields, hrpd_reverse_traffic_pilot_metric_at_offset,
-        reconcile_traffic_stream_continuity, reconcile_traffic_stream_continuity_with_max_insert,
-        reverse_frame_content_from_rate_bps, run_sub_chain_timed, scaled_rx_sample_delay,
+        extract_addressing_fields, extract_imsi_from_class_fields,
+        hrpd_reverse_traffic_pilot_metric_at_offset, reconcile_traffic_stream_continuity,
+        reconcile_traffic_stream_continuity_with_max_insert, reverse_frame_content_from_rate_bps,
+        run_sub_chain_timed, rx_target_batch_samples, scaled_rx_sample_delay,
     };
 
     #[test]
@@ -6240,16 +6247,12 @@ mod tests {
     }
 
     #[test]
-    fn rx_batch_is_capped_to_2048_chips() {
+    fn rx_batch_is_one_hrpd_slot() {
         let sample_rate_hz = 4 * 1_228_800usize;
         let chip_rate_hz = 1_228_800usize;
         assert_eq!(
-            effective_rx_target_batch_samples(sample_rate_hz, chip_rate_hz, 2),
+            rx_target_batch_samples(sample_rate_hz, chip_rate_hz),
             4 * HRPD_SLOT_CHIPS
-        );
-        assert_eq!(
-            effective_rx_target_batch_samples(sample_rate_hz, chip_rate_hz, 1),
-            4 * PCG_CHIPS
         );
     }
 

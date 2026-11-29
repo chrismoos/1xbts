@@ -9,15 +9,12 @@ use std::path::{Path, PathBuf};
 
 use std::net::SocketAddr;
 
+use cdma_abis::control::typed::CellId;
 use cdma_common::error::Error;
 use cdma_common::{band_class::ChannelPlan, consts::SR1_CHIP_RATE_HZ};
 use serde::{Deserialize, Serialize};
 
 use super::{evdo, settings::BtsRuntimeSettings};
-
-fn default_rx_batch_pcgs() -> usize {
-    2
-}
 
 fn default_tx_gain_db() -> f64 {
     60.0
@@ -98,10 +95,6 @@ pub enum RadioConfig {
         rx_sample_delay: i64,
         #[serde(default)]
         tx_sample_delay: Option<i64>,
-        #[serde(default = "default_rx_batch_pcgs")]
-        rx_batch_pcgs: usize,
-        #[serde(default)]
-        traffic_rx_continuity: bool,
     },
     Uhd {
         device: String,
@@ -121,6 +114,10 @@ pub enum RadioConfig {
         clock_source: Option<String>,
         #[serde(default)]
         time_source: Option<String>,
+        /// The device's GPS hardware, `"gpsdo"` or `"pps"`. The radio then reports GPS
+        /// time, which `time.source` `auto` selects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gps: Option<sdr_hal::Gps>,
         #[serde(default)]
         rx_antenna: Option<String>,
         #[serde(default)]
@@ -140,10 +137,6 @@ pub enum RadioConfig {
         rx_sample_delay: i64,
         #[serde(default)]
         tx_sample_delay: Option<i64>,
-        #[serde(default = "default_rx_batch_pcgs")]
-        rx_batch_pcgs: usize,
-        #[serde(default)]
-        traffic_rx_continuity: bool,
     },
     Lime {
         device: String,
@@ -166,10 +159,6 @@ pub enum RadioConfig {
         rx_sample_delay: i64,
         #[serde(default)]
         tx_sample_delay: Option<i64>,
-        #[serde(default = "default_rx_batch_pcgs")]
-        rx_batch_pcgs: usize,
-        #[serde(default)]
-        traffic_rx_continuity: bool,
         #[serde(default)]
         oversample: Option<usize>,
         #[serde(default)]
@@ -211,10 +200,6 @@ pub enum RadioConfig {
         rx_sample_delay: i64,
         #[serde(default)]
         tx_sample_delay: Option<i64>,
-        #[serde(default = "default_rx_batch_pcgs")]
-        rx_batch_pcgs: usize,
-        #[serde(default)]
-        traffic_rx_continuity: bool,
         #[serde(default)]
         tx_lo_offset_hz: Option<i64>,
         #[serde(default)]
@@ -248,10 +233,6 @@ pub enum RadioConfig {
         rx_sample_delay: i64,
         #[serde(default)]
         tx_sample_delay: Option<i64>,
-        #[serde(default = "default_rx_batch_pcgs")]
-        rx_batch_pcgs: usize,
-        #[serde(default)]
-        traffic_rx_continuity: bool,
     },
 }
 
@@ -266,13 +247,7 @@ impl Default for RadioConfig {
 
 /// sdr-hal rejects unknown device fields, so a BTS-only radio field missing here fails
 /// `hardware_config` at startup.
-const BTS_ONLY_RADIO_FIELDS: [&str; 5] = [
-    "rx_batch_pcgs",
-    "traffic_rx_continuity",
-    "rx_power_adj",
-    "rx_sample_delay",
-    "tx_sample_delay",
-];
+const BTS_ONLY_RADIO_FIELDS: [&str; 3] = ["rx_power_adj", "rx_sample_delay", "tx_sample_delay"];
 
 impl RadioConfig {
     pub fn hardware_config(&self) -> Result<sdr_hal::config::RadioConfig, Error> {
@@ -399,46 +374,6 @@ impl RadioConfig {
                 estimate.is_finite().then_some(estimate as f32)
             }
             _ => None,
-        }
-    }
-
-    pub fn rx_batch_pcgs(&self) -> usize {
-        match self {
-            Self::Soapy { rx_batch_pcgs, .. }
-            | Self::Uhd { rx_batch_pcgs, .. }
-            | Self::Lime { rx_batch_pcgs, .. }
-            | Self::BladeRf { rx_batch_pcgs, .. }
-            | Self::Network { rx_batch_pcgs, .. } => *rx_batch_pcgs,
-            _ => default_rx_batch_pcgs(),
-        }
-    }
-
-    /// Whether the radio backend should keep the traffic-RX pipeline
-    /// continuous across PCG boundaries (vs gating between PCGs). False
-    /// for non-RX variants.
-    pub fn traffic_rx_continuity(&self) -> bool {
-        match self {
-            Self::Soapy {
-                traffic_rx_continuity,
-                ..
-            }
-            | Self::Uhd {
-                traffic_rx_continuity,
-                ..
-            }
-            | Self::Lime {
-                traffic_rx_continuity,
-                ..
-            }
-            | Self::BladeRf {
-                traffic_rx_continuity,
-                ..
-            }
-            | Self::Network {
-                traffic_rx_continuity,
-                ..
-            } => *traffic_rx_continuity,
-            _ => false,
         }
     }
 
@@ -767,8 +702,8 @@ pub struct BtsNodeConfig {
     /// Pilot PN offset (chips, in units of 64). Must be in `0..=511`.
     pub pilot_offset: usize,
     /// Sector this BTS operates, paired with `overhead.base_id` to form the
-    /// cell identity it enrolls under and stamps on the Abis Cell Identifier
-    /// IE. Required.
+    /// Abis Cell Identifier (A.S0003-A 7.5, 12-bit cell and 4-bit sector).
+    /// Required.
     pub sector: u8,
     /// Directory IQ captures requested over the operations plane are written
     /// to. Absent uses the built-in default.
@@ -785,9 +720,10 @@ pub struct BtsNodeConfig {
     /// Cell-level overhead parameters for the sync and paging channels.
     /// The BTS generates the overhead train locally from these values.
     pub overhead: super::settings::OverheadParameters,
-    /// Source for the broadcast `LTM_OFF` / `DAYLT` / `LP_SEC` fields.
+    /// Source for the broadcast `LTM_OFF` / `DAYLT` fields.
     /// When absent, the static overhead values are used (legacy behavior).
     pub timezone: cdma_common::timezone::TimezoneConfig,
+    pub time: super::time_source::TimeConfig,
     /// Abis bearer (UDP) addressing for traffic frames.
     pub bearer: BtsBearerConfig,
     /// Operations-plane listener for enrollment and management.
@@ -822,6 +758,7 @@ impl Default for BtsNodeConfig {
             abis: BtsAbisConfig::default(),
             overhead: super::settings::OverheadParameters::default(),
             timezone: cdma_common::timezone::TimezoneConfig::default(),
+            time: super::time_source::TimeConfig::default(),
             bearer: BtsBearerConfig::default(),
             paging_retry: BtsPagingRetryConfig::default(),
             events_endpoint: default_events_endpoint(),
@@ -844,6 +781,7 @@ struct BtsNodeConfigFile {
     pub abis: BtsAbisConfig,
     pub overhead: super::settings::OverheadParameters,
     pub timezone: cdma_common::timezone::TimezoneConfig,
+    pub time: super::time_source::TimeConfig,
     pub bearer: BtsBearerConfig,
     #[serde(default)]
     pub management: BtsManagementConfig,
@@ -870,6 +808,7 @@ impl Default for BtsNodeConfigFile {
             abis: BtsAbisConfig::default(),
             overhead: super::settings::OverheadParameters::default(),
             timezone: cdma_common::timezone::TimezoneConfig::default(),
+            time: super::time_source::TimeConfig::default(),
             bearer: BtsBearerConfig::default(),
             paging_retry: BtsPagingRetryConfig::default(),
             events_endpoint: default_events_endpoint(),
@@ -912,7 +851,7 @@ impl BtsNodeConfig {
     ) -> Result<Self, Error> {
         let mut merged = cdma_common::config_load::load_json_with_local_override(path)?;
         if let Some(profile_path) = profile_path {
-            let profile = cdma_common::config_load::load_json_with_local_override(profile_path)?;
+            let profile = cdma_common::config_load::load_json_or_local_only(profile_path)?;
             cdma_common::config_load::merge_json(&mut merged, profile);
         }
         let source: BtsNodeConfigFile = serde_json::from_value(merged)?;
@@ -942,6 +881,7 @@ impl BtsNodeConfig {
             abis: source.abis,
             overhead: source.overhead,
             timezone: source.timezone,
+            time: source.time,
             bearer: source.bearer,
             paging_retry: source.paging_retry,
             events_endpoint: source.events_endpoint,
@@ -982,8 +922,20 @@ impl BtsNodeConfig {
         if self.pilot_offset > 511 {
             return Err("bts.pilot_offset must be in 0..=511".into());
         }
-        if self.sector == 0 {
-            return Err("bts.sector is required and must be in 1..=255".into());
+        if self.sector == 0 || self.sector > CellId::MAX_SECTOR {
+            return Err(format!(
+                "bts.sector is required and must be in 1..={}",
+                CellId::MAX_SECTOR
+            )
+            .into());
+        }
+        if !CellId::CELL_RANGE.contains(&self.overhead.base_id) {
+            return Err(format!(
+                "bts.overhead.base_id must be in {}..={}",
+                CellId::CELL_RANGE.start(),
+                CellId::CELL_RANGE.end()
+            )
+            .into());
         }
         self.channel
             .validate()
@@ -1007,9 +959,20 @@ impl BtsNodeConfig {
 /// Load a standalone radio JSON file (without surrounding `BtsNodeConfig`
 /// fields). Used by the CLI to override the radio section without rewriting
 /// `bts.json`.
+const BTS_RADIO_FIELD: &str = "radio";
+
 pub fn load_radio_from_path(path: &Path) -> Result<RadioConfig, Error> {
-    let merged = cdma_common::config_load::load_json_with_local_override(path)?;
-    let radio: RadioConfig = serde_json::from_value(merged)?;
+    let merged = cdma_common::config_load::load_json_with_local_override(path)
+        .map_err(|error| format!("radio config {}: {error}", path.display()))?;
+    let nested = merged.get(BTS_RADIO_FIELD).is_some();
+    let radio: RadioConfig = serde_json::from_value(merged).map_err(|error| {
+        let hint = if nested {
+            ". A radio config file holds the radio settings at the top level, not under a `radio` field as bts.json does"
+        } else {
+            ""
+        };
+        format!("radio config {}: {error}{hint}", path.display())
+    })?;
     Ok(radio)
 }
 
@@ -1022,6 +985,27 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    #[test]
+    fn cell_identity_must_fit_the_abis_cell_identifier() {
+        let validate = |base_id: u16, sector: u8| {
+            let mut config = BtsNodeConfig {
+                sector,
+                ..BtsNodeConfig::default()
+            };
+            config.overhead.base_id = base_id;
+            config.validate().map_err(|e| e.to_string())
+        };
+        assert!(validate(4095, 15).is_ok());
+        assert!(validate(1, 0).unwrap_err().contains("bts.sector"));
+        assert!(validate(1, 16).unwrap_err().contains("bts.sector"));
+        assert!(validate(0, 1).unwrap_err().contains("bts.overhead.base_id"));
+        assert!(
+            validate(4096, 1)
+                .unwrap_err()
+                .contains("bts.overhead.base_id")
+        );
+    }
+
     fn temp_test_dir(name: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1033,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_radio_settings_translate_without_receiver_policy() {
+    fn legacy_radio_settings_translate_and_retired_keys_are_ignored() {
         let radio: RadioConfig = serde_json::from_value(serde_json::json!({
             "kind": "network",
             "addr": "127.0.0.1:50710",
@@ -1051,12 +1035,14 @@ mod tests {
             cdma_common::radio::tx_delay_samples_to_ns(-70)
         );
         assert_eq!(hardware["tick_rate"], 39_321_600);
-        for key in BTS_ONLY_RADIO_FIELDS {
+        for key in BTS_ONLY_RADIO_FIELDS
+            .iter()
+            .chain(&["rx_batch_pcgs", "traffic_rx_continuity"])
+        {
             assert!(hardware.get(key).is_none());
         }
         assert_eq!(radio.tx_sample_delay(), Some(-70));
         assert_eq!(radio.rx_sample_delay(), 17);
-        assert!(radio.traffic_rx_continuity());
     }
 
     #[test]
@@ -1180,6 +1166,39 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_can_exist_only_as_a_local_override() {
+        let dir = temp_test_dir("profile-local-only");
+        let config_path = dir.join("bts.json");
+        fs::write(
+            &config_path,
+            r#"{ "sector": 1, "pilot_offset": 1, "evdo": { "enabled": false } }"#,
+        )
+        .expect("write base config");
+        fs::write(
+            dir.join("bts.cell2.local.json"),
+            r#"{ "pilot_offset": 12 }"#,
+        )
+        .expect("write profile local config");
+
+        let config = BtsNodeConfig::load_from_path_with_overrides(
+            &config_path,
+            Some(&dir.join("bts.cell2.json")),
+            None,
+        )
+        .expect("load a profile that exists only as a local override");
+        assert_eq!(config.pilot_offset, 12);
+
+        let error = BtsNodeConfig::load_from_path_with_overrides(
+            &config_path,
+            Some(&dir.join("bts.missing.json")),
+            None,
+        )
+        .expect_err("a profile with neither file is an error");
+        assert!(error.to_string().contains("bts.missing.json"), "{error}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn loads_shipped_sprint_profile() {
         let dir = temp_test_dir("shipped-sprint-profile");
         let config_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
@@ -1198,6 +1217,64 @@ mod tests {
         assert_eq!(config.overhead.sid, 4107);
         assert!(config.evdo.enabled);
         assert_eq!(config.evdo.channel, Some(75));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn shipped_one_radio_cells_share_a_radio_and_channel() {
+        let dir = temp_test_dir("shipped-one-radio-profiles");
+        let config_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let config_path = dir.join("bts.json");
+        fs::copy(config_dir.join("bts.json"), &config_path).expect("copy base config");
+        let base = BtsNodeConfig::load_from_path(&config_path).expect("load base config");
+
+        let cells: Vec<BtsNodeConfig> = (1..=3)
+            .map(|cell| {
+                let name = format!("bts.cell{cell}.json");
+                let profile_path = dir.join(&name);
+                fs::copy(config_dir.join("one-radio").join(&name), &profile_path)
+                    .expect("copy one-radio profile");
+                BtsNodeConfig::load_from_path_with_overrides(
+                    &config_path,
+                    Some(&profile_path),
+                    None,
+                )
+                .expect("load one-radio profile")
+            })
+            .collect();
+
+        for cell in &cells {
+            assert_eq!(cell.channel, base.channel);
+            assert_eq!(
+                cell.time.source,
+                super::super::time_source::TimeSourceSetting::Radio
+            );
+            assert!(matches!(cell.radio, RadioConfig::Network { .. }));
+            assert!(!cell.evdo.enabled);
+            assert_eq!(cell.runtime.chip_rate_hz, base.runtime.chip_rate_hz);
+        }
+        let backoffs: Vec<f32> = cells
+            .iter()
+            .map(|cell| cell.runtime.tx_digital_backoff)
+            .collect();
+        assert_eq!(backoffs, [0.15, 0.15, 0.1]);
+        let distinct = |values: Vec<String>| {
+            let count = values.len();
+            let unique: std::collections::BTreeSet<_> = values.into_iter().collect();
+            unique.len() == count
+        };
+        assert!(distinct(
+            cells.iter().map(|c| c.pilot_offset.to_string()).collect()
+        ));
+        assert!(distinct(
+            cells.iter().map(|c| c.abis.bind_addr.to_string()).collect()
+        ));
+        assert!(distinct(
+            cells
+                .iter()
+                .map(|c| c.management.bind_addr.to_string())
+                .collect()
+        ));
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1706,5 +1783,31 @@ mod tests {
             serde_json::from_str(r#"{ "abis": { "bind_addr": "127.0.0.1:5604" } }"#)
                 .expect("deserialize bts config");
         assert_eq!(cfg.abis.bind_addr, "127.0.0.1:5604".parse().unwrap());
+    }
+
+    #[test]
+    fn a_radio_config_file_can_ask_for_gps() {
+        let dir = temp_test_dir("radio-gps-time");
+        let path = dir.join("radio.json");
+        fs::write(
+            &path,
+            r#"{"kind":"uhd","device":"type=b200","channel":0,"antenna":"TX/RX","gps":"pps"}"#,
+        )
+        .expect("write radio config");
+        let radio = load_radio_from_path(&path).expect("radio config loads");
+        let hardware = radio.hardware_config().expect("hardware config");
+        assert!(matches!(
+            hardware.device,
+            sdr_hal::config::DeviceConfig::Uhd {
+                gps: Some(sdr_hal::Gps::Pps),
+                ..
+            }
+        ));
+
+        fs::write(&path, r#"{"radio":{"kind":"uhd"}}"#).expect("write nested config");
+        let error = load_radio_from_path(&path).expect_err("nested config is refused");
+        let message = error.to_string();
+        assert!(message.contains("radio.json"), "{message}");
+        assert!(message.contains("top level"), "{message}");
     }
 }

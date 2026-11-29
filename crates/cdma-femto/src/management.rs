@@ -735,6 +735,13 @@ impl BtsManagementService for FemtoBtsManagementService {
         unsupported("access measurements")
     }
 
+    async fn set_tx_digital_backoff(
+        &self,
+        _: Request<bts_management::SetTxDigitalBackoffRequest>,
+    ) -> Result<Response<bts_management::SetTxDigitalBackoffResponse>, Status> {
+        unsupported("TX digital backoff")
+    }
+
     async fn set_reverse_power_control_override(
         &self,
         _: Request<bsc::SetTrafficChannelPowerOverrideRequest>,

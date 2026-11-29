@@ -29,7 +29,7 @@ network-backend = ["sdr-hal/network-backend"]
 rand = "0.8"
 sdr-hal = { workspace = true, features = ["dsp", "config", "file"] }
 num = "0.4"
-uhd = { package = "sdr-hal-uhd", version = "0.1", optional = true }
+uhd = { package = "sdr-hal-uhd", version = "0.2", optional = true }
 limesuite = { package = "sdr-hal-limesuite", version = "0.1", optional = true }
 bladerf = { package = "sdr-hal-bladerf", version = "0.1", optional = true }
 soapysdr = { version = "0.5", optional = true }

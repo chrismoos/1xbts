@@ -1704,6 +1704,7 @@ mod reverse_power_control_tests {
             epl_pilot: true,
             rev_fch_gating_mode: false,
             finger_pool_size: 1,
+            traffic_join: None,
         });
 
         let mut receiver = PipelinedReceiver::new(iq_samples.into_iter())

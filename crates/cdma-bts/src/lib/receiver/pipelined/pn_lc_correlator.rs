@@ -32,9 +32,10 @@
 mod config;
 mod finger;
 mod interpolation;
+mod join;
 
 use config::DEFAULT_REPLAY_PREAMBLE_SYMBOLS;
-pub use config::PnLcConfig;
+pub use config::{PnLcConfig, TrafficJoinConfig};
 pub use finger::PnLcFinger;
 
 use std::collections::VecDeque;
@@ -66,6 +67,7 @@ const ACCESS_PN_CHIPS_PER_SYMBOL: usize = RC1_PN_CHIPS_PER_WALSH_CHIP * RC1_WALS
 // Strongest Walsh code energy over the mean of the other 63. Noise alone
 // exceeds 10 in about 0.3% of symbols.
 const BURST_SYMBOL_PEAK_RATIO_MIN: f32 = 10.0;
+pub(crate) const MILLICHIPS_PER_CHIP: i64 = 1000;
 const BURST_START_QUIET_SYMBOLS: usize = 4;
 const BURST_START_GUARD_SYMBOLS: usize = 2;
 
@@ -161,6 +163,18 @@ pub struct PnLcCorrelator {
     reacquire_signal_lost_chips: u64,
     reacquire_crc_miss_count: u64,
     reacquire_idle_chips: u64,
+
+    /// Symbol counts of the in-traffic scan, for 64-ary Walsh channels.
+    join_scan: Option<join::JoinScan>,
+}
+
+struct VerifyGeometry {
+    /// Sub-chip part of the delay, in samples.
+    verify_delay: i32,
+    /// Transmit chip of the first despread chip.
+    expected_chip: usize,
+    /// PN reference phase of the first despread chip.
+    base_phase: usize,
 }
 
 impl PnLcCorrelator {
@@ -253,6 +267,12 @@ impl PnLcCorrelator {
             vec![vec![Complex32::new(0.0, 0.0); window_len]; search_cfo_hypotheses.len()];
         let search_lc_signs_capacity = cfg.coherent_chips + 2 * cfg.lc_half_span as usize + 2;
 
+        // HPSK channels have a continuous pilot, which the coherent search
+        // already finds in traffic.
+        let join_scan = cfg
+            .traffic_join
+            .filter(|_| cfg.lc_decimation < 2)
+            .map(|join| join::JoinScan::new(join, os));
         Self {
             cfg,
             pn_fft_seq,
@@ -293,6 +313,7 @@ impl PnLcCorrelator {
             reacquire_signal_lost_chips: DEFAULT_REACQUIRE_SIGNAL_LOST_CHIPS,
             reacquire_crc_miss_count: DEFAULT_REACQUIRE_CRC_MISS_COUNT,
             reacquire_idle_chips: DEFAULT_REACQUIRE_IDLE_CHIPS,
+            join_scan,
         }
     }
 
@@ -421,6 +442,31 @@ impl PnLcCorrelator {
         // window instead of waiting for the previous cadence to come around.
         self.window_counter = 1;
         *buffer_leftover = 0;
+    }
+
+    fn verify_geometry(&self, aligned_delay: i32, window_offset: usize) -> VerifyGeometry {
+        let os_i = self.cfg.oversample as i32;
+        let shift_chips = -aligned_delay.div_euclid(os_i);
+        let verify_delay = aligned_delay + shift_chips * os_i;
+        // abs_chip_at removes only the filter delay, so the propagation delay
+        // comes off here to reach the transmit chip.
+        let verify_sample_offset = window_offset + verify_delay.max(0) as usize;
+        let expected_chip = {
+            let abs = self.absolute_origin_sample.unwrap_or(0) as i64;
+            let s = verify_sample_offset as i64;
+            let cfd = self.cfg.composite_filter_delay as i64;
+            let delay = aligned_delay as i64;
+            ((abs + s - cfd - delay) / self.cfg.oversample as i64).max(0) as usize
+        };
+        let shift_samples = verify_delay - aligned_delay;
+        let base_phase = (self.base_phase(window_offset)
+            + modulo(shift_samples, self.phase_period as i32) as usize)
+            % self.phase_period;
+        VerifyGeometry {
+            verify_delay,
+            expected_chip,
+            base_phase,
+        }
     }
 
     /// Sub-sample center within each oversample period.
@@ -1173,6 +1219,11 @@ impl PnLcCorrelator {
     }
 
     fn upsert_candidate(&mut self, delay_samples: i32, lc_phase_hint: i32, snr: f32) {
+        if let Some(join) = self.cfg.traffic_join
+            && !(join.delay_min_samples..=join.delay_max_samples).contains(&delay_samples)
+        {
+            return;
+        }
         let match_radius = self
             .cfg
             .peak_suppress_samples
@@ -1236,6 +1287,33 @@ impl PnLcCorrelator {
             pn_reference_kind: None,
             timing_mu_samples: 0.0,
             timing_score: f32::MIN,
+            join: false,
+        });
+    }
+
+    /// Admits the delay the in-traffic scan settled on, replacing whatever
+    /// was pending.
+    fn admit_join_candidate(&mut self, detection: join::JoinDetection) {
+        let id = self.next_finger_id;
+        self.next_finger_id += 1;
+        debug!(
+            "PnLcCorrelator: in-traffic scan admits delay={} symbol_hits={} runner_up_hits={}",
+            detection.delay_samples, detection.hits, detection.runner_up_hits
+        );
+        self.pending_candidates.clear();
+        self.pending_candidates.push(PendingCandidate {
+            id,
+            delay_samples: detection.delay_samples,
+            lc_phase_hint: 0,
+            snr: detection.hits as f32 / detection.runner_up_hits.max(1) as f32,
+            preamble_hits: 0,
+            attempts: 0,
+            first_verified_tx_chip: None,
+            first_verified_sample_offset: None,
+            pn_reference_kind: None,
+            timing_mu_samples: 0.0,
+            timing_score: f32::MIN,
+            join: true,
         });
     }
 
@@ -1246,7 +1324,6 @@ impl PnLcCorrelator {
         block_sample_offset: usize,
     ) -> Vec<(PnLcFinger, Vec<PipelineProcessorShared>)> {
         let os_i = self.cfg.oversample as i32;
-        let base_phase = self.base_phase(window_offset);
         let mut detections = Vec::new();
         let mut keep = Vec::new();
         let pending = std::mem::take(&mut self.pending_candidates);
@@ -1266,24 +1343,11 @@ impl PnLcCorrelator {
                 keep.push(cand);
                 continue;
             }
-            let shift_chips = -aligned_delay.div_euclid(os_i);
-            let verify_delay = aligned_delay + shift_chips * os_i;
-            // The signal is delayed by aligned_delay samples relative to the
-            // PN epoch.  abs_chip_at only subtracts composite_filter_delay, so
-            // we must also subtract the signal propagation delay to recover
-            // the true TX chip at the verification point.
-            let verify_sample_offset = window_offset + verify_delay.max(0) as usize;
-            let expected_chip = {
-                let abs = self.absolute_origin_sample.unwrap_or(0) as i64;
-                let s = verify_sample_offset as i64;
-                let cfd = self.cfg.composite_filter_delay as i64;
-                let delay = aligned_delay as i64;
-                ((abs + s - cfd - delay) / self.cfg.oversample as i64).max(0) as usize
-            };
-            let shift_samples = verify_delay - aligned_delay;
-            let verify_base_phase = (base_phase
-                + modulo(shift_samples, self.phase_period as i32) as usize)
-                % self.phase_period;
+            let VerifyGeometry {
+                verify_delay,
+                expected_chip,
+                base_phase: verify_base_phase,
+            } = self.verify_geometry(aligned_delay, window_offset);
             let verify_center_offset = modulo(verify_delay, os_i) as usize;
             let lc_dec = self.cfg.lc_decimation.max(1);
             let hpsk_verify = lc_dec >= 2;
@@ -1316,9 +1380,30 @@ impl PnLcCorrelator {
                 ));
             }
 
+            if cand.join && !hpsk_verify {
+                // The scan chose this delay from Walsh symbols, which the
+                // coherent preamble metrics below cannot score.
+                let (kind, score) = self
+                    .verification_references(None)
+                    .into_iter()
+                    .map(|(kind, pn_reference)| {
+                        let despread = self.pn_despread_with_reference(
+                            pn_reference,
+                            window,
+                            verify_delay,
+                            verify_base_phase,
+                            self.cfg.coherent_chips,
+                        );
+                        (kind, self.walsh_symbol_score(&despread, expected_chip))
+                    })
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .expect("at least one PN reference");
+                best_result = Some((kind, 0, f32::INFINITY, score, score, 0.0, true, 0.0));
+            }
+
             let plain_timing_offsets = [0.0f32];
             let fractional_timing_offsets = self.fractional_timing_offsets();
-            for (pn_reference_kind, pn_reference) in if hpsk_verify {
+            for (pn_reference_kind, pn_reference) in if hpsk_verify || cand.join {
                 vec![] // skip two-stage approach for HPSK
             } else {
                 self.verification_references(cand.pn_reference_kind)
@@ -1426,7 +1511,11 @@ impl PnLcCorrelator {
             };
 
             if valid {
-                cand.preamble_hits += 1;
+                cand.preamble_hits += if cand.join {
+                    self.cfg.preamble_hits_required
+                } else {
+                    1
+                };
                 let tx_chip = (expected_chip as i64 + best_phase as i64).max(0) as usize;
                 cand.first_verified_tx_chip.get_or_insert(tx_chip);
                 if nc_coh_norm >= cand.timing_score {
@@ -1690,6 +1779,12 @@ impl PnLcCorrelator {
                         self.cfg.lc_period_initial_state,
                         self.cfg.hpsk_signal_conjugated,
                         self.cfg.gardner_timing,
+                    );
+                    // The transmit chip comes from the long code, so the
+                    // arrival delay is the PN delay less the long code phase.
+                    finger.set_arrival_delay_millichips(
+                        i64::from(aligned_delay) * MILLICHIPS_PER_CHIP / os as i64
+                            - i64::from(best_phase) * MILLICHIPS_PER_CHIP,
                     );
                     finger.set_nonpilot_cfo_tracking(self.cfg.nonpilot_cfo_tracking);
                     finger.set_delay_tracking_enabled(self.cfg.delay_tracking);
@@ -2285,7 +2380,24 @@ impl Correlator for PnLcCorrelator {
             // skip the expensive FFT search once a hard-validated finger exists.
             // The search resumes automatically if the finger is pruned.
             let search_suppressed = self.search_suppressed();
-            if self.window_counter % self.cfg.search_interval_windows == 0
+            if self.join_scan.is_some() {
+                // One trial finger at a time: a second scan result while the
+                // first is still proving itself would duplicate it.
+                if self.window_counter % join::SCAN_INTERVAL_WINDOWS == 0
+                    && !search_suppressed
+                    && self.active_fingers.is_empty()
+                {
+                    if let Some(detection) = self.run_join_scan(start..consumed, window_offset) {
+                        let window = self.buffer[start..consumed].to_vec();
+                        self.admit_join_candidate(detection);
+                        detections.extend(self.verify_candidates(
+                            &window,
+                            window_offset,
+                            block_sample_offset,
+                        ));
+                    }
+                }
+            } else if self.window_counter % self.cfg.search_interval_windows == 0
                 && self.window_counter > 0
                 && !search_suppressed
             {
@@ -3252,6 +3364,7 @@ mod tests {
             pn_reference_kind: None,
             timing_mu_samples: 0.0,
             timing_score: f32::MIN,
+            join: false,
         });
         correlator.active_fingers.push(ActiveFingerState {
             id: 9,
@@ -3361,6 +3474,7 @@ mod tests {
             pn_reference_kind: None,
             timing_mu_samples: 0.0,
             timing_score: f32::MIN,
+            join: false,
         });
         correlator.active_fingers.push(ActiveFingerState {
             id: 9,

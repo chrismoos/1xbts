@@ -128,6 +128,26 @@ pub struct IqCaptureControlResult {
     pub message: String,
 }
 
+/// Live `tx_digital_backoff`, a linear amplitude factor where 1.0 is digital
+/// full scale. The TX thread reads it once per block, so a writer never
+/// blocks TX.
+#[derive(Debug, Clone)]
+pub struct TxDigitalBackoff(Arc<AtomicU32>);
+
+impl TxDigitalBackoff {
+    pub fn new(backoff: f32) -> Self {
+        Self(Arc::new(AtomicU32::new(backoff.to_bits())))
+    }
+
+    pub fn set(&self, backoff: f32) {
+        self.0.store(backoff.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// Commands the BSC can send to the BTS.
 pub enum BtsCommand {
     GetCaptureStatus {
@@ -627,6 +647,8 @@ pub struct BtsHandle {
     pub traffic_rx_removals: TrafficRxRemovals,
     /// Shared access-channel signal quality store, written by BTS RX.
     pub rx_measurements: super::settings::RxMeasurementStore,
+    pub air_clock: super::time_source::AirClock,
+    pub tx_digital_backoff: TxDigitalBackoff,
 }
 
 impl BtsHandle {
@@ -1067,10 +1089,13 @@ pub(crate) struct BtsHandleSenders {
     pub rx_measurements: super::settings::RxMeasurementStore,
     /// Shared H-ARQ bus (same Arc the handle's forward-traffic preparer holds).
     pub hrpd_harq_bus: Arc<HarqBus>,
+    pub air_clock: super::time_source::AirClock,
+    pub tx_digital_backoff: TxDigitalBackoff,
 }
 
 /// Create a matched pair of (senders for BTS internals, handle for BSC).
 pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSenders, BtsHandle) {
+    let air_clock = super::time_source::AirClock::new(config.chip_rate_hz as u64);
     let (tx_metrics_tx, tx_metrics_rx) = watch::channel(TxMetrics::default());
     let (rx_metrics_tx, rx_metrics_rx) = watch::channel(RxMetrics::default());
     let (access_tx, access_rx) = mpsc::unbounded_channel();
@@ -1100,6 +1125,7 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         config.downlink.sync.walsh_code as u8,
     );
 
+    let tx_digital_backoff = TxDigitalBackoff::new(config.tx_digital_backoff);
     let senders = BtsHandleSenders {
         tx_metrics: tx_metrics_tx,
         rx_metrics: rx_metrics_tx,
@@ -1118,6 +1144,8 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         power_control: power_control.clone(),
         rx_measurements: rx_measurements.clone(),
         hrpd_harq_bus: hrpd_harq_bus.clone(),
+        air_clock: air_clock.clone(),
+        tx_digital_backoff: tx_digital_backoff.clone(),
     };
 
     let handle = BtsHandle {
@@ -1142,6 +1170,8 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         hrpd_traffic_rx_queue,
         traffic_rx_removals,
         rx_measurements,
+        air_clock,
+        tx_digital_backoff,
     };
 
     (senders, handle)
@@ -1154,6 +1184,14 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::{ChannelRegistry, TrafficChannelPool, WalshAllocator, deallocate_sch};
+
+    #[test]
+    fn tx_digital_backoff_is_shared_by_clones() {
+        let backoff = super::TxDigitalBackoff::new(0.3);
+        assert_eq!(backoff.get(), 0.3);
+        backoff.clone().set(0.1);
+        assert_eq!(backoff.get(), 0.1);
+    }
 
     #[test]
     fn walsh_allocator_starts_traffic_pool_at_ten() {

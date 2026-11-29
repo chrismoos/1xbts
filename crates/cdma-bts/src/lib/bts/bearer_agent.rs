@@ -112,6 +112,7 @@ pub fn deliver_forward_frame(
     match frame {
         TrafficFrame::ForwardFchDcch(payload) => {
             let info_len = payload.forward_link_information.len();
+            let fsn = Some(payload.fsn);
             match &channel {
                 TrafficChannelWrapper::Rc1(ch) => {
                     let rate = decode_frame_content_rate(payload.frame_content)?;
@@ -121,7 +122,7 @@ pub fn deliver_forward_frame(
                             TrafficRate::Full.info_bits(),
                         );
                         controller.observe_forward_privacy(walsh_code, &bits);
-                        ch.channel.send_signaling_bits(bits);
+                        ch.channel.send_signaling_bits_at(bits, fsn);
                         log::trace!(
                             "BTS bearer: queued signaling frame walsh={} len={} queue_len={}",
                             walsh_code,
@@ -129,10 +130,13 @@ pub fn deliver_forward_frame(
                             ch.channel.queue_len()
                         );
                     } else {
-                        ch.channel.send_frame(Rc1TrafficFrame {
-                            data: payload.forward_link_information,
-                            rate,
-                        });
+                        ch.channel.send_frame_at(
+                            Rc1TrafficFrame {
+                                data: payload.forward_link_information,
+                                rate,
+                            },
+                            fsn,
+                        );
                     }
                 }
                 TrafficChannelWrapper::Rc3(ch) => {
@@ -143,7 +147,7 @@ pub fn deliver_forward_frame(
                             TrafficRate::Full.info_bits(),
                         );
                         controller.observe_forward_privacy(walsh_code, &bits);
-                        ch.channel.send_signaling_bits(bits);
+                        ch.channel.send_signaling_bits_at(bits, fsn);
                         log::trace!(
                             "BTS bearer: queued signaling frame walsh={} len={} queue_len={}",
                             walsh_code,
@@ -151,10 +155,13 @@ pub fn deliver_forward_frame(
                             ch.channel.queue_len()
                         );
                     } else {
-                        ch.channel.send_frame(TrafficFrameRc3 {
-                            data: payload.forward_link_information,
-                            rate,
-                        });
+                        ch.channel.send_frame_at(
+                            TrafficFrameRc3 {
+                                data: payload.forward_link_information,
+                                rate,
+                            },
+                            fsn,
+                        );
                     }
                 }
                 TrafficChannelWrapper::Rc2(ch) => {
@@ -165,7 +172,7 @@ pub fn deliver_forward_frame(
                             Rc2Rate::Full.info_bits(),
                         );
                         controller.observe_forward_privacy(walsh_code, &bits);
-                        ch.channel.send_signaling_bits(bits);
+                        ch.channel.send_signaling_bits_at(bits, fsn);
                         debug!(
                             "BTS bearer: queued RC2 signaling frame walsh={} len={} queue_len={}",
                             walsh_code,
@@ -173,10 +180,13 @@ pub fn deliver_forward_frame(
                             ch.channel.queue_len()
                         );
                     } else {
-                        ch.channel.send_frame(TrafficFrameRc2 {
-                            data: payload.forward_link_information,
-                            rate: rc2_rate,
-                        });
+                        ch.channel.send_frame_at(
+                            TrafficFrameRc2 {
+                                data: payload.forward_link_information,
+                                rate: rc2_rate,
+                            },
+                            fsn,
+                        );
                     }
                 }
                 TrafficChannelWrapper::SchRc3(_) => {

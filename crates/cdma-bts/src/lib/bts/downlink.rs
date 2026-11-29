@@ -217,7 +217,8 @@ pub(super) fn resolve_timezone_cached(
     {
         return *cached;
     }
-    let resolved = cdma_common::timezone::resolve(cfg, overhead, chrono::Utc::now());
+    let resolved =
+        cdma_common::timezone::resolve(cfg, overhead, state.leap_seconds, chrono::Utc::now());
     state.timezone_cache = Some((now, resolved));
     resolved
 }

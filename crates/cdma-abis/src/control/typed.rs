@@ -152,9 +152,12 @@ pub struct CellId {
 }
 
 impl CellId {
+    pub const CELL_RANGE: std::ops::RangeInclusive<u16> = 1..=0x0fff;
+    pub const MAX_SECTOR: u8 = 0x0f;
+
     /// Encodes the cell identifier payload, including the discriminator octet.
     pub fn encode(self) -> Result<[u8; 3]> {
-        if !(1..=0x0fff).contains(&self.cell) || self.sector > 0x0f {
+        if !Self::CELL_RANGE.contains(&self.cell) || self.sector > Self::MAX_SECTOR {
             return Err(Error::InvalidValue {
                 context: "Cell Identifier",
                 reason: "cell must be 1..=0x0fff and sector must be 0..=0x0f",
@@ -205,7 +208,10 @@ pub struct CellIdWithMscId {
 impl CellIdWithMscId {
     /// Encodes the cell identifier payload, including discriminator and MSCID.
     pub fn encode(self) -> Result<[u8; 6]> {
-        if self.mscid > 0x00ff_ffff || !(1..=0x0fff).contains(&self.cell) || self.sector > 0x0f {
+        if self.mscid > 0x00ff_ffff
+            || !CellId::CELL_RANGE.contains(&self.cell)
+            || self.sector > CellId::MAX_SECTOR
+        {
             return Err(Error::InvalidValue {
                 context: "MSC Cell Identifier",
                 reason: "mscid/cell/sector out of range",
@@ -610,6 +616,12 @@ const PRIVACY_MASK_MAX: u64 = (1u64 << PRIVACY_MASK_BITS) - 1;
 impl PrivacyInfo {
     /// A.S0003-A §7.12 and IS-2001 §6.2.2.143 private-mask record.
     pub fn private_long_code(mask: u64) -> Result<Self> {
+        Self::private_long_code_with_status(mask, false)
+    }
+
+    /// Private-mask record whose Status bit marks the mask active
+    /// (A.S0015-A §4.2.36), as for a call already on the private long code.
+    pub fn private_long_code_with_status(mask: u64, active: bool) -> Result<Self> {
         if mask > PRIVACY_MASK_MAX {
             return Err(Error::InvalidValue {
                 context: "Privacy Info",
@@ -619,7 +631,7 @@ impl PrivacyInfo {
         Ok(Self {
             privacy_masks: vec![PrivacyMaskInformation {
                 privacy_mask_type: PRIVATE_PRIVACY_MASK_TYPE,
-                status: false,
+                status: active,
                 available: true,
                 privacy_mask: mask.to_be_bytes()
                     [PRIVACY_MASK_STORAGE_OCTETS - PRIVACY_MASK_OCTETS..]
@@ -651,6 +663,12 @@ impl PrivacyInfo {
             );
         }
         Ok(mask)
+    }
+
+    pub fn private_long_code_active(&self) -> bool {
+        self.privacy_masks
+            .iter()
+            .any(|record| record.privacy_mask_type == PRIVATE_PRIVACY_MASK_TYPE && record.status)
     }
 
     /// Encodes the `Privacy Info` payload.
@@ -4187,6 +4205,14 @@ mod privacy_tests {
             Some(PRIVATE_MASK)
         );
         assert!(PrivacyInfo::private_long_code(1u64 << 42).is_err());
+        let active = PrivacyInfo::private_long_code_with_status(PRIVATE_MASK, true).unwrap();
+        let decoded = PrivacyInfo::decode(&active.encode().unwrap()).unwrap();
+        assert!(decoded.private_long_code_active());
+        assert_eq!(
+            decoded.private_long_code_mask().unwrap(),
+            Some(PRIVATE_MASK)
+        );
+        assert!(!info.private_long_code_active());
         let mut invalid = encoded;
         invalid[2] |= 0b11111100;
         assert!(

@@ -4,6 +4,7 @@ use cdma_common::events::AccessCellId;
 use cdma_common::formatting::{bitstream_to_hex, forward_order_name};
 use cdma_common::lac::{
     MessageControlStatusBlock,
+    handoff_messages::{HandoffDirectionMessage, NeighborListUpdateMessage},
     message_types::MessageId,
     paging_messages::{
         AlertWithInformationMessage, ForwardDataBurstMessage, MsAddress, OrderMessage,
@@ -37,6 +38,8 @@ pub struct TrafficEvent {
     pub service_request: Option<ServiceRequestParams>,
     pub data_burst: Option<ForwardDataBurstMessage>,
     pub alert_with_info: Option<AlertWithInformationMessage>,
+    pub handoff_direction: Option<HandoffDirectionMessage>,
+    pub neighbor_list_update: Option<NeighborListUpdateMessage>,
     /// Voice call sub-state at the time this event was emitted.
     pub voice_call_state: Option<String>,
 }
@@ -119,13 +122,18 @@ impl Bsc {
         addr: &MsAddress,
         sdu: &cdma_common::bits::Bitstream,
         pdu: &cdma_common::bits::Bitstream,
-        order: Option<OrderMessage>,
-        service_connect: Option<ServiceConnectParams>,
-        service_request: Option<ServiceRequestParams>,
-        data_burst: Option<ForwardDataBurstMessage>,
-        alert_with_info: Option<AlertWithInformationMessage>,
+        detail: super::traffic_forward::TrafficSignalingDetail,
         voice_call_state: Option<String>,
     ) {
+        let super::traffic_forward::TrafficSignalingDetail {
+            order,
+            service_connect,
+            service_request,
+            data_burst,
+            alert_with_info,
+            handoff_direction,
+            neighbor_list_update,
+        } = detail;
         let message_id = mcsb.message_id;
         self.events.publish_traffic_event(TrafficEvent {
             event_id: next_bsc_event_id("traffic"),
@@ -136,7 +144,30 @@ impl Bsc {
             mcsb,
             timestamp_us: chrono::Utc::now().timestamp_micros() as u64,
             address: format_ms_address(addr),
-            l3_summary: traffic_event_l3_summary(message_id, &order, &data_burst, &alert_with_info),
+            l3_summary: traffic_event_l3_summary(message_id, &order, &data_burst, &alert_with_info)
+                .or_else(|| {
+                    handoff_direction.as_ref().map(|message| {
+                        format!(
+                            "{} | HDM_SEQ={} | pilots={:?}",
+                            message_id.name(),
+                            message.hdm_seq,
+                            message
+                                .pilots
+                                .iter()
+                                .map(|pilot| pilot.pilot_pn)
+                                .collect::<Vec<_>>()
+                        )
+                    })
+                })
+                .or_else(|| {
+                    neighbor_list_update.as_ref().map(|message| {
+                        format!(
+                            "{} | neighbors={:?}",
+                            message_id.name(),
+                            message.neighbor_pns
+                        )
+                    })
+                }),
             pdu_summary: format!(
                 "walsh={} rc={} service_option={} pdu_bits={} frames={}",
                 walsh_code,
@@ -152,6 +183,8 @@ impl Bsc {
             service_request,
             data_burst,
             alert_with_info,
+            handoff_direction,
+            neighbor_list_update,
             voice_call_state,
         });
     }

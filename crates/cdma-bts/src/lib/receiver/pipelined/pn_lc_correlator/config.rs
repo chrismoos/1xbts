@@ -3,6 +3,19 @@ use super::super::gardner_timing_recovery::GardnerTimingConfig;
 
 pub(super) const DEFAULT_REPLAY_PREAMBLE_SYMBOLS: usize = 16;
 
+/// Acquisition of a traffic channel that is already transmitting.
+///
+/// A mobile sends a Traffic Channel preamble only at call setup and after a
+/// hard handoff (C.S0005 2.6.4.2), so a base station added in soft handoff
+/// has no preamble to find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficJoinConfig {
+    /// Earliest signal delay searched, in samples after the PN epoch.
+    pub delay_min_samples: i32,
+    /// Latest signal delay searched, in samples after the PN epoch.
+    pub delay_max_samples: i32,
+}
+
 /// Tuning parameters for [`PnLcCorrelator`].
 #[derive(Debug, Clone)]
 pub struct PnLcConfig {
@@ -235,6 +248,10 @@ pub struct PnLcConfig {
     /// enabled, Gardner applies small per-chip prompt nudges on top of that
     /// initial lock using matched-filtered raw samples.
     pub gardner_timing: GardnerTimingConfig,
+
+    /// Acquire a channel that is already in traffic, inside this delay
+    /// window. Candidates outside the window are never admitted.
+    pub traffic_join: Option<TrafficJoinConfig>,
 }
 
 impl PnLcConfig {
@@ -290,7 +307,13 @@ impl PnLcConfig {
             output_oversampled_chips: false,
             integrate_and_dump: false,
             gardner_timing: GardnerTimingConfig::disabled(),
+            traffic_join: None,
         }
+    }
+
+    pub fn with_traffic_join(mut self, join: Option<TrafficJoinConfig>) -> Self {
+        self.traffic_join = join;
+        self
     }
 
     pub fn with_fractional_timing_recovery(mut self, enable: bool) -> Self {

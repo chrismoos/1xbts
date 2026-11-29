@@ -238,10 +238,9 @@ pub async fn start_bts_node(
             tx_sample_rate_hz: bts_config.runtime.tx_sample_rate_hz,
             rx_sample_rate_hz: reverse_rx_plan.sample_rate_hz,
             rx_bandwidth_hz: reverse_rx_plan.bandwidth_hz,
-            rx_read_batch_samples: super::rx::effective_rx_target_batch_samples(
+            rx_read_batch_samples: super::rx::rx_target_batch_samples(
                 reverse_rx_plan.sample_rate_hz,
                 bts_config.runtime.chip_rate_hz,
-                bts_config.radio.rx_batch_pcgs(),
             ),
             realtime: bts_config.runtime.realtime.clone(),
         },
@@ -281,6 +280,8 @@ pub async fn start_bts_node(
         hrpd_forward_traffic,
         power_control,
         rx_measurements,
+        air_clock,
+        tx_digital_backoff,
         ..
     } = handle;
 
@@ -305,6 +306,7 @@ pub async fn start_bts_node(
     }
 
     let global_challenge = paging_state.lock().global_challenge();
+    let managed_paging_state = paging_state.clone();
     let abis = spawn_configured_local_abis_endpoint(
         &bts_config,
         resource_controller,
@@ -329,7 +331,10 @@ pub async fn start_bts_node(
     )?;
     management_state.bearer = Some(abis.bearer);
     management_state.global_challenge = global_challenge;
+    management_state.paging_state = Some(managed_paging_state);
     management_state.rx_measurements = Some(rx_measurements);
+    management_state.air_clock = air_clock;
+    management_state.tx_digital_backoff = Some(tx_digital_backoff);
     management_state.abis_connected = Some(abis.connected);
     management_state.an_grpc_addr = hrpd_an.as_ref().map(|an| {
         bts_config

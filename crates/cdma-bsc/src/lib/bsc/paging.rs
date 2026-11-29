@@ -303,7 +303,10 @@ impl PagingSlotPlanner {
             return tokio::time::Instant::now() + Duration::from_secs(1);
         };
 
-        let now_chips = cdma_common::time::chips_since_epoch(chrono::Utc::now(), SR1_CHIP_RATE_HZ);
+        let now_chips = cdma_common::time::chips_since_epoch(
+            cdma_common::time::system_time_now(),
+            SR1_CHIP_RATE_HZ,
+        );
         let search_from = self.search_from(now_chips, last_target_chip);
         let target_chip =
             self.assigned_paging_slot_chip(search_from, pg, slot_cycle_index, SR1_CHIP_RATE_HZ);
@@ -319,7 +322,10 @@ impl PagingSlotPlanner {
         after_chip: Option<u64>,
     ) -> Option<ScheduledPageSlot> {
         let pg = pgslot?;
-        let now_chips = cdma_common::time::chips_since_epoch(chrono::Utc::now(), SR1_CHIP_RATE_HZ);
+        let now_chips = cdma_common::time::chips_since_epoch(
+            cdma_common::time::system_time_now(),
+            SR1_CHIP_RATE_HZ,
+        );
         let search_from = self.search_from(now_chips, after_chip);
         let target_chip =
             self.assigned_paging_slot_chip(search_from, pg, slot_cycle_index, SR1_CHIP_RATE_HZ);
@@ -425,11 +431,42 @@ pub(crate) struct PagingService {
     #[allow(dead_code)]
     next_paging_message_index: usize,
     gpm_page_seq: parking_lot::Mutex<HashMap<MsPageAddress, u8>>,
+    /// Cells still paging under each GPM correlation id. A page goes to every
+    /// cell in the mobile's zone, and each reports its own failure.
+    page_fanout: parking_lot::Mutex<std::collections::VecDeque<(u32, usize)>>,
 }
+
+/// Page fan-outs remembered at once. A page answered on one cell leaves its
+/// entry behind, so the oldest entries are dropped.
+const PAGE_FANOUT_HISTORY: usize = 64;
 
 impl PagingService {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn record_page_fanout(&self, correlation_id: u32, cells: usize) {
+        let mut fanout = self.page_fanout.lock();
+        if fanout.len() == PAGE_FANOUT_HISTORY {
+            fanout.pop_front();
+        }
+        fanout.push_back((correlation_id, cells));
+    }
+
+    /// Records that one cell gave up on the page with `correlation_id`.
+    /// Returns true when no cell is still paging, or the page is untracked.
+    pub(crate) fn page_cell_failed(&self, correlation_id: u32) -> bool {
+        let mut fanout = self.page_fanout.lock();
+        let Some(index) = fanout.iter().position(|(id, _)| *id == correlation_id) else {
+            return true;
+        };
+        let remaining = &mut fanout[index].1;
+        *remaining = remaining.saturating_sub(1);
+        if *remaining == 0 {
+            fanout.remove(index);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn next_gpm_page_seq(&self, page_addr: &MsPageAddress) -> u8 {
@@ -868,6 +905,13 @@ impl Bsc {
         }
 
         if let Some(cause) = ack.cause {
+            if !self.paging.page_cell_failed(correlation_id) {
+                info!(
+                    "BSC: one cell gave up on page correlation_id={} cause=0x{:02X}, other cells in the zone are still paging",
+                    correlation_id, cause
+                );
+                return;
+            }
             if let Some(pending) = self.paging.take_sms_page_by_correlation(correlation_id) {
                 self.clear_pending_page_records_for(&pending.page_address);
                 warn!(
@@ -1174,10 +1218,9 @@ impl Bsc {
         }
     }
 
-    /// Build a GPM carrying `record` and hand it to the cells that should
-    /// broadcast it: the mobile's serving cell when it is known, otherwise
-    /// every in-service cell. Returns the correlation id stamped on the
-    /// transfer.
+    /// Build a GPM with `record` and hand it to every in-service cell in
+    /// the registration zone of the mobile's serving cell. Returns the
+    /// correlation id stamped on the transfers.
     fn send_gpm_via_abis(
         &self,
         cell: Option<AccessCellId>,
@@ -1226,55 +1269,55 @@ impl Bsc {
             }
         };
         let mobile_id = mobile_identity_for_page_address(page_addr);
-        // One id per page, and a page always names one cell, so exactly one
-        // ack comes back for it.
-        let correlation_id = next_pch_correlation_id();
-        let pch = PchMessageTransferMessage {
-            correlation_id: Some(CorrelationId(correlation_id)),
-            mobile_identities: vec![mobile_id],
-            cell_identifier_list: None,
-            air_interface_message: Some(aim),
-            layer2_ack_request_results: None,
-            abis_ack_notify: None,
-        };
         // A page needs a serving-cell binding. A mobile without one is
         // refused until it next registers, which the MSC's absent-subscriber
         // and SMS-queue paths handle.
-        let Some(entry) = cell.and_then(|cell| self.config.bts.get(cell)) else {
+        let Some(cell) = cell else {
             warn!(
                 "BSC: cannot page for {} — the mobile has no serving cell",
                 purpose
             );
             return None;
         };
-        let Some(client) = entry.control() else {
-            warn!(
-                "BSC: cannot page for {} — serving cell {:?} has no Abis link",
-                purpose,
-                entry.cell()
-            );
-            return None;
-        };
-        match client.send_pch_message(pch) {
-            Ok(()) => {
-                info!(
-                    "BSC: sent GPM page record via Abis for {} cell={:?} correlation_id={}",
-                    purpose,
-                    entry.cell(),
-                    correlation_id
-                );
-                Some(correlation_id)
-            }
-            Err(e) => {
-                warn!(
+        // Every cell in the mobile's zone gets the page under one correlation
+        // id, so a Page Response on any of them resolves it.
+        let correlation_id = next_pch_correlation_id();
+        let mut paged = Vec::new();
+        for entry in self.config.bts.paging_cells(cell) {
+            let Some(client) = entry.control() else {
+                continue;
+            };
+            let pch = PchMessageTransferMessage {
+                correlation_id: Some(CorrelationId(correlation_id)),
+                mobile_identities: vec![mobile_id.clone()],
+                cell_identifier_list: None,
+                air_interface_message: Some(aim.clone()),
+                layer2_ack_request_results: None,
+                abis_ack_notify: None,
+            };
+            match client.send_pch_message(pch) {
+                Ok(()) => paged.push(entry.cell()),
+                Err(e) => warn!(
                     "BSC: send GPM via Abis failed for {} on cell {:?}: {}",
                     purpose,
                     entry.cell(),
                     e
-                );
-                None
+                ),
             }
         }
+        if paged.is_empty() {
+            warn!(
+                "BSC: cannot page for {} — no cell in the zone of {:?} has an Abis link",
+                purpose, cell
+            );
+            return None;
+        }
+        info!(
+            "BSC: sent GPM page record via Abis for {} cells={:?} correlation_id={}",
+            purpose, paged, correlation_id
+        );
+        self.paging.record_page_fanout(correlation_id, paged.len());
+        Some(correlation_id)
     }
 
     pub(crate) fn send_paging_message(

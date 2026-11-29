@@ -22,6 +22,7 @@ use crate::power_control::{
 
 use super::{A1ClearState, AccessCellId, VoiceAlertMode, VoiceLegRole};
 
+pub(crate) const PRIMARY_SERVICE_CON_REF: u8 = 0;
 pub(crate) const VOICE_TRAFFIC_CON_REF: u8 = 1;
 pub(crate) const VOICE_TRAFFIC_SR_ID: u8 = 2;
 
@@ -181,6 +182,7 @@ impl ServiceNegotiationMode {
 
 /// Per-mobile traffic channel state.
 pub(crate) struct TrafficChannelInfo {
+    pub(crate) allocated_at: Instant,
     /// Spec-faithful Abis call connection reference (A.S0003-A section 6.2.2.29).
     /// BSC-generated when the channel is allocated; used as the primary
     /// identifier in Abis control messages.
@@ -271,6 +273,7 @@ pub(crate) struct TrafficChannelInfo {
     pub(crate) active_set_pns: Vec<u16>,
     /// ORDQ from an MS Reject of an ESCAM that disabled F-SCH for this call.
     pub(crate) fsch_ms_reject_ordq: Option<u8>,
+    pub(crate) handoff: super::soft_handoff::HandoffState,
 }
 
 impl TrafficChannelInfo {
@@ -291,6 +294,7 @@ impl TrafficChannelInfo {
     ) -> Self {
         let use_rc3 = handle.for_rc >= 3;
         Self {
+            allocated_at: Instant::now(),
             call_connection_ref,
             walsh_code: handle.walsh_code,
             service_option,
@@ -344,6 +348,7 @@ impl TrafficChannelInfo {
             sch_bearer_id: handle.sch_walsh_code.map(|w| w as u32),
             active_set_pns,
             fsch_ms_reject_ordq: None,
+            handoff: super::soft_handoff::HandoffState::default(),
         }
     }
 

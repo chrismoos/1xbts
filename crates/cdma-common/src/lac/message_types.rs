@@ -90,6 +90,9 @@ pub enum MessageId {
     PowerControl,                          // PCNM
     ServiceConnect,                        // SCM
     ExtendedSupplementalChannelAssignment, // ESCAM
+    NeighborListUpdate,                    // NLUM
+    ExtendedHandoffDirection,              // EHDM
+    UniversalHandoffDirection,             // UHDM
 
     // ---- Reverse dedicated (r-dsch) only ----
     FlashWithInfo,               // FWIM
@@ -229,6 +232,9 @@ impl MessageId {
             Self::ExtendedSupplementalChannelAssignment => {
                 "Extended Supplemental Channel Assignment Message"
             }
+            Self::NeighborListUpdate => "Neighbor List Update Message",
+            Self::ExtendedHandoffDirection => "Extended Handoff Direction Message",
+            Self::UniversalHandoffDirection => "Universal Handoff Direction Message",
             Self::FlashWithInfo => "Flash with Information Message",
             Self::Psmm => "Pilot Strength Measurement Message",
             Self::PowerMeasurementReport => "Power Measurement Report Message",
@@ -343,6 +349,9 @@ impl MessageId {
             Self::PowerControl => "PCNM",
             Self::ServiceConnect => "SCM",
             Self::ExtendedSupplementalChannelAssignment => "ESCAM",
+            Self::NeighborListUpdate => "NLUM",
+            Self::ExtendedHandoffDirection => "EHDM",
+            Self::UniversalHandoffDirection => "UHDM",
             Self::FlashWithInfo => "FWIM",
             Self::Psmm => "PSMM",
             Self::PowerMeasurementReport => "PMRM",
@@ -602,6 +611,9 @@ impl MessageId {
             Self::ServiceConnect => 0x14,  // 00010100 SCM
             Self::PowerControl => Self::FDSCH_PCNM,
             Self::ExtendedSupplementalChannelAssignment => 0x23, // 00100011 ESCAM (C.S0005-E §3.7.3.3.2.37)
+            Self::NeighborListUpdate => 0x08,                    // 00001000 NLUM
+            Self::ExtendedHandoffDirection => 0x11,              // 00010001 EHDM
+            Self::UniversalHandoffDirection => 0x22,             // 00100010 UHDM
             _ => return None,
         })
     }
@@ -622,6 +634,9 @@ impl MessageId {
             0x14 => Self::ServiceConnect,
             Self::FDSCH_PCNM => Self::PowerControl,
             0x23 => Self::ExtendedSupplementalChannelAssignment,
+            0x08 => Self::NeighborListUpdate,
+            0x11 => Self::ExtendedHandoffDirection,
+            0x22 => Self::UniversalHandoffDirection,
             _ => return None,
         })
     }

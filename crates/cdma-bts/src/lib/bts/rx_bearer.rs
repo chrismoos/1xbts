@@ -63,7 +63,10 @@ pub(super) fn emit_reverse_primary_bearer(
     let frame = TrafficFrame::ReverseFchDcch(ReverseFchDcchFrame {
         channel_family: ChannelFamily::Fch,
         soft_handoff_leg: 0,
-        fsn: 0,
+        fsn: event
+            .absolute_chip_start
+            .map(crate::channels::frame_schedule::received_frame_sequence_number)
+            .unwrap_or(0),
         fqi: event
             .traffic_fqi_valid
             .unwrap_or(event.traffic_phy_valid.unwrap_or(true)),

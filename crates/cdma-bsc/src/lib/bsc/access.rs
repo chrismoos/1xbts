@@ -458,6 +458,18 @@ impl AccessService {
                 );
                 return;
             };
+            if bsc
+                .mobiles
+                .primary_leg(cell, walsh_code)
+                .is_some_and(|primary| primary.cell != cell || primary.walsh_code != walsh_code)
+            {
+                log::trace!(
+                    "BSC: traffic event from soft handoff leg {:?} walsh={} not applied to the call",
+                    cell,
+                    walsh_code
+                );
+                return;
+            }
             bsc.handle_traffic_event(cell, walsh_code, &event).await;
             return;
         }
@@ -468,7 +480,7 @@ impl AccessService {
             .rx_wall_time
             .map(|t| t.elapsed().as_micros() as u64)
             .unwrap_or(0);
-        let now_utc = chrono::Utc::now();
+        let now_utc = cdma_common::time::system_time_now();
         let air_age_us = event
             .receive_time
             .and_then(|t| (now_utc - t).num_microseconds());
@@ -1406,6 +1418,7 @@ impl Bsc {
         if event.traffic_walsh_code.is_none() {
             self.expire_access_identities(tokio::time::Instant::now())
                 .await;
+            self.release_channel_left_on_another_cell(&event).await;
         }
         let mut access_service = std::mem::take(&mut self.access_service);
         access_service.handle_access_event(self, event).await;
@@ -1417,7 +1430,7 @@ impl Bsc {
 pub(crate) fn event_last_heard_ms(event: &AccessChannelEvent) -> u64 {
     event
         .receive_time
-        .map(|t| t.timestamp_millis() as u64)
+        .map(|t| cdma_common::time::utc_from_system_time(t).timestamp_millis() as u64)
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis() as u64)
 }
 
@@ -1431,6 +1444,35 @@ pub(crate) fn compute_pgslot_from_event(event: &AccessChannelEvent) -> Option<u1
 }
 
 impl Bsc {
+    /// Releases a traffic channel the mobile left on another cell. A mobile
+    /// sends on the access channel only when it is not on a traffic channel,
+    /// and the access message moves its serving cell, after which the old
+    /// channel could no longer be found on the cell that holds it.
+    async fn release_channel_left_on_another_cell(&mut self, event: &AccessChannelEvent) {
+        let Some(access_cell) = event.cell else {
+            return;
+        };
+        let Some(addr) = self.extract_fwd_address(event) else {
+            return;
+        };
+        let Some((old_cell, walsh_code)) = self.mobiles.get(&addr).and_then(|ms| {
+            let old_cell = ms.serving_cell?;
+            let walsh_code = ms.current_traffic_walsh()?;
+            (old_cell != access_cell).then_some((old_cell, walsh_code))
+        }) else {
+            return;
+        };
+        info!(
+            "BSC: {} sent {} on cell {:?} while holding walsh={} on cell {:?}, releasing that channel",
+            format_ms_address(&addr),
+            event.msg_type_name,
+            access_cell,
+            walsh_code,
+            old_cell
+        );
+        self.teardown_traffic_channel(old_cell, walsh_code).await;
+    }
+
     /// Build forward-link address from access event identity fields.
     ///
     /// Per C.S0005-E 2.6.2.2.5 and C.S0004-E 2.1.1.3.1.3: when a class-0

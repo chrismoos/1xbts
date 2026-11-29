@@ -1595,6 +1595,10 @@ impl AdjacentCarrierComposer {
         })
     }
 
+    pub fn set_tx_digital_backoff(&mut self, tx_digital_backoff: f32) {
+        self.tx_digital_backoff = tx_digital_backoff;
+    }
+
     /// Alloc-free [`compose`](Self::compose) writing into a caller buffer.
     pub fn compose_into(
         &mut self,

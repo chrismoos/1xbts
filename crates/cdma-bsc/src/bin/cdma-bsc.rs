@@ -17,6 +17,10 @@ struct Cli {
     /// Directory containing per-node config files.
     #[arg(long, value_name = "DIR")]
     config_dir: Option<PathBuf>,
+
+    /// Named BSC profile applied after the base config and its local override.
+    #[arg(long, value_name = "PROFILE")]
+    bsc_profile: Option<String>,
 }
 
 #[tokio::main]
@@ -26,5 +30,5 @@ async fn main() -> Result<(), Error> {
 
     init_logging();
 
-    cdma_bsc::run_node(&config_dir).await
+    cdma_bsc::run_node(&config_dir, cli.bsc_profile.as_deref()).await
 }

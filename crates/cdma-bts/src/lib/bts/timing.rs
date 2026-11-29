@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cdma_common::{error::Error, time};
+use cdma_common::error::Error;
 use log::{info, trace};
 use num::complex::Complex32;
 
@@ -15,6 +15,7 @@ use crate::sdr::{RadioRx, RadioTx};
 use sdr_hal::RadioClock;
 
 use super::realtime;
+use super::time_source::{AirClock, TimeFix};
 
 use super::TxLoopState;
 
@@ -433,20 +434,50 @@ fn wait_for_hardware_clock_advance(
 }
 
 pub(super) fn compute_initial_tx_anchor(
-    start_system_time: time::CdmaSystemTime,
+    fix: &TimeFix,
     chip_rate: u64,
     tick_rate: u64,
     hardware_now: u64,
     sync_superframe_chips: u64,
-    pilot_offset_chips: u64,
 ) -> TxAnchor {
-    let now_chips = time::chips_since_epoch(start_system_time, chip_rate);
+    let now_chips = fix.chip_at_tick(hardware_now, chip_rate, tick_rate);
     let lead_chips = HARDWARE_START_LEAD_NS.saturating_mul(chip_rate) / 1_000_000_000u64;
     let future_chips = now_chips.saturating_add(lead_chips);
-    let chip_cursor = align_to_residue(future_chips, sync_superframe_chips, pilot_offset_chips);
+    let chip_cursor = align_to_residue(future_chips, sync_superframe_chips, 0);
     let skip_chips = chip_cursor.saturating_sub(now_chips);
-    let hardware_start_tick =
-        hardware_now.saturating_add(chips_to_ticks(skip_chips, chip_rate, tick_rate));
+
+    TxAnchor {
+        hardware_start_tick: fix.tick_at_chip(chip_cursor, chip_rate, tick_rate),
+        hardware_start_chip: chip_cursor,
+        chip_cursor,
+        skip_chips,
+    }
+}
+
+/// Moves the anchor to a superframe boundary `max_tx_lookahead_ms` ahead of
+/// `hardware_now`. The new start tick is derived from the previous anchor, not
+/// from `hardware_now`, so the chip-to-tick mapping of the time fix is kept.
+pub(super) fn reseed_tx_anchor_from_live_clock(
+    chip_rate: u64,
+    tick_rate: u64,
+    hardware_now: u64,
+    previous_start_tick: u64,
+    previous_start_chip: u64,
+    sync_superframe_chips: u64,
+    max_tx_lookahead_ms: u32,
+) -> TxAnchor {
+    let lead_ticks = max_tx_lookahead_ms as u64 * tick_rate / 1_000;
+    let elapsed_ticks = hardware_now.saturating_sub(previous_start_tick);
+    let elapsed_chips = (elapsed_ticks as u128 * chip_rate as u128 / tick_rate as u128) as u64;
+    let current_chips = previous_start_chip + elapsed_chips;
+    let lead_chips = (lead_ticks as u128 * chip_rate as u128 / tick_rate as u128) as u64;
+    let chip_cursor = align_to_residue(current_chips + lead_chips, sync_superframe_chips, 0);
+    let skip_chips = chip_cursor.saturating_sub(current_chips);
+    let hardware_start_tick = previous_start_tick.saturating_add(chips_to_ticks(
+        chip_cursor.saturating_sub(previous_start_chip),
+        chip_rate,
+        tick_rate,
+    ));
 
     TxAnchor {
         hardware_start_tick,
@@ -456,35 +487,16 @@ pub(super) fn compute_initial_tx_anchor(
     }
 }
 
-pub(super) fn reseed_tx_anchor_from_live_clock(
-    chip_rate: u64,
+pub(super) fn publish_air_clock(
+    air_clock: &AirClock,
+    state: &TxLoopState,
+    clock: &HardwareClockEstimate,
     tick_rate: u64,
-    hardware_now: u64,
-    previous_start_tick: u64,
-    previous_start_chip: u64,
-    sync_superframe_chips: u64,
-    pilot_offset_chips: u64,
-    max_tx_lookahead_ms: u32,
-) -> TxAnchor {
-    let lead_ticks = max_tx_lookahead_ms as u64 * tick_rate / 1_000;
-    let elapsed_ticks = hardware_now.saturating_sub(previous_start_tick);
-    let elapsed_chips = (elapsed_ticks as u128 * chip_rate as u128 / tick_rate as u128) as u64;
-    let current_chips = previous_start_chip + elapsed_chips;
-    let lead_chips = (lead_ticks as u128 * chip_rate as u128 / tick_rate as u128) as u64;
-    let chip_cursor = align_to_residue(
-        current_chips + lead_chips,
-        sync_superframe_chips,
-        pilot_offset_chips,
-    );
-    let skip_chips = chip_cursor.saturating_sub(current_chips);
-    let hardware_start_tick = hardware_now + chips_to_ticks(skip_chips, chip_rate, tick_rate);
-
-    TxAnchor {
-        hardware_start_tick,
-        hardware_start_chip: chip_cursor,
-        chip_cursor,
-        skip_chips,
-    }
+) {
+    let delta_ticks = i128::from(clock.tick_at_epoch()) - i128::from(state.hardware_start_tick);
+    let delta_chips = delta_ticks * i128::from(state.chip_rate) / i128::from(tick_rate.max(1));
+    let chip = (i128::from(state.hardware_start_chip) + delta_chips).max(0) as u64;
+    air_clock.publish(chip, clock.epoch());
 }
 
 pub(super) fn apply_anchor(state: &mut TxLoopState, anchor: &TxAnchor) {
@@ -510,8 +522,9 @@ pub(super) fn hardware_tick_at_chip(state: &TxLoopState, chip: u64, tick_rate: u
 
 pub(super) fn frame_boundaries(state: &TxLoopState, block_chip: u64) -> FrameBoundaries {
     FrameBoundaries {
-        sync_frame_boundary: block_chip >= state.pilot_offset_chips
-            && (block_chip - state.pilot_offset_chips) % state.sync_frame_chips == 0,
+        // The Sync Channel output is delayed by the pilot PN offset (C.S0002-E
+        // §3.1.3.3.2), so the frame fetched here starts that many chips later.
+        sync_frame_boundary: block_chip % state.sync_frame_chips == 0,
         // Paging frames align to zero-offset pilot time (C.S0002-E §3.1.3.4.1).
         paging_frame_boundary: block_chip % state.paging_frame_chips == 0,
         paging_enabled: block_chip >= state.paging_start_enable_chip,
@@ -521,6 +534,98 @@ pub(super) fn frame_boundaries(state: &TxLoopState, block_chip: u64) -> FrameBou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CHIP_RATE: u64 = 1_228_800;
+    const TICK_RATE: u64 = 39_321_600;
+    const SUPERFRAME_CHIPS: u64 = 98_304;
+    const TICKS_PER_CHIP: u64 = TICK_RATE / CHIP_RATE;
+
+    fn shared_fix() -> TimeFix {
+        TimeFix {
+            device_tick: 5_000_000_000,
+            seconds: 1_479_000_000,
+            subsecond_ns: 250_000_123,
+            leap_seconds: 0,
+            source: crate::bts::TimeSourceKind::HostClock,
+            lock: crate::bts::TimeLock::Locked,
+            uncertainty_ns: 0,
+        }
+    }
+
+    fn tick_of_chip(anchor: &TxAnchor, chip: u64) -> u64 {
+        anchor.hardware_start_tick + (chip - anchor.hardware_start_chip) * TICKS_PER_CHIP
+    }
+
+    #[test]
+    fn cells_sharing_one_fix_place_every_chip_on_the_same_tick() {
+        let fix = shared_fix();
+        let first = compute_initial_tx_anchor(
+            &fix,
+            CHIP_RATE,
+            TICK_RATE,
+            fix.device_tick + 7_000_003,
+            SUPERFRAME_CHIPS,
+        );
+        // The second cell starts 40 s later and reads the device clock off a chip boundary.
+        let second = compute_initial_tx_anchor(
+            &fix,
+            CHIP_RATE,
+            TICK_RATE,
+            fix.device_tick + 40 * TICK_RATE + 11,
+            SUPERFRAME_CHIPS,
+        );
+        assert_eq!(first.hardware_start_chip % SUPERFRAME_CHIPS, 0);
+        assert_eq!(second.hardware_start_chip % SUPERFRAME_CHIPS, 0);
+        let later_chip = second.hardware_start_chip + 10 * SUPERFRAME_CHIPS;
+        assert_eq!(
+            tick_of_chip(&first, later_chip),
+            tick_of_chip(&second, later_chip)
+        );
+
+        let reseeded = reseed_tx_anchor_from_live_clock(
+            CHIP_RATE,
+            TICK_RATE,
+            second.hardware_start_tick + 3 * TICK_RATE + 5,
+            second.hardware_start_tick,
+            second.hardware_start_chip,
+            SUPERFRAME_CHIPS,
+            5,
+        );
+        let much_later_chip = reseeded.hardware_start_chip + SUPERFRAME_CHIPS;
+        assert_eq!(
+            tick_of_chip(&first, much_later_chip),
+            tick_of_chip(&reseeded, much_later_chip)
+        );
+    }
+
+    #[test]
+    fn every_frame_boundary_falls_on_a_block_start_from_the_anchor() {
+        const BLOCK_CHIPS: u64 = 512;
+        const SYNC_FRAME_CHIPS: u64 = 32_768;
+        const PAGING_FRAME_CHIPS: u64 = 24_576;
+        let fix = shared_fix();
+        let anchor = compute_initial_tx_anchor(
+            &fix,
+            CHIP_RATE,
+            TICK_RATE,
+            fix.device_tick + 7_000_003,
+            SUPERFRAME_CHIPS,
+        );
+        let blocks = SUPERFRAME_CHIPS / BLOCK_CHIPS;
+        let starts = |frame_chips: u64| {
+            (0..blocks)
+                .filter(|block| (anchor.chip_cursor + block * BLOCK_CHIPS) % frame_chips == 0)
+                .count() as u64
+        };
+        assert_eq!(
+            starts(SYNC_FRAME_CHIPS),
+            SUPERFRAME_CHIPS / SYNC_FRAME_CHIPS
+        );
+        assert_eq!(
+            starts(PAGING_FRAME_CHIPS),
+            SUPERFRAME_CHIPS / PAGING_FRAME_CHIPS
+        );
+    }
 
     #[test]
     fn clock_prime_accepts_advancement_after_plateau() {

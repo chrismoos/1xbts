@@ -2026,6 +2026,7 @@ mod tests {
 
     fn test_access_event() -> AccessChannelEvent {
         AccessChannelEvent {
+            pilot_report: None,
             access_signal: Default::default(),
             cell: Some(crate::bsc::tests::TEST_CELL),
             event_id: "a1-classmark-test".to_string(),

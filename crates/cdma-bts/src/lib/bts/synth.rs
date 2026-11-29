@@ -76,14 +76,15 @@ pub(super) fn aligned_spreader(
 fn snapshot_traffic_channels_into(
     tx_pool: &mut super::handle::TxPool,
     chip_cursor: u64,
-    pilot_offset_chips: u64,
     out: &mut Vec<(u8, f32, TrafficChannelWrapper)>,
 ) {
     tx_pool.drain_commands();
     out.clear();
     for tx_slot in tx_pool.slots_mut() {
         if !tx_slot.lc_aligned {
-            let offset = (chip_cursor - pilot_offset_chips) % SR1_CHIPS_PER_FRAME;
+            // Traffic frames start on System Time whatever the pilot PN offset
+            // (C.S0002-D §3.1.3.14.1).
+            let offset = chip_cursor % SR1_CHIPS_PER_FRAME;
             let start_chip = if offset == 0 {
                 chip_cursor
             } else {
@@ -159,7 +160,6 @@ pub(super) fn synthesize_block(
     snapshot_traffic_channels_into(
         &mut state.tx_pool,
         chip_cursor,
-        state.pilot_offset_chips,
         &mut state.scratch_tc_snapshot,
     );
     let snap_us = snap_start.elapsed().as_micros() as u64;

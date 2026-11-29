@@ -144,7 +144,7 @@ impl Bsc {
             phone_number: ms.phone_number.clone().unwrap_or_default(),
             imsi: ms.imsi.clone(),
             esn: ms.esn,
-            traffic_walsh_code: walsh_code as u32,
+            con_ref: super::traffic_channel::PRIMARY_SERVICE_CON_REF,
         };
         let session_id = Uuid::new_v4().to_string();
 
@@ -167,6 +167,7 @@ impl Bsc {
         let sch_code: Option<u8> = self.try_activate_fsch(cell, walsh_code).await;
         // After ESCAM, enable rate-matched SCH frames in the packet session.
         let f_sch_rate_bps = self.config.traffic_assignment.f_sch_rate_bps;
+        let lead_frames = self.forward_lead_frames();
         if let Some(sch_code) = sch_code {
             if let Err(e) = pcf_client
                 .set_sch_active(&session_id, true, f_sch_rate_bps)
@@ -256,6 +257,7 @@ impl Bsc {
                     0,
                     walsh_for_log,
                     for_rc,
+                    super::soft_handoff::lead_frame_sequence_number(lead_frames),
                     mux_bits,
                     rate,
                     ForwardBearerQueue::Traffic,
@@ -323,15 +325,14 @@ impl Bsc {
         let profile = Rc3FschProfile::from_rate_bps(self.config.traffic_assignment.f_sch_rate_bps)
             .unwrap_or_else(Rc3FschProfile::default_19k2);
         let bts_client = self.client_for_cell(cell)?;
-        // The Abis reservation and ESCAM must carry the same modulo-32 start boundary.
-        let start_time_mod32 = fsch_escam_start_time_mod32();
+        let requested_start_time_mod32 = fsch_escam_start_time_mod32();
         let request = ForwardBurstRadioInfo {
             coding_indicator: profile.coding_indicator,
             qof_mask: 0,
             forward_code_channel_index: 0,
             pilot_pn_code: self.params_for_cell(cell).pilot_offset as u16,
             forward_supplemental_channel_rate: profile.num_bits_idx,
-            forward_supplemental_channel_start_time: start_time_mod32,
+            forward_supplemental_channel_start_time: requested_start_time_mod32,
             start_time_unit: 0,
             forward_supplemental_channel_duration: 0x0f,
         };
@@ -339,6 +340,9 @@ impl Bsc {
             .commit_forward_sch_burst(walsh_code, request)
             .await?;
         let sch_code = committed.forward_code_channel_index as u8;
+        // The BTS reports the start boundary it armed on its own air clock. The
+        // ESCAM must state that boundary, not the one requested from BSC time.
+        let start_time_mod32 = committed.forward_supplemental_channel_start_time;
 
         if let Err(e) =
             self.send_escam_for_fsch(cell, walsh_code, sch_code, profile, start_time_mod32)

@@ -15,13 +15,18 @@ const PRIVATE_REQUEST: u8 = 0b0000_0001;
 pub(super) struct ForwardPrivacy {
     pub(super) privacy: std::sync::Arc<LongCodePrivacy>,
     reader: crate::receiver::access::DedicatedFrameReader,
+    air_clock: super::AirClock,
 }
 
 impl ForwardPrivacy {
-    pub(super) fn new(privacy: std::sync::Arc<LongCodePrivacy>) -> Self {
+    pub(super) fn new(
+        privacy: std::sync::Arc<LongCodePrivacy>,
+        air_clock: super::AirClock,
+    ) -> Self {
         Self {
             privacy,
             reader: crate::receiver::access::DedicatedFrameReader::new(),
+            air_clock,
         }
     }
 
@@ -57,10 +62,7 @@ impl ForwardPrivacy {
         if ordq > PRIVATE_REQUEST {
             return;
         }
-        let now_chip = cdma_common::time::chips_since_epoch(
-            cdma_common::time::system_time_now(),
-            cdma_common::consts::SR1_CHIP_RATE_HZ,
-        );
+        let now_chip = self.air_clock.now_chip_or_host();
         let transition = LongCodeTransition {
             action_chip: resolve_privacy_action_chip(order.action_time, now_chip),
             private: ordq == PRIVATE_REQUEST,
@@ -101,10 +103,12 @@ pub(super) fn observe_reverse_order(privacy: &LongCodePrivacy, event: &AccessCha
     else {
         return;
     };
-    let now_chip = cdma_common::time::chips_since_epoch(
-        cdma_common::time::system_time_now(),
-        cdma_common::consts::SR1_CHIP_RATE_HZ,
-    );
+    // The event's receive time is air time, stamped from the RX sample clock.
+    let received_at = event
+        .receive_time
+        .unwrap_or_else(cdma_common::time::system_time_now);
+    let now_chip =
+        cdma_common::time::chips_since_epoch(received_at, cdma_common::consts::SR1_CHIP_RATE_HZ);
     let pending = privacy.pending();
     let private = ordq == LONG_CODE_RESPONSE_PRIVATE;
     let accepted = privacy.respond(private, now_chip);

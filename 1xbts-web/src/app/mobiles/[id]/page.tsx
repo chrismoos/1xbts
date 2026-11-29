@@ -1,5 +1,6 @@
 "use client";
 
+import { CallButton } from "@/components/call-button";
 import { VoicePrivacyIndicator } from "@/components/voice-privacy-indicator";
 import { useEffect, useLayoutEffect, useState, useCallback, useRef, use, useMemo, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
@@ -45,7 +46,7 @@ import { HrpdAdmissionCard } from "@/components/hrpd-admission";
 import { GetSessionResponse, type Session as EvdoSession } from "@/lib/proto/an/v1/service";
 import { type LogEntry, makeLogEntryId, makeSortKey, sortLogEntries, formatTime } from "@/lib/message-log";
 import { a1TimestampUs, type A1LogEvent } from "@/lib/a1-event";
-import { cellLabel, cellToken, peerIdForCell } from "@/lib/cell";
+import { cellHref, cellLabel, cellToken, peerIdForCell } from "@/lib/cell";
 import { useBtsList } from "@/lib/use-bts-list";
 import { formatEsn, formatMeid } from "@/lib/format";
 import { isSyntheticPacketMobileAddress } from "@/lib/mobile-directory";
@@ -59,6 +60,17 @@ import type {
 } from "@/lib/proto/events/v1/an";
 import type { SubscriberIdentity } from "@/lib/proto/hlr/v1/service";
 import type { AccessSignal } from "@/lib/proto/bsc/v1/service";
+import { SoftHandoffLegState } from "@/lib/proto/bsc/v1/service";
+import type {
+  CellHistoryEvent,
+  SoftHandoffEvent,
+} from "@/lib/proto/bsc/v1/service";
+import {
+  CellPowerBoxes,
+  CellsTab,
+  legKey,
+  type SoftHandoffLegInfo,
+} from "@/components/mobile/cells-tab";
 import {
   Bars,
   RxPowerCard,
@@ -122,7 +134,46 @@ interface MobileInfo {
   voicePrivacy?: string;
   evdo?: EvdoSummary;
   servingCell?: { cell: number; sector: number };
+  softHandoffLegs?: SoftHandoffLegInfo[];
+  softHandoffHistory?: SoftHandoffEvent[];
+  cellHistory?: CellHistoryEvent[];
 }
+
+type TrafficPower = NonNullable<MobileInfo["trafficPower"]>;
+
+// Reverse power control of one cell of a call, kept for a short time after
+// the cell leaves so the change stays visible.
+interface LegTrack {
+  leg: SoftHandoffLegInfo;
+  color: string;
+  timestamps: number[];
+  measured: number[];
+  power?: TrafficPower;
+  lastSeenMs: number;
+}
+
+// The cells of a mobile's call. The BSC lists them only during soft handoff,
+// so a call on one cell is given its serving cell as the only one.
+function callLegs(ms: MobileInfo | null | undefined): SoftHandoffLegInfo[] {
+  const legs = ms?.softHandoffLegs ?? [];
+  if (legs.length > 0 || !ms?.servingCell || ms.trafficWalshCode == null) return legs;
+  return [
+    {
+      cell: ms.servingCell,
+      pilotPn: 0,
+      walshCode: ms.trafficWalshCode,
+      state: SoftHandoffLegState.SOFT_HANDOFF_LEG_STATE_ACTIVE,
+      primary: true,
+      goodFrames: 0,
+      badFrames: 0,
+    },
+  ];
+}
+
+const LEG_POWER_POLL_MS = 1000;
+const LEG_HISTORY_SAMPLES = 120;
+const LEG_LINGER_MS = 20_000;
+const LEG_SERIES_COLORS = ["#22c55e", "#60a5fa", "#c084fc", "#22d3ee"];
 
 interface UpsertSubscriberResponse {
   subscriber?: {
@@ -167,7 +218,7 @@ const MESSAGE_PAGE_SIZES = [25, 50, 100] as const;
 // C.S0005: a slot cycle is 16 x 2^SLOT_CYCLE_INDEX slots of 80 ms.
 const SLOT_CYCLE_BASE_SECONDS = 1.28;
 
-type MobileTab = "overview" | "call" | "evdo" | "messages" | "sms" | "otasp" | "activity" | "data";
+type MobileTab = "overview" | "call" | "cells" | "evdo" | "messages" | "sms" | "otasp" | "activity" | "data";
 
 const UATI_24_MASK = 0x00ff_ffff;
 const SNR_DB_PER_TENTH = 10;
@@ -445,11 +496,18 @@ export default function MobileDetailPage({
     fer: number[];
   }>({ timestamps: [], target: [], measured: [], forwardGain: [], fer: [] });
   const prevWalshRef = useRef<number | undefined>(undefined);
+  const legTracksRef = useRef<Record<string, LegTrack>>({});
+  const mobileRef = useRef<MobileInfo | null>(null);
+  const [, setLegTick] = useState(0);
 
   // Update chart history from a mobile snapshot (called at 500ms intervals).
   const updateChartHistory = useCallback((ms: MobileInfo) => {
-    if (ms.trafficWalshCode !== prevWalshRef.current) {
-      prevWalshRef.current = ms.trafficWalshCode;
+    const callChanged = ms.trafficWalshCode == null || prevWalshRef.current == null;
+    const walshChanged = ms.trafficWalshCode !== prevWalshRef.current;
+    prevWalshRef.current = ms.trafficWalshCode;
+    // A call that moves to another cell changes its Walsh code and keeps its
+    // history.
+    if (walshChanged && callChanged) {
       const h = powerHistoryRef.current;
       h.timestamps.length = 0;
       h.target.length = 0;
@@ -521,6 +579,90 @@ export default function MobileDetailPage({
   }, [mobile, updateChartHistory]);
 
   const refreshMobile = useCallback(() => liveSocket().refresh("/api/mobiles"), []);
+
+  useEffect(() => {
+    mobileRef.current = mobile ?? null;
+  }, [mobile]);
+
+  const callUp = mobile?.trafficWalshCode != null;
+
+  // The BSC reports power control for the main cell only, so each other cell
+  // in the call is asked for its own reading.
+  useEffect(() => {
+    if (!callUp) {
+      legTracksRef.current = {};
+      return;
+    }
+    let cancelled = false;
+    const tick = async () => {
+      const ms = mobileRef.current;
+      const legs = callLegs(ms);
+      const tracks = legTracksRef.current;
+      const now = Date.now();
+      // A cell that left stays on the chart for a while, and the cells still
+      // in the call keep their lines going beside it.
+      const lingering = Object.keys(tracks).some((key) => !legs.some((leg) => legKey(leg) === key));
+      if (legs.length > 1 || lingering) {
+        await Promise.all(
+          legs.map(async (leg) => {
+            const key = legKey(leg);
+            let power: TrafficPower | undefined;
+            if (leg.primary) {
+              power = ms?.trafficPower;
+            } else {
+              try {
+                const data = await apiFetch<{ entries?: { walshCode: number; power?: TrafficPower }[] }>(
+                  cellHref("/api/bts/reverse-power-controls", cellToken(leg.cell)),
+                  { cache: "no-store" },
+                  "load reverse power control",
+                );
+                power = data.entries?.find((entry) => entry.walshCode === leg.walshCode)?.power;
+              } catch {
+                // A cell that does not answer shows no reading.
+              }
+            }
+            if (cancelled) return;
+            let track = tracks[key];
+            if (!track) {
+              const used = new Set(Object.values(tracks).map((other) => other.color));
+              const main = powerHistoryRef.current;
+              track = tracks[key] = {
+                leg,
+                color: LEG_SERIES_COLORS.find((color) => !used.has(color)) ?? LEG_SERIES_COLORS[0],
+                // The main cell's line continues the one drawn before the
+                // call entered soft handoff.
+                timestamps: leg.primary ? [...main.timestamps] : [],
+                measured: leg.primary ? [...main.measured] : [],
+                lastSeenMs: now,
+              };
+            }
+            track.leg = leg;
+            track.lastSeenMs = now;
+            track.power = power ?? track.power;
+            const measured = measuredReverseDb(power);
+            if (measured == null) return;
+            track.timestamps.push(now);
+            track.measured.push(measured);
+            if (track.timestamps.length > LEG_HISTORY_SAMPLES) {
+              track.timestamps.shift();
+              track.measured.shift();
+            }
+          }),
+        );
+      }
+      for (const key of Object.keys(tracks)) {
+        if (now - tracks[key].lastSeenMs > LEG_LINGER_MS) delete tracks[key];
+      }
+      if (Object.keys(tracks).length < 2) legTracksRef.current = {};
+      if (!cancelled) setLegTick((count) => count + 1);
+    };
+    void tick();
+    const timer = setInterval(() => void tick(), LEG_POWER_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [callUp]);
 
   useEffect(() => {
     if (!mobile?.subscriberId) {
@@ -867,7 +1009,7 @@ export default function MobileDetailPage({
     setFocusEntryId(null);
   }, [focusEntryId, tab, shownMessages]);
 
-  const placeCall = useCallback(async () => {
+  const placeCall = useCallback(async (serviceOption: number) => {
     if (!mobile?.subscriberId) return;
     setCallPending(true);
     setCallResult(null);
@@ -877,7 +1019,10 @@ export default function MobileDetailPage({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ subscriberId: mobile.subscriberId }),
+          body: JSON.stringify({
+            subscriberId: mobile.subscriberId,
+            serviceOption,
+          }),
         },
         "place the call",
       );
@@ -921,6 +1066,8 @@ export default function MobileDetailPage({
   }
 
   const servingPeerId = peerIdForCell(cells, mobile.servingCell);
+  const handoffLegs = mobile.softHandoffLegs ?? [];
+  const lastAccessPilot = [...(mobile.cellHistory ?? [])].reverse().find((event) => event.pilotEcIoDb != null);
   const observedEsnHex = mobile.esn != null ? formatEsn(mobile.esn) : null;
   const observedMeid = mobile.meid ? formatMeid(mobile.meid) : null;
   const provisionedEsnHex =
@@ -1038,6 +1185,44 @@ export default function MobileDetailPage({
     ? (recentMedianDb(powerHistoryRef.current.measured) ?? measuredReverseDb(trafficPower))
     : undefined;
   const reverseBars = reverseQualityBars(trafficPower?.reverseRadioConfig, reverseMeasuredDb);
+  // Cells still in the call first, the main one leading, then cells that left
+  // a moment ago.
+  const currentLegs = callLegs(mobile);
+  const legTracks = Object.values(legTracksRef.current).sort(
+    (a, b) =>
+      Number(currentLegs.some((leg) => legKey(leg) === legKey(b.leg))) -
+        Number(currentLegs.some((leg) => legKey(leg) === legKey(a.leg))) ||
+      Number(b.leg.primary) - Number(a.leg.primary),
+  );
+  const multiCell = legTracks.length > 1;
+  const departedLegKeys = new Set(
+    legTracks
+      .map((track) => legKey(track.leg))
+      .filter((key) => !currentLegs.some((leg) => legKey(leg) === key)),
+  );
+  const cellReadings = Object.fromEntries(
+    legTracks.map((track) => [
+      legKey(track.leg),
+      { measuredDb: track.measured[track.measured.length - 1], power: track.power },
+    ]),
+  );
+  const legSeries = legTracks.map((track) => {
+    let sample = -1;
+    const values = powerHistoryRef.current.timestamps.map((timestamp) => {
+      while (sample + 1 < track.timestamps.length && track.timestamps[sample + 1] <= timestamp) {
+        sample += 1;
+      }
+      // A line ends where its cell left the call.
+      const ended = departedLegKeys.has(legKey(track.leg)) && timestamp > track.lastSeenMs;
+      return sample >= 0 && !ended ? track.measured[sample] : NaN;
+    });
+    return {
+      key: `measured-${legKey(track.leg)}`,
+      label: `Cell ${cellLabel(track.leg.cell)} reverse ${metricLabel}`,
+      color: track.color,
+      values,
+    };
+  });
   const headerBars = trafficPower ? reverseBars : accessSignalBars(mobile.accessSignal);
   const headerSignalValue =
     trafficPower && reverseMeasuredDb != null
@@ -1071,6 +1256,7 @@ export default function MobileDetailPage({
   const tabs: { id: MobileTab; label: string; badge?: string }[] = [
     { id: "overview", label: "Overview" },
     ...(onCall ? [{ id: "call" as const, label: "Call", badge: "live" }] : []),
+    { id: "cells", label: "Cells", badge: handoffLegs.length > 1 ? String(handoffLegs.length) : undefined },
     ...(evdo ? [{ id: "evdo" as const, label: "EV-DO", badge: evdo.connected ? "live" : undefined }] : []),
     { id: "messages", label: "Messages", badge: String(messages.length) },
     { id: "sms", label: "SMS" },
@@ -1181,14 +1367,12 @@ export default function MobileDetailPage({
         </div>
         <div className="flex flex-wrap items-start gap-2">
           {mobile.subscriberId && (
-            <button
-              type="button"
-              onClick={placeCall}
-              disabled={callPending || onCall}
-              className="text-xs px-3 py-1.5 rounded bg-accent-green-bg text-accent-green border border-accent-green/20 hover:bg-accent-green/15 disabled:opacity-50 transition-colors"
-            >
-              {callPending ? "Calling..." : "Call"}
-            </button>
+            <CallButton
+              label="Call"
+              pending={callPending}
+              disabled={onCall}
+              onCall={(serviceOption) => void placeCall(serviceOption)}
+            />
           )}
           <button
             type="button"
@@ -1334,9 +1518,23 @@ export default function MobileDetailPage({
               </div>
               <Stat
                 label="Channel"
-                value={`W${mobile.trafficWalshCode}${radioConfigPair ? ` · ${radioConfigPair}` : ""}`}
+                value={`W${mobile.trafficWalshCode}${mobile.servingCell ? ` on cell ${cellLabel(mobile.servingCell)}` : ""}${
+                  radioConfigPair ? ` · ${radioConfigPair}` : ""
+                }`}
                 mono
               />
+              {handoffLegs.length > 1 && (
+                <div className="flex justify-between py-0.5">
+                  <span className="text-muted text-sm">Cells</span>
+                  <button
+                    type="button"
+                    onClick={() => setTab("cells")}
+                    className="text-sm font-mono text-accent-indigo-text hover:underline"
+                  >
+                    {handoffLegs.length} in soft handoff →
+                  </button>
+                </div>
+              )}
               {trafficPower ? (
                 <>
                   <div className="flex justify-between py-0.5">
@@ -1371,6 +1569,7 @@ export default function MobileDetailPage({
               </button>
             </Card>
           )}
+
 
           {evdo && evdoLink && (
             <Card
@@ -1449,6 +1648,21 @@ export default function MobileDetailPage({
                 <span className="text-secondary text-sm font-mono">-</span>
               )}
             </div>
+            {lastAccessPilot?.pilotEcIoDb != null && (
+              <div className="flex justify-between py-0.5">
+                <span className="text-muted text-sm">Pilot Ec/Io (phone)</span>
+                <button
+                  type="button"
+                  onClick={() => setTab("cells")}
+                  className="text-sm font-mono text-accent-indigo-text hover:underline"
+                  title="Measured by the phone at its last access"
+                >
+                  {lastAccessPilot.pilotEcIoDb.toFixed(1)} dB
+                  {lastAccessPilot.otherPilots.length > 0 &&
+                    ` · ${1 + lastAccessPilot.otherPilots.length} cells seen`}
+                </button>
+              </div>
+            )}
             {!mobile.subscriberId && (
               <div className="mt-3 border-t border-border pt-3">
                 {!showCreateSubscriber ? (
@@ -1572,6 +1786,18 @@ export default function MobileDetailPage({
         </div>
       )}
 
+      {activeTab === "cells" && (
+        <CellsTab
+          legs={handoffLegs}
+          history={mobile.softHandoffHistory ?? []}
+          live={onCall}
+          cells={cells}
+          pilotEcIoDb={trafficPower?.forwardPilotEcIoDb}
+          cellHistory={mobile.cellHistory ?? []}
+          servingCell={mobile.servingCell}
+        />
+      )}
+
       {activeTab === "call" && (
         <div className="space-y-4">
           <Card
@@ -1586,6 +1812,26 @@ export default function MobileDetailPage({
           >
             {trafficPower ? (
               <>
+                {multiCell ? (
+                  <>
+                    <CellPowerBoxes
+                      legs={legTracks.map((track) => track.leg)}
+                      departed={departedLegKeys}
+                      cells={cells}
+                      metricLabel={metricLabel}
+                      readings={cellReadings}
+                    />
+                    <div className="mt-3 grid grid-cols-2 gap-3">
+                      <Tile label="Forward FER" sub={trafficPower.forwardPmrmCount > 0 ? "last PMRM" : "no PMRM yet"}>
+                        {trafficPower.forwardPmrmCount > 0 ? `${trafficPower.forwardLastFerPct.toFixed(1)}%` : "-"}
+                      </Tile>
+                      <Tile label="Forward gain" sub="from initial allocation">
+                        {trafficPower.forwardGainOffsetDb >= 0 ? "+" : ""}
+                        {trafficPower.forwardGainOffsetDb.toFixed(1)} <span className="text-xs font-normal text-muted">dB</span>
+                      </Tile>
+                    </div>
+                  </>
+                ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-6 gap-3">
                   <Tile label={`Reverse ${metricLabel}`}>
                     <span className="inline-flex items-center gap-2">
@@ -1616,6 +1862,7 @@ export default function MobileDetailPage({
                     {trafficPower.forwardGainOffsetDb.toFixed(1)} <span className="text-xs font-normal text-muted">dB</span>
                   </Tile>
                 </div>
+                )}
 
                 <div className="mt-4">
                   <div className="mb-1 text-xs text-muted">
@@ -1629,7 +1876,16 @@ export default function MobileDetailPage({
                       timestamps={powerHistoryRef.current.timestamps}
                       series={[
                         { key: "target", label: `Target ${metricLabel}`, color: "#f59e0b", values: powerHistoryRef.current.target },
-                        { key: "measured", label: `Measured ${metricLabel}`, color: "#22c55e", values: powerHistoryRef.current.measured },
+                        ...(multiCell
+                          ? legSeries
+                          : [
+                              {
+                                key: "measured",
+                                label: `Measured ${metricLabel}`,
+                                color: "#22c55e",
+                                values: powerHistoryRef.current.measured,
+                              },
+                            ]),
                         { key: "fwd_gain", label: "Fwd gain", color: "#818cf8", values: powerHistoryRef.current.forwardGain },
                       ]}
                     />

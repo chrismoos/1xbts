@@ -1,0 +1,36 @@
+{
+  "pilot_offset": 20,
+  "sector": 3,
+  "evdo": {
+    "enabled": false
+  },
+  "runtime": {
+    "tx_digital_backoff": 0.1
+  },
+  "time": {
+    "source": "radio"
+  },
+  "radio": {
+    "kind": "network",
+    "addr": "127.0.0.1:50710",
+    "data_host": "127.0.0.1",
+    "samples_per_packet": 2200,
+    "transport": "udp",
+    "rx_enabled": true,
+    "rx_sample_delay": 50
+  },
+  "iq_capture_dir": "captures-cell3",
+  "overhead": {
+    "base_id": 3
+  },
+  "abis": {
+    "bind_addr": "127.0.0.1:5624"
+  },
+  "management": {
+    "bind_addr": "127.0.0.1:17224"
+  },
+  "bearer": {
+    "bind_addr": "127.0.0.1:0",
+    "remote_addr": "127.0.0.1:17222"
+  }
+}

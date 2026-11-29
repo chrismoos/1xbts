@@ -82,6 +82,26 @@ pub struct BtsTrafficChannelHandle {
     pub sch_walsh_code: Option<u8>,
 }
 
+/// A traffic channel added to a call that is already on the air through
+/// another cell.
+#[derive(Clone)]
+pub struct HandoffLegRequest {
+    pub esn: u32,
+    pub for_rc: u8,
+    pub rev_rc: u8,
+    pub service_option: Option<u16>,
+    pub privacy: Option<std::sync::Arc<cdma_common::phy::long_code_privacy::LongCodePrivacy>>,
+    /// The call is on the private long code, so the added channel starts on
+    /// it in both directions.
+    pub private_active: bool,
+    /// One-way delay to the cell the mobile takes its timing from, in units
+    /// of 100 ns (A.S0003-A §7.24, CDMA Serving One Way Delay).
+    pub serving_delay_100ns: u16,
+    /// One-way delay to the added cell, in units of 100 ns (A.S0003-A §7.30,
+    /// CDMA Target One Way Delay).
+    pub target_delay_100ns: u16,
+}
+
 /// BSC-facing traffic bearer for a single BTS peer.
 ///
 /// The payload is an encoded Abis bearer traffic message. The UDP header is
@@ -138,6 +158,17 @@ pub trait BtsControlClient: Send + Sync {
         include_sch: bool,
         service_option: Option<u16>,
     ) -> Option<BtsTrafficChannelHandle>;
+
+    /// Allocate a traffic channel for a soft handoff addition. The BTS
+    /// transmits and searches for the mobile at once, with no assignment
+    /// message of its own.
+    async fn allocate_handoff_leg(
+        &self,
+        request: HandoffLegRequest,
+    ) -> Option<BtsTrafficChannelHandle> {
+        let _ = request;
+        None
+    }
 
     /// Deallocate an RC1 / RC3 forward traffic channel by Walsh code.
     /// Also frees any F-SCH bound to the same BTS-side session.

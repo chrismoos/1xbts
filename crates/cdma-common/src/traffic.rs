@@ -17,6 +17,22 @@ pub struct TrafficRxRequest {
     /// Per C.S0002-E §2.1.3.12.7: when true and rate is 1500 bps (RC3),
     /// the mobile only transmits R-FCH on PCGs {2,3,6,7,10,11,14,15}.
     pub rev_fch_gating_mode: bool,
+    /// Set when this base station is added to a call in soft handoff. The
+    /// mobile is already in traffic and sends no preamble.
+    pub join: Option<TrafficJoin>,
+}
+
+/// FPC_SUBCHAN_GAIN sent in the Extended Channel Assignment Message. A base
+/// station added in soft handoff sees no assignment message, so it applies
+/// the same value.
+pub const FPC_SUBCHAN_GAIN: u8 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrafficJoin {
+    /// Expected delay of the mobile's signal behind system time at this base
+    /// station, in chips: its delay behind the serving base station plus the
+    /// path to this one.
+    pub expected_delay_chips: u32,
 }
 
 /// Initial power-control weight for an RC1 forward traffic channel. A weight

@@ -1,0 +1,26 @@
+{
+  "total_zones": 1,
+  "bts_peers": [
+    {
+      "id": "cell-1",
+      "oam_endpoint": "http://127.0.0.1:17024",
+      "abis_addr": "127.0.0.1:5604",
+      "bearer_bind_addr": "127.0.0.1:17022",
+      "reg_zone": 0
+    },
+    {
+      "id": "cell-2",
+      "oam_endpoint": "http://127.0.0.1:17124",
+      "abis_addr": "127.0.0.1:5614",
+      "bearer_bind_addr": "127.0.0.1:17122",
+      "reg_zone": 1
+    },
+    {
+      "id": "cell-3",
+      "oam_endpoint": "http://127.0.0.1:17224",
+      "abis_addr": "127.0.0.1:5624",
+      "bearer_bind_addr": "127.0.0.1:17222",
+      "reg_zone": 2
+    }
+  ]
+}

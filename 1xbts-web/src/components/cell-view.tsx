@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { EvdoTxMode, type BtsConfig, type EvdoCarrierConfig, type OverheadConfig } from "@/lib/proto/bsc/v1/service";
+import { EvdoTxMode, TimeLock, TimeSource, type BtsConfig, type EvdoCarrierConfig, type OverheadConfig, type TimeStatus } from "@/lib/proto/bsc/v1/service";
 
 export interface TxRadioHealth {
   underflows?: number;
@@ -371,6 +371,69 @@ function authLabel(mode: number): string {
   return String(mode);
 }
 
+const TIME_SOURCE_LABEL: Partial<Record<TimeSource, string>> = {
+  [TimeSource.TIME_SOURCE_HOST_CLOCK]: "Host clock",
+  [TimeSource.TIME_SOURCE_GPS]: "GPS",
+};
+
+const TIME_LOCK_LABEL: Partial<Record<TimeLock, string>> = {
+  [TimeLock.TIME_LOCK_LOCKED]: "locked",
+  [TimeLock.TIME_LOCK_HOLDOVER]: "holdover",
+  [TimeLock.TIME_LOCK_UNLOCKED]: "unlocked",
+};
+
+function timeSourceLabel(status: TimeStatus | undefined) {
+  const source = status && TIME_SOURCE_LABEL[status.source];
+  if (!status || !source) return <span className="text-dimmed">unknown</span>;
+  const lock = TIME_LOCK_LABEL[status.lock];
+  return (
+    <>
+      {source}
+      {lock && <span className="text-dimmed"> · {lock}</span>}
+      {status.txMuted && (
+        <span className="block text-[11px] text-accent-red">
+          {status.lock === TimeLock.TIME_LOCK_UNLOCKED
+            ? "TX muted, GPS reference lost"
+            : "TX muted, time offset over limit"}
+        </span>
+      )}
+    </>
+  );
+}
+
+const PARTS_PER_BILLION_PER_PPM = 1000;
+const NANOS_PER_MICRO = 1000;
+
+function disciplinedClockRows(
+  status: TimeStatus | undefined,
+  carrierHz: number,
+): [React.ReactNode, React.ReactNode][] {
+  // A radio that reports its GPS receiver has these on the GPS card.
+  if (status?.oscillatorErrorPpb == null || status.gps) return [];
+  const ppm = status.oscillatorErrorPpb / PARTS_PER_BILLION_PER_PPM;
+  const carrierErrorHz = (status.oscillatorErrorPpb * carrierHz) / 1e9;
+  const rows: [React.ReactNode, React.ReactNode][] = [
+    [
+      "Radio oscillator",
+      <>
+        {ppm >= 0 ? "+" : "−"}
+        {Math.abs(ppm).toFixed(3)} ppm
+        <span className="block text-[11px] text-dimmed">
+          {Math.abs(carrierErrorHz).toFixed(0)} Hz at the carrier, corrected
+        </span>
+      </>,
+    ],
+  ];
+  if (status.pulseOffsetNs != null) {
+    rows.push(["GPS pulse offset", `${status.pulseOffsetNs.toFixed(0)} ns`]);
+  }
+  if (status.uncertaintyNs != null) {
+    const micros = status.uncertaintyNs / NANOS_PER_MICRO;
+    rows.push(["Time uncertainty", micros < 1 ? `${status.uncertaintyNs} ns` : `${micros.toFixed(1)} µs`]);
+  }
+  return rows;
+}
+
 export function ConfigurationSection({ config, softwareVersion }: { config: BtsConfig; softwareVersion?: string }) {
   const overhead: OverheadConfig | undefined = config.overhead;
   if (!overhead) return null;
@@ -379,7 +442,7 @@ export function ConfigurationSection({ config, softwareVersion }: { config: BtsC
   const tz = config.timezoneStatus;
   const ltmOff = tz?.ltmOff ?? overhead.ltmOff;
   const daylt = tz ? tz.daylt : overhead.daylt;
-  const lpSec = tz?.lpSec ?? overhead.lpSec;
+  const lpSec = config.timeStatus?.leapSeconds ?? tz?.lpSec ?? overhead.lpSec;
   const channelFields = [overhead.cdmaFreq != null && "CDMA_FREQ", overhead.extCdmaFreq != null && "EXT_CDMA_FREQ"]
     .filter(Boolean)
     .join(" · ");
@@ -428,6 +491,8 @@ export function ConfigurationSection({ config, softwareVersion }: { config: BtsC
         <Group title="Time">
           <Kv
             rows={[
+              ["System time source", timeSourceLabel(config.timeStatus)],
+              ...disciplinedClockRows(config.timeStatus, config.txCenterFrequencyHz),
               ["Time zone", tz?.tz ? <>{tz.tz}{config.timezone?.source && <span className="block text-[11px] text-dimmed">from {config.timezone.source}</span>}</> : <span className="text-dimmed">fixed offset</span>],
               ["Local offset", `${utcOffset(ltmOff)} (${ltmOff})`, "LTM_OFF"],
               ["Daylight saving", daylt ? "Yes" : "No", "DAYLT"],
@@ -440,7 +505,31 @@ export function ConfigurationSection({ config, softwareVersion }: { config: BtsC
   );
 }
 
-export function TransmitterSection({ config }: { config: BtsConfig }) {
+function EditBackoffButton({ onClick }: { onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onClick();
+      }}
+      className="ml-1.5 rounded px-1 text-accent-indigo-text hover:bg-accent-indigo-bg"
+      title="Change the TX digital backoff"
+      aria-label="Change the TX digital backoff"
+    >
+      ✎
+    </button>
+  );
+}
+
+export function TransmitterSection({
+  config,
+  onEditBackoff,
+}: {
+  config: BtsConfig;
+  onEditBackoff?: () => void;
+}) {
   const pilot = config.pilot?.powerFraction ?? 0;
   const paging = config.paging?.powerFraction ?? 0;
   const sync = config.sync?.powerFraction ?? 0;
@@ -449,7 +538,13 @@ export function TransmitterSection({ config }: { config: BtsConfig }) {
   const backoff = `×${config.txDigitalBackoff.toFixed(2)}${backoffDb != null ? ` (${backoffDb.toFixed(1)} dB)` : ""}`;
   const oversample = config.chipRateHz ? Math.round(config.txSampleRateHz / config.chipRateHz) : null;
   return (
-    <Fold title="Transmitter" summary={`${config.spreadingRate.toUpperCase()} · ${(config.txSampleRateHz / 1e6).toFixed(4)} Msps · backoff ${backoff}`}>
+    <Fold title="Transmitter" summary={
+        <>
+          {`${config.spreadingRate.toUpperCase()} · ${(config.txSampleRateHz / 1e6).toFixed(4)} Msps · backoff ${backoff}`}
+          {onEditBackoff && <EditBackoffButton onClick={onEditBackoff} />}
+        </>
+      }
+    >
       <div className="grid grid-cols-1 gap-6 md:grid-cols-3">
         <Group title="Waveform">
           <Kv
@@ -469,7 +564,13 @@ export function TransmitterSection({ config }: { config: BtsConfig }) {
               ["RX center", mhz(config.rxCenterFrequencyHz)],
               ["Bandwidth", mhz(config.txBandwidthHz, 2)],
               ["Band subclass", config.bandSubclass],
-              ["Digital backoff", backoff],
+              [
+                "Digital backoff",
+                <>
+                  {backoff}
+                  {onEditBackoff && <EditBackoffButton onClick={onEditBackoff} />}
+                </>,
+              ],
             ]}
           />
         </Group>
