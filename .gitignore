@@ -13,7 +13,7 @@ test/capture/*
 .vscode
 .claude/
 .worktrees
-config/*.local.json
+config/**/**.local.json
 config/femto/segw/
 config/femto-segw/femto.local.json
 config/femto-segw/swanctl/
