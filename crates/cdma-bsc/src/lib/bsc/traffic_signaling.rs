@@ -442,7 +442,14 @@ impl Bsc {
                     trigger
                 );
             }
-            if (is_packet_data || service_option == cdma_common::consts::SERVICE_OPTION_OTASP)
+            let msc_awaits_assignment = is_packet_data
+                || matches!(
+                    service_option,
+                    cdma_common::consts::SERVICE_OPTION_OTASP
+                        | cdma_common::consts::SERVICE_OPTION_SMS
+                        | cdma_common::consts::SERVICE_OPTION_SMS_RS2
+                );
+            if msc_awaits_assignment
                 && should_send_assignment_complete
                 && let Some(call_id) = a1_call_id
             {

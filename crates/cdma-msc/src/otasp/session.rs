@@ -293,10 +293,9 @@ impl OtaspSession {
         service_option: u16,
         hlr: Option<ResolvedSubscriberInput>,
     ) -> Self {
-        // Always include NAM blocks in the plan for read-back (Configuration
-        // Request only). `do_download` controls whether we also send a
-        // Download Request after. Home System Tag is only included when the
-        // operator wants to write it — no read-only diagnostic value yet.
+        // NAM and MMS URI blocks are always read back with a Configuration
+        // Request. `do_download` controls whether a Download Request follows.
+        // Home System Tag is only included when it is written.
         let mut plan = vec![
             PlanStep {
                 target: WriteTarget::CdmaAnalogNam,
@@ -317,12 +316,10 @@ impl OtaspSession {
                 do_download: true,
             });
         }
-        if cfg.writes.mms_uri && !cfg.mms.uri.is_empty() {
-            plan.push(PlanStep {
-                target: WriteTarget::MmsUri,
-                do_download: true,
-            });
-        }
+        plan.push(PlanStep {
+            target: WriteTarget::MmsUri,
+            do_download: cfg.writes.mms_uri && !cfg.mms.uri.is_empty(),
+        });
         // PRL push: only include when we actually have bytes to send.
         // `coordinator::resolve_prl_for_subscriber` populates
         // `hlr.prl_bytes` when an override or default PRL is configured.
@@ -3476,6 +3473,90 @@ mod tests {
             &nam_config_resp_bytes(BLOCK_CDMA_NAM, cdma_nam_block_with_max_sid_nid(4)),
             rec,
         );
+    }
+
+    #[test]
+    fn mms_uri_is_read_back_when_its_write_is_disabled() {
+        use cdma_otasp::message::mms::{
+            MmsConfigurationRequest, MmsConfigurationResponse, MmsParamBlock, MmsUriEntry,
+            MmsUriParameters,
+        };
+        use cdma_otasp::message::protocol_capability::{FeatureCapability, feature_id};
+        let pcap = ProtocolCapabilityResponse {
+            mob_firm_rev: 0x0001,
+            mob_model: 0x42,
+            features: vec![
+                FeatureCapability {
+                    feature_id: feature_id::NAM_DOWNLOAD,
+                    feature_p_rev: 2,
+                },
+                FeatureCapability {
+                    feature_id: feature_id::OTASP,
+                    feature_p_rev: 1,
+                },
+                FeatureCapability {
+                    feature_id: feature_id::MMS,
+                    feature_p_rev: 1,
+                },
+            ],
+            band_mode_cap: BandModeCap::from_byte(0b0100_0000),
+            additional_trailing: vec![],
+        }
+        .encode()
+        .unwrap();
+        let writes = OtaspWritesConfig {
+            cdma_analog_nam: false,
+            mdn: false,
+            cdma_nam: false,
+            home_system_tag: false,
+            mms_uri: false,
+            prl: false,
+            a_key: false,
+        };
+        let (mut sess, mut rec) = start_session(writes);
+        sess.on_inbound(&pcap, &mut rec);
+        sess.on_inbound(&validation_resp_accept_bytes(), &mut rec);
+        step_through_nam_readbacks(&mut sess, &mut rec);
+
+        let mms_request = MmsConfigurationRequest {
+            block_ids: vec![BLOCK_MMS_URI],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(rec.outbound.last().unwrap().bytes, mms_request);
+
+        let current = MmsUriParameters {
+            entries: vec![MmsUriEntry {
+                entry_idx: 0,
+                uri: "http://mms.example/".to_string(),
+            }],
+        }
+        .encode()
+        .unwrap();
+        let mms_response = MmsConfigurationResponse {
+            blocks: vec![MmsParamBlock {
+                block_id: BLOCK_MMS_URI,
+                param_data: current,
+            }],
+            results: vec![ResultCode::Accepted],
+        }
+        .encode()
+        .unwrap();
+        sess.on_inbound(&mms_response, &mut rec);
+
+        assert!(rec.events.iter().any(|e| matches!(
+            e,
+            OtaspEvent::NamReadback { block_id: BLOCK_MMS_URI, fields, .. }
+                if fields == &[("Current".to_string(), "[0]=http://mms.example/".to_string())]
+        )));
+        assert_eq!(
+            rec.outbound.last().unwrap().bytes,
+            CommitRequest.encode(),
+            "no MMS Download is sent when the write is disabled"
+        );
+        let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+        assert_eq!(outcome.completed_blocks, 0);
     }
 
     #[test]

@@ -1,4 +1,6 @@
 # HEAD
+- OTASP always reads back the MMS URI.
+- Fixed MT SMS on a newly paged traffic channel (was never sent, so MMS notifications arrived only after several retries).
 - Fix issue with MMS failing to lookup MSISDN.
   Migration: if `MGMT_GRPC_ADDR` is set for `fou-nat`, point it to the MSC management endpoint (default port `17017`).
 - Multiple PCFs can reuse A10 session keys on separate peer IP addresses.

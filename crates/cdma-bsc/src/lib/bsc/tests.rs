@@ -3528,6 +3528,43 @@ async fn duplicate_reverse_traffic_data_burst_is_acked_but_not_reprocessed() {
 }
 
 #[tokio::test]
+async fn sms_service_connect_completion_sends_assignment_complete() {
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(16);
+    let (mut bsc, _traffic_rx, walsh_code) = test_bsc_with_active_traffic_channel_and_msc_client(
+        SERVICE_OPTION_SMS,
+        Arc::new(msc_client),
+    )
+    .await;
+    bsc.mobiles.update_tc(TEST_CELL, walsh_code, |_, tc| {
+        tc.a1_call_id = Some(42);
+        tc.channel_state = ChannelState::ServiceConnecting {
+            sc_sent_at: Instant::now(),
+        };
+    });
+
+    let mut completion = test_access_event();
+    completion.message_id = MessageId::ServiceConnectCompletion;
+    completion.msg_type_name = "Service Connect Completion Message".to_string();
+    completion.msg_seq = Some(0);
+    completion.valid_ack = true;
+    completion.ack_seq = Some(0);
+    completion.traffic_walsh_code = Some(walsh_code);
+    bsc.inject_access_event(completion).await;
+
+    let outbound = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let message = msc_endpoint.recv_from_bsc().await.unwrap();
+            if message.message_type() == cdma_ios::MessageType::AssignmentComplete {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("SMS Service Connect Completion should send A1 Assignment Complete");
+    assert_eq!(outbound.call_id(), Some(42));
+}
+
+#[tokio::test]
 async fn traffic_mo_sms_without_cached_subscriber_is_forwarded_to_the_msc() {
     let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(16);
     let (mut bsc, mut traffic_rx, walsh_code) =
