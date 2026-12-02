@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "HTTP sidecar that maps mobile peer IPs to MSISDNs via the PDSN management gRPC service. Called by nginx (auth_request) in fou-nat to inject an authoritative X-1xBTS-MSISDN header into proxied requests."
+description = "HTTP sidecar that maps mobile peer IPs to MSISDNs via the MSC management gRPC service. Called by nginx (auth_request) in fou-nat to inject an authoritative X-1xBTS-MSISDN header into proxied requests."
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

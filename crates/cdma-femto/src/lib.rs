@@ -150,7 +150,8 @@ impl FemtoService {
         let ingress = packet::FemtoPacketIngress::new(&config.packet);
         let base_station = base_station::FemtoBaseStationService::new(&config);
         let served_cells = base_station.cells_handle();
-        let bsc_management = management::FemtoBscManagementService::new(cell_state.clone());
+        let bsc_management = management::FemtoBscManagementService::new(cell_state.clone())
+            .with_cell_registry(shared_registry.clone(), config.fcs.node_id.clone());
         let bts_management =
             management::FemtoBtsManagementService::new(&config, cell_state.clone());
         let femto_management = management::FemtoCellManagementService::new(

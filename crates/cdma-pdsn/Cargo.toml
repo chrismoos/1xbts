@@ -18,6 +18,7 @@ cdma-hlr = { path = "../cdma-hlr" }
 cdma-events = { path = "../cdma-events" }
 cdma-packet = { path = "../cdma-packet" }
 base64 = "0.22"
+prost = "0.13"
 prost-types = "0.13"
 log = "0.4"
 env_logger = "0.11"
@@ -28,6 +29,9 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.13"
 clap = { version = "4", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+tonic-build = "0.13"
 
 [dev-dependencies]
 tokio-stream = { version = "0.1", features = ["net"] }

@@ -565,6 +565,18 @@ impl proto::hlr_service_server::HlrService for HlrServiceImpl {
         }))
     }
 
+    async fn resolve_subscriber_by_imsi(
+        &self,
+        request: Request<proto::ResolveSubscriberByImsiRequest>,
+    ) -> Result<Response<proto::ResolveSubscriberByImsiResponse>, Status> {
+        let req = request.into_inner();
+        model::validate_imsi(&req.imsi).map_err(|e| HLR.invalid_field("imsi", e))?;
+        let subscriber = self.repo.resolve_subscriber_by_imsi(&req.imsi).await?;
+        Ok(Response::new(proto::ResolveSubscriberByImsiResponse {
+            subscriber,
+        }))
+    }
+
     async fn resolve_subscriber_by_registered_imsi(
         &self,
         request: Request<proto::ResolveSubscriberByRegisteredImsiRequest>,

@@ -1374,12 +1374,14 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
+ "prost",
  "prost-types",
  "serde",
  "serde_json",
  "tokio",
  "tokio-stream",
  "tonic",
+ "tonic-build",
  "tracing-subscriber",
 ]
 

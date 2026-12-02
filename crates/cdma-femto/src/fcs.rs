@@ -61,7 +61,7 @@ pub struct FemtoImsiMapper {
 }
 
 impl FemtoImsiMapper {
-    const FULL_IMSI_DIGITS: usize = 15;
+    pub(crate) const FULL_IMSI_DIGITS: usize = 15;
     const IMSI_S_DIGITS: usize = 10;
 
     pub fn new(mcc: &str, imsi_11_12: &str) -> Result<Self, FcsError> {

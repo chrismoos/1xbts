@@ -103,7 +103,8 @@ pub async fn run_node(
         &config.base_stations,
         &config.packet_endpoint,
         &config.pcf_endpoint,
-    );
+    )
+    .with_base_station_registry(base_stations.clone());
     {
         let net_mgmt = net_mgmt.clone();
         let closed = config.access.closed();

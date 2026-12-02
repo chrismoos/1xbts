@@ -26,6 +26,158 @@ pub use session::{
     PdsnTimerPolicy, Result,
 };
 
+#[allow(dead_code)]
+mod identity_proto {
+    pub mod bsc {
+        pub mod v1 {
+            tonic::include_proto!("bsc.v1");
+        }
+    }
+    pub mod bsc_management {
+        pub mod v1 {
+            tonic::include_proto!("bsc_management.v1");
+        }
+    }
+    pub mod bts_management {
+        pub mod v1 {
+            tonic::include_proto!("bts_management.v1");
+        }
+    }
+    pub mod an {
+        pub mod v1 {
+            tonic::include_proto!("an.v1");
+        }
+    }
+    pub mod events {
+        pub mod v1 {
+            tonic::include_proto!("events.v1");
+        }
+    }
+    pub mod packet {
+        pub mod v1 {
+            tonic::include_proto!("packet.v1");
+        }
+    }
+    pub mod pcf {
+        pub mod v1 {
+            tonic::include_proto!("pcf.v1");
+        }
+    }
+    pub mod pcf_management {
+        pub mod v1 {
+            tonic::include_proto!("pcf_management.v1");
+        }
+    }
+    pub mod pdsn_management {
+        pub mod v1 {
+            tonic::include_proto!("pdsn_management.v1");
+        }
+    }
+    pub mod management {
+        pub mod v1 {
+            tonic::include_proto!("management.v1");
+        }
+    }
+    pub mod mgmt {
+        pub mod v1 {
+            tonic::include_proto!("mgmt.v1");
+        }
+    }
+}
+
+const CELL_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+const IMSI_S_DIGITS: usize = 10;
+const MCC_DIGITS: usize = 3;
+const IMSI_11_12_DIGITS: usize = 2;
+
+struct PacketSubscriberLookup {
+    msc: Option<tonic::transport::Channel>,
+    hlr: cdma_hlr::repository::GrpcHlrRepository,
+}
+
+#[tonic::async_trait]
+impl cdma_packet::grpc::PacketSubscriberLookup for PacketSubscriberLookup {
+    async fn resolve_packet_identity(
+        &self,
+        session: &cdma_packet::proto::PacketSessionInfo,
+    ) -> std::result::Result<Option<(String, String, String)>, tonic::Status> {
+        use cdma_hlr::repository::HlrRepository;
+        use identity_proto::bsc_management::v1::GetCellsByPeerIpRequest;
+        use identity_proto::mgmt::v1::network_management_service_client::NetworkManagementServiceClient;
+        let (Some(msc), Some(peer)) = (&self.msc, &session.pcf_peer_ip) else {
+            return Ok(None);
+        };
+        if session.mn_id.len() != IMSI_S_DIGITS {
+            return Ok(None);
+        }
+        let resolved = NetworkManagementServiceClient::new(msc.clone())
+            .get_cells_by_peer_ip(GetCellsByPeerIpRequest {
+                peer_ip: peer.clone(),
+            })
+            .await?
+            .into_inner();
+        let Some(imsi) = packet_imsi_from_cells(&session.mn_id, &resolved.cells) else {
+            return Ok(None);
+        };
+        if resolved.node_id.is_empty() {
+            return Ok(None);
+        }
+        let sub = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.hlr.resolve_registered_imsi(&imsi, &resolved.node_id),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("HLR registration lookup timed out"))??;
+        Ok(sub
+            .filter(|s| s.subscriber.status == cdma_hlr::model::SubscriberStatus::Active)
+            .map(|s| {
+                (
+                    s.subscriber.subscriber_id.to_string(),
+                    s.subscriber.phone_number,
+                    imsi,
+                )
+            }))
+    }
+    async fn resolve(
+        &self,
+        imsi: &str,
+    ) -> std::result::Result<Option<(String, String)>, tonic::Status> {
+        use cdma_hlr::repository::HlrRepository;
+        const LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+        let resolved =
+            tokio::time::timeout(LOOKUP_TIMEOUT, self.hlr.resolve_subscriber_by_imsi(imsi))
+                .await
+                .map_err(|_| tonic::Status::deadline_exceeded("HLR IMSI lookup timed out"))??;
+        Ok(resolved.map(|subscriber| (subscriber.subscriber_id, subscriber.phone_number)))
+    }
+}
+
+fn packet_imsi_from_cells(
+    mn_id: &str,
+    cells: &[identity_proto::bsc_management::v1::PeerCellInfo],
+) -> Option<String> {
+    let first = cells.first()?;
+    if mn_id.len() != IMSI_S_DIGITS
+        || !mn_id.bytes().all(|b| b.is_ascii_digit())
+        || first.mcc_digits.len() != MCC_DIGITS
+        || first.imsi_11_12_digits.len() != IMSI_11_12_DIGITS
+        || !first
+            .mcc_digits
+            .bytes()
+            .chain(first.imsi_11_12_digits.bytes())
+            .all(|b| b.is_ascii_digit())
+        || cells.iter().any(|cell| {
+            cell.mcc_digits != first.mcc_digits || cell.imsi_11_12_digits != first.imsi_11_12_digits
+        })
+    {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}",
+        first.mcc_digits, first.imsi_11_12_digits, mn_id
+    ))
+}
+
 pub fn build_packet_service(
     cfg: &PdsnNodeConfig,
 ) -> std::result::Result<Arc<cdma_packet::grpc::PacketServiceImpl>, String> {
@@ -78,6 +230,21 @@ pub fn build_packet_service_with_sink(
     .with_ppp_session_cache(Duration::from_secs(cfg.ppp_session_timeout_secs));
     if let Some(sink) = lifecycle_sink {
         service = service.with_lifecycle_sink(sink);
+    }
+    if let Some(endpoint) = cfg.hlr_endpoint.as_deref() {
+        let repo = cdma_hlr::repository::GrpcHlrRepository::connect_lazy(endpoint)
+            .map_err(|error| format!("PDSN HLR endpoint: {error}"))?;
+        let msc = cfg
+            .msc_management_endpoint
+            .as_ref()
+            .map(|url| {
+                tonic::transport::Endpoint::from_shared(url.clone())
+                    .map(|ep| ep.timeout(CELL_LOOKUP_TIMEOUT).connect_lazy())
+            })
+            .transpose()
+            .map_err(|e| format!("MSC management endpoint: {e}"))?;
+        service =
+            service.with_subscriber_lookup(Arc::new(PacketSubscriberLookup { hlr: repo, msc }));
     }
     Ok(Arc::new(service))
 }
@@ -185,6 +352,28 @@ fn resolve_remote_endpoint(remote: &str) -> std::result::Result<SocketAddr, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_imsi_requires_consistent_cell_prefixes() {
+        use identity_proto::bsc_management::v1::PeerCellInfo;
+        let cell = PeerCellInfo {
+            cell: None,
+            mcc_digits: "310".into(),
+            imsi_11_12_digits: "00".into(),
+        };
+        let other = PeerCellInfo {
+            mcc_digits: "311".into(),
+            ..cell.clone()
+        };
+        assert_eq!(
+            packet_imsi_from_cells("0123456789", &[cell.clone(), cell.clone()]).as_deref(),
+            Some("310000123456789")
+        );
+        assert!(packet_imsi_from_cells("0123456789", &[cell.clone(), other]).is_none());
+        assert!(packet_imsi_from_cells("0123456789", &[]).is_none());
+        assert!(packet_imsi_from_cells("012345678x", std::slice::from_ref(&cell)).is_none());
+        assert!(packet_imsi_from_cells("311020123456789", &[cell]).is_none());
+    }
 
     #[test]
     fn packet_transport_config_maps_tun() {

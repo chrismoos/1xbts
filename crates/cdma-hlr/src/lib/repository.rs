@@ -103,6 +103,13 @@ pub trait HlrRepository: Send + Sync {
         identity: &MobileIdentityKey,
     ) -> Result<Option<ResolvedSubscriber>, String>;
 
+    async fn resolve_subscriber_by_imsi(
+        &self,
+        _imsi: &str,
+    ) -> Result<Option<proto::SubscriberSummary>, tonic::Status> {
+        Err(HLR_REPO.not_supported("imsi_lookup", "IMSI lookup is not supported by this HLR"))
+    }
+
     async fn resolve_registered_imsi(
         &self,
         _imsi: &str,
@@ -1149,6 +1156,20 @@ impl HlrRepository for GrpcHlrRepository {
             response.primary_identity,
             response.binding,
         )
+    }
+
+    async fn resolve_subscriber_by_imsi(
+        &self,
+        imsi: &str,
+    ) -> Result<Option<proto::SubscriberSummary>, tonic::Status> {
+        let response = self
+            .client()
+            .resolve_subscriber_by_imsi(proto::ResolveSubscriberByImsiRequest {
+                imsi: imsi.to_owned(),
+            })
+            .await?
+            .into_inner();
+        Ok(response.subscriber)
     }
 
     async fn resolve_registered_imsi(
@@ -2876,6 +2897,36 @@ impl HlrRepository for PostgresHlrRepository {
         let subscriber: Subscriber = row.try_into()?;
         let sid = subscriber.subscriber_id;
         Ok(Some(self.assemble_resolved(subscriber, sid).await?))
+    }
+
+    async fn resolve_subscriber_by_imsi(
+        &self,
+        imsi: &str,
+    ) -> Result<Option<proto::SubscriberSummary>, tonic::Status> {
+        validate_imsi(imsi).map_err(|e| HLR_REPO.invalid_field("imsi", e))?;
+        let rows = sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT subscriber_id, phone_number, status FROM subscribers
+             WHERE subscriber_id IN (SELECT subscriber_id FROM subscriber_identities WHERE imsi = $1)
+             LIMIT 2",
+        ).bind(imsi).fetch_all(&self.pool).await.map_err(|error| {
+            log::error!("HLR IMSI lookup failed: {error}");
+            HLR_REPO.database()
+        })?;
+        match rows.as_slice() {
+            [(id, number, status)] if status == SubscriberStatus::Active.as_str() => {
+                Ok(Some(proto::SubscriberSummary {
+                    subscriber_id: id.to_string(),
+                    phone_number: number.clone(),
+                }))
+            }
+            [] | [_] => Ok(None),
+            _ => Err(HLR_REPO
+                .precondition(
+                    cdma_rpc_error::ErrorReason::IdentityAmbiguous,
+                    "More than one subscriber has this IMSI",
+                )
+                .status()),
+        }
     }
 
     async fn resolve_registered_imsi(

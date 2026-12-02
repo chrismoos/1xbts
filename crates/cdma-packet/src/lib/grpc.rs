@@ -31,6 +31,17 @@ struct PacketSessionEntry {
     task_handle: JoinHandle<()>,
 }
 
+#[tonic::async_trait]
+pub trait PacketSubscriberLookup: Send + Sync {
+    async fn resolve_packet_identity(
+        &self,
+        _session: &PacketSessionInfo,
+    ) -> Result<Option<(String, String, String)>, Status> {
+        Ok(None)
+    }
+    async fn resolve(&self, imsi: &str) -> Result<Option<(String, String)>, Status>;
+}
+
 #[derive(Clone)]
 pub struct PacketServiceImpl {
     sessions: Arc<Mutex<HashMap<String, PacketSessionEntry>>>,
@@ -38,6 +49,7 @@ pub struct PacketServiceImpl {
     fou_tunnel: Option<Arc<FouTunnel>>,
     fou_tcp_tunnel: Option<Arc<FouTcpTunnel>>,
     allocator: Arc<dyn IpAllocator>,
+    subscriber_lookup: Option<Arc<dyn PacketSubscriberLookup>>,
     lifecycle_sink: Arc<dyn SessionLifecycleSink>,
     ppp_session_store: Option<Arc<PppSessionStore>>,
     ppp_session_timeout: Duration,
@@ -55,6 +67,7 @@ impl PacketServiceImpl {
             fou_tunnel,
             fou_tcp_tunnel,
             allocator: Arc::new(SubnetIpAllocator::default_subnet()),
+            subscriber_lookup: None,
             lifecycle_sink: Arc::new(NullSink),
             ppp_session_store: None,
             ppp_session_timeout: Duration::ZERO,
@@ -73,6 +86,7 @@ impl PacketServiceImpl {
             fou_tunnel,
             fou_tcp_tunnel,
             allocator,
+            subscriber_lookup: None,
             lifecycle_sink: Arc::new(NullSink),
             ppp_session_store: None,
             ppp_session_timeout: Duration::ZERO,
@@ -84,6 +98,11 @@ impl PacketServiceImpl {
     /// installed sink.
     pub fn with_lifecycle_sink(mut self, sink: Arc<dyn SessionLifecycleSink>) -> Self {
         self.lifecycle_sink = sink;
+        self
+    }
+
+    pub fn with_subscriber_lookup(mut self, lookup: Arc<dyn PacketSubscriberLookup>) -> Self {
+        self.subscriber_lookup = Some(lookup);
         self
     }
 
@@ -258,15 +277,19 @@ impl PacketServiceImpl {
     }
 
     pub fn find_session_by_peer_ip(&self, peer_ip: &str) -> Option<PacketSessionInfo> {
-        let sessions = self.sessions.lock().unwrap();
-        for (id, entry) in sessions.iter() {
-            let status = entry.status.lock().unwrap();
-            let info = to_proto_session_info(id, &status);
-            if info.peer_ip == peer_ip {
-                return Some(info);
-            }
+        if peer_ip.is_empty() {
+            return None;
         }
-        None
+        let sessions = self.sessions.lock().unwrap();
+        let mut matches = sessions.iter().filter_map(|(id, entry)| {
+            if entry.task_handle.is_finished() {
+                return None;
+            }
+            let status = entry.status.lock().unwrap();
+            (status.peer_ip == peer_ip).then(|| to_proto_session_info(id, &status))
+        });
+        let session = matches.next()?;
+        matches.next().is_none().then_some(session)
     }
 }
 
@@ -399,6 +422,8 @@ fn to_proto_session_info(session_id: &str, status: &SessionStatus) -> PacketSess
         subscriber_imsi: status.subscriber_imsi.clone(),
         nai: status.nai.clone(),
         pcf_session_id: status.a10.map(|a10| a10.pcf_session_id),
+        registration_id: status.a10.map(|a10| a10.registration_id),
+        pcf_peer_ip: status.a10.map(|a10| a10.pcf_peer_ip.to_string()),
         mn_session_reference_id: status.a10.map(|a10| u32::from(a10.mn_session_reference_id)),
         traffic_walsh_code: status.traffic_walsh_code,
         rlp_state: status.rlp_state.clone(),
@@ -458,7 +483,36 @@ impl PacketService for PacketServiceImpl {
         request: Request<GetSessionByIpRequest>,
     ) -> Result<Response<GetSessionByIpResponse>, Status> {
         let peer_ip = request.into_inner().peer_ip;
-        let session = self.find_session_by_peer_ip(&peer_ip);
+        let mut session = self.find_session_by_peer_ip(&peer_ip);
+        if let (Some(info), Some(lookup)) = (session.as_mut(), &self.subscriber_lookup)
+            && info.pcf_peer_ip.is_some()
+        {
+            let resolved = if !info.subscriber_imsi.is_empty() {
+                lookup
+                    .resolve(&info.subscriber_imsi)
+                    .await?
+                    .map(|(id, number)| (id, number, info.subscriber_imsi.clone()))
+            } else if info.mn_id.len() == 10 {
+                lookup.resolve_packet_identity(info).await?
+            } else {
+                None
+            };
+            let current = self.find_session_by_peer_ip(&peer_ip);
+            if !current.as_ref().is_some_and(|s| {
+                s.registration_id == info.registration_id
+                    && s.session_id == info.session_id
+                    && s.subscriber_imsi == info.subscriber_imsi
+                    && s.subscriber_id == info.subscriber_id
+            }) {
+                session = None;
+            } else if let Some((id, number, imsi)) = resolved
+                && (info.subscriber_id.is_empty() || info.subscriber_id == id)
+            {
+                info.subscriber_imsi = imsi;
+                info.subscriber_id = id;
+                info.phone_number = number;
+            }
+        }
         Ok(Response::new(GetSessionByIpResponse { session }))
     }
 
@@ -537,6 +591,8 @@ mod tests {
                     mn_id_source: Some("a11".to_string()),
                     subscriber_imsi: None,
                     a10: Some(crate::session_task::A10Reference {
+                        registration_id: 1,
+                        pcf_peer_ip: std::net::Ipv4Addr::LOCALHOST.into(),
                         pcf_session_id: 42,
                         mn_session_reference_id: 1,
                     }),
@@ -554,6 +610,7 @@ mod tests {
         assert_eq!(listed.imsi, "");
         assert_eq!(listed.mn_id, "310556898017332");
         assert_eq!(listed.mn_id_source(), MnIdSource::A11);
+        assert_eq!(listed.pcf_peer_ip.as_deref(), Some("127.0.0.1"));
         assert_eq!(listed.pcf_session_id, Some(42));
         assert_eq!(listed.mn_session_reference_id, Some(1));
 

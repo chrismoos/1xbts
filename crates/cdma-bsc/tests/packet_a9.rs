@@ -44,6 +44,10 @@ async fn packet_session_sets_up_a8_runs_rlp_and_releases() {
         1,
         "the PDSN runs PPP for the session"
     );
+    let session = core.packet_service.list_all_sessions().pop().unwrap();
+    assert_eq!(session.imsi, "310009176936269");
+    assert_eq!(session.subscriber_imsi, "310009176936269");
+    assert_eq!(session.mn_id, "310009176936269");
     assert!(client.set_sch_active("w12", true, 12_345).await.is_err());
     client.set_sch_active("w12", true, 19_200).await.unwrap();
     client.set_sch_active("w12", false, 19_200).await.unwrap();

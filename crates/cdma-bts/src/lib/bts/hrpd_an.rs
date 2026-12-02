@@ -2696,6 +2696,7 @@ mod tests {
             ),
             a11_security: test_a11_security_config(),
             a11_peers: Vec::new(),
+            msc_management_endpoint: None,
             packet,
             ppp_session_timeout_secs: 1_800,
             events_endpoint: None,

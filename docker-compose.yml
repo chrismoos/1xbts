@@ -73,10 +73,7 @@ services:
       SPEEDTEST_UPSTREAM: "http://speedtest:5656"
       LOCAL_DNS_ZONE: "local.1xbts.org"
       UNBOUND_FORWARD_ADDRS: ${UNBOUND_FORWARD_ADDRS:-8.8.8.8}
-      # Used by the edge-resolver sidecar to look up subscriber MSISDN
-      # via the BSC's PdsnManagementService facade for the X-1xBTS-MSISDN
-      # header it injects into MMSC traffic.
-      MGMT_GRPC_ADDR: "${MGMT_GRPC_ADDR:-host.docker.internal:17016}"
+      MGMT_GRPC_ADDR: "${MGMT_GRPC_ADDR:-host.docker.internal:17017}"
       # Openwave UP.Link (HDTP) gateway. Comma-separated IP:port endpoints the
       # handset dials for its provisioned proxy are DNAT'd to the local gateway,
       # which browses the web and returns HDML. Set HDTP_ENABLE=0 to disable.

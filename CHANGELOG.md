@@ -1,4 +1,7 @@
 # HEAD
+- Fix issue with MMS failing to lookup MSISDN.
+  Migration: if `MGMT_GRPC_ADDR` is set for `fou-nat`, point it to the MSC management endpoint (default port `17017`).
+- Multiple PCFs can reuse A10 session keys on separate peer IP addresses.
 - Added soft handoff for voice calls between cells on one carrier. The BSC sets each cell's neighbors and registration zone from `bsc.json`, and pages reach every cell in the mobile's zone.
 - Added GPS time for UHD radios (`"gps": "pps"` or `"gpsdo"` in the radio config), and a `time` block in `bts.json` that selects the system time source. LP_SEC now comes from the time source, so `overhead.lp_sec` can be removed.
 - Improved error logging when a component started by `cdma-nib` fails.

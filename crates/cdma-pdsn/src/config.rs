@@ -394,6 +394,8 @@ pub struct PdsnNodeConfig {
     /// A peer whose SPI matches none of these falls back to `a11_security`.
     #[serde(default)]
     pub a11_peers: Vec<A11PeerSecurityConfig>,
+    #[serde(default)]
+    pub msc_management_endpoint: Option<String>,
     /// Legacy packet-data transport (TUN or FOU). Will be superseded by
     /// the A10 GRE bearer.
     #[serde(default)]
@@ -502,6 +504,7 @@ mod tests {
             a11: default_a11(),
             a11_security: test_a11_security_config(),
             a11_peers: Vec::new(),
+            msc_management_endpoint: None,
             packet: PacketTransportConfig::default(),
             ppp_session_timeout_secs: DEFAULT_PPP_SESSION_TIMEOUT_SECS,
             events_endpoint: None,

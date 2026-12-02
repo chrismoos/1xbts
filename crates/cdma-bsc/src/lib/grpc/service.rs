@@ -2323,6 +2323,52 @@ impl BtsManagementService for BscServiceImpl {
 
 #[tonic::async_trait]
 impl BscManagementService for BscServiceImpl {
+    async fn get_cells_by_peer_ip(
+        &self,
+        request: Request<super::bsc_management_proto::GetCellsByPeerIpRequest>,
+    ) -> Result<Response<super::bsc_management_proto::GetCellsByPeerIpResponse>, Status> {
+        let ip: std::net::IpAddr = request
+            .into_inner()
+            .peer_ip
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid peer IP address"))?;
+        let mut cells = Vec::new();
+        for peer in self.state.bts.peer_summaries() {
+            let Some(cell) = peer.cell else { continue };
+            let Ok(endpoint) = tonic::transport::Endpoint::from_shared(peer.oam_endpoint) else {
+                continue;
+            };
+            let Some(host) = endpoint.uri().host() else {
+                continue;
+            };
+            let port = endpoint.uri().port_u16().unwrap_or_default();
+            let addresses = tokio::time::timeout(
+                Duration::from_secs(1),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await;
+            let Ok(Ok(mut addresses)) = addresses else {
+                continue;
+            };
+            if !addresses.any(|address| address.ip() == ip) {
+                continue;
+            }
+            let params = self.state.bts.params(Some(cell));
+            cells.push(super::bsc_management_proto::PeerCellInfo {
+                cell: Some(to_proto_cell_id(cell)),
+                mcc_digits: cdma_common::paging::mcc_to_digits(params.mcc).unwrap_or_default(),
+                imsi_11_12_digits: cdma_common::paging::imsi_11_12_to_digits(params.imsi_11_12)
+                    .unwrap_or_default(),
+            });
+        }
+        Ok(Response::new(
+            super::bsc_management_proto::GetCellsByPeerIpResponse {
+                node_id: self.state.node_id.clone(),
+                cells,
+            },
+        ))
+    }
+
     async fn list_mobiles(
         &self,
         request: Request<()>,

@@ -9550,3 +9550,41 @@ async fn cam_and_ecam_mark_common_channel_inactive_before_next_access() {
         ));
     }
 }
+
+#[test]
+fn packet_imsi_uses_serving_cell_overhead_and_preserves_explicit_digits() {
+    use cdma_common::paging::{imsi_11_12_from_digits, imsi_s_to_digits_checked, mcc_from_digits};
+
+    let bsc = test_bsc_with_max_slot_cycle_index(2);
+    let mut event = test_access_event();
+    event.imsi_class = Some(0);
+    event.imsi_m_s1 = Some(0x91989e);
+    event.imsi_m_s2 = Some(0x326);
+    let short =
+        imsi_s_to_digits_checked(event.imsi_m_s1.unwrap(), event.imsi_m_s2.unwrap()).unwrap();
+
+    for (cell, mcc, middle) in [
+        (TEST_CELL, "310", "00"),
+        (AccessCellId { cell: 2, sector: 1 }, "311", "02"),
+    ] {
+        let mut params = BtsCellParams::from_overhead(OverheadParameters::default());
+        params.cell = cell;
+        params.mcc = mcc_from_digits(mcc).unwrap();
+        params.imsi_11_12 = imsi_11_12_from_digits(middle).unwrap();
+        bsc.config.bts.enroll(params, None, None).unwrap();
+        event.cell = Some(cell);
+        event.imsi_mcc = None;
+        event.imsi_11_12 = None;
+        assert_eq!(
+            bsc.derive_registration_imsi(&event),
+            Some(format!("{mcc}{middle}{short}"))
+        );
+
+        event.imsi_mcc = mcc_from_digits("312");
+        event.imsi_11_12 = imsi_11_12_from_digits("03");
+        assert_eq!(
+            bsc.derive_registration_imsi(&event),
+            Some(format!("31203{short}"))
+        );
+    }
+}

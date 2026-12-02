@@ -764,11 +764,27 @@ type ManagementStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>
 #[derive(Clone)]
 pub struct FemtoBscManagementService {
     state: Arc<FemtoCellState>,
+    registry: Option<crate::fap::SharedFapRegistry>,
+    node_id: String,
 }
 
 impl FemtoBscManagementService {
     pub fn new(state: Arc<FemtoCellState>) -> Self {
-        Self { state }
+        Self {
+            state,
+            registry: None,
+            node_id: String::new(),
+        }
+    }
+
+    pub fn with_cell_registry(
+        mut self,
+        registry: crate::fap::SharedFapRegistry,
+        node_id: String,
+    ) -> Self {
+        self.registry = Some(registry);
+        self.node_id = node_id;
+        self
     }
 
     pub fn into_bsc_server(self) -> BscManagementServiceServer<Self> {
@@ -792,6 +808,42 @@ fn cell_health(cell: crate::cell::FemtoCellSnapshot) -> facade::NodeHealth {
 
 #[tonic::async_trait]
 impl BscManagementService for FemtoBscManagementService {
+    async fn get_cells_by_peer_ip(
+        &self,
+        request: Request<management::GetCellsByPeerIpRequest>,
+    ) -> Result<Response<management::GetCellsByPeerIpResponse>, Status> {
+        let peer: std::net::IpAddr = request
+            .into_inner()
+            .peer_ip
+            .parse()
+            .map_err(|_| Status::invalid_argument("invalid peer IP address"))?;
+        let mut cells = Vec::new();
+        if let Some(registry) = &self.registry {
+            let registry = registry.read().expect("FAP registry lock");
+            for cell in self
+                .state
+                .cells()
+                .iter()
+                .filter(|cell| cell.inner_peer_address == Some(peer))
+            {
+                if let Some(fap) = registry.get(&cell.feid) {
+                    cells.push(management::PeerCellInfo {
+                        cell: Some(bsc::CellId {
+                            cell: u32::from(fap.site.cell_id),
+                            sector: u32::from(fap.site.sector),
+                        }),
+                        mcc_digits: fap.site.mcc.clone(),
+                        imsi_11_12_digits: fap.site.imsi_11_12.clone(),
+                    });
+                }
+            }
+        }
+        Ok(Response::new(management::GetCellsByPeerIpResponse {
+            node_id: self.node_id.clone(),
+            cells,
+        }))
+    }
+
     async fn list_mobiles(&self, _: Request<()>) -> Result<Response<bsc::MobileList>, Status> {
         let mobiles = self
             .state
@@ -1000,6 +1052,40 @@ mod tests {
         config.normalize();
         let state = FemtoCellState::from_config(&config);
         state.observe_software_version("0005B9AABBCC", "5.0.02.094".to_string());
+        let peer = "10.55.100.3".parse().unwrap();
+        state.observe_inner_peer("0005B9AABBCC", peer);
+        let registry = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::fap::FapRegistry::from_config(
+                &config.fap_profiles,
+                &config.flat_sites,
+                &config.faps,
+            )
+            .unwrap(),
+        )));
+        let bsc = FemtoBscManagementService::new(state.clone())
+            .with_cell_registry(registry, "femto-core".into());
+        let response = bsc
+            .get_cells_by_peer_ip(Request::new(management::GetCellsByPeerIpRequest {
+                peer_ip: peer.to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.node_id, "femto-core");
+        assert_eq!(response.cells.len(), 1);
+        assert_eq!(response.cells[0].cell.as_ref().unwrap().cell, 403);
+        assert_eq!(response.cells[0].mcc_digits, "310");
+        assert_eq!(response.cells[0].imsi_11_12_digits, "00");
+        assert!(
+            bsc.get_cells_by_peer_ip(Request::new(management::GetCellsByPeerIpRequest {
+                peer_ip: "10.55.100.4".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .cells
+            .is_empty()
+        );
         let service = FemtoBtsManagementService::new(&config, state);
 
         let cells = service

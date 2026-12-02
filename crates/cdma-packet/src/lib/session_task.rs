@@ -17,6 +17,8 @@ use crate::engine::{
 /// Specific Extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct A10Reference {
+    pub registration_id: u64,
+    pub pcf_peer_ip: std::net::IpAddr,
     pub pcf_session_id: u32,
     pub mn_session_reference_id: u16,
 }
@@ -336,6 +338,11 @@ pub fn ppp_identity_key(metadata: &SessionMetadata) -> Option<String> {
     if metadata.access_technology == "HRPD"
         && let Some(mn_id) = metadata.mn_id.as_deref().filter(|value| !value.is_empty())
     {
+        if let Some(a10) = metadata.a10
+            && metadata.subscriber_imsi.is_none()
+        {
+            return Some(format!("pcf:{}:hrpd-mn-id:{mn_id}", a10.pcf_peer_ip));
+        }
         return Some(format!("hrpd-mn-id:{mn_id}"));
     }
     match (metadata.imsi.as_deref(), metadata.esn) {

@@ -1,4 +1,5 @@
 {
+  "msc_management_endpoint": "http://127.0.0.1:17017",
   "packet_grpc_listen_addr": "127.0.0.1:17021",
   "a10_bearer": {
     "mode": "udp_encapsulated_gre",

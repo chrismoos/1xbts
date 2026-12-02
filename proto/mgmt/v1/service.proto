@@ -2,6 +2,7 @@ syntax = "proto3";
 package mgmt.v1;
 
 import "bsc/v1/service.proto";
+import "bsc_management/v1/service.proto";
 import "bts_management/v1/service.proto";
 import "an/v1/service.proto";
 import "packet/v1/service.proto";
@@ -27,6 +28,7 @@ import "google/protobuf/empty.proto";
 // The implementation lives in one module so it can later move into a
 // standalone management-plane gateway without touching the wire contract.
 service NetworkManagementService {
+  rpc GetCellsByPeerIp(bsc_management.v1.GetCellsByPeerIpRequest) returns (bsc_management.v1.GetCellsByPeerIpResponse);
   // Per-selector proxy: BTS management (one cell of one base station)
 
   // Lists the cells of one base station.

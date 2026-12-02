@@ -34,11 +34,27 @@ use crate::grpc::pcf_management::v1 as pcf_mgmt;
 use crate::grpc::pdsn_management::v1 as pdsn_mgmt;
 use crate::management::MSC;
 
+const BSC_CELL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn unique_peer_cell_owner(
+    responses: Vec<crate::grpc::bsc_management::v1::GetCellsByPeerIpResponse>,
+) -> Result<crate::grpc::bsc_management::v1::GetCellsByPeerIpResponse, Status> {
+    let mut matches = responses.into_iter().filter(|r| !r.cells.is_empty());
+    let first = matches.next().unwrap_or_default();
+    if matches.next().is_some() {
+        return Err(Status::failed_precondition(
+            "peer IP is associated with multiple base stations",
+        ));
+    }
+    Ok(first)
+}
+
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 /// Forwards management traffic to base stations and the packet core.
 #[derive(Clone)]
 pub struct NetworkManagement {
+    registry: Option<std::sync::Arc<crate::base_station::BaseStations>>,
     /// Base-station id to a lazily-connected channel to its management gRPC.
     base_stations: HashMap<String, Channel>,
     /// Base-station ids in config order, for aggregation fan-out.
@@ -50,6 +66,14 @@ pub struct NetworkManagement {
 }
 
 impl NetworkManagement {
+    pub fn with_base_station_registry(
+        mut self,
+        registry: std::sync::Arc<crate::base_station::BaseStations>,
+    ) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
     /// Builds the interface. Channels connect lazily, so a base station that
     /// is down refuses per call rather than blocking here.
     pub fn new(
@@ -85,6 +109,7 @@ impl NetworkManagement {
             .unwrap_or_else(|e| panic!("msc.pcf_endpoint is invalid: {e}"))
             .connect_lazy();
         Self {
+            registry: None,
             base_stations,
             order,
             packet,
@@ -174,6 +199,59 @@ fn cell_request(request: Option<bts_mgmt::CellRequest>) -> bts_mgmt::CellRequest
 
 #[tonic::async_trait]
 impl NetworkManagementService for NetworkManagement {
+    async fn get_cells_by_peer_ip(
+        &self,
+        request: Request<crate::grpc::bsc_management::v1::GetCellsByPeerIpRequest>,
+    ) -> Result<Response<crate::grpc::bsc_management::v1::GetCellsByPeerIpResponse>, Status> {
+        let request = request.into_inner();
+        request
+            .peer_ip
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| Status::invalid_argument("invalid peer IP address"))?;
+        let registry = self
+            .registry
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("base-station registry unavailable"))?;
+        let mut pending = tokio::task::JoinSet::new();
+        for node in registry
+            .summaries()
+            .into_iter()
+            .filter(|node| node.attached)
+        {
+            let Some(node_id) = node.node_id else {
+                continue;
+            };
+            let channel = self
+                .base_stations
+                .get(&node.management_endpoint)
+                .ok_or_else(|| Status::unavailable("base-station management endpoint unavailable"))?
+                .clone();
+            let request = request.clone();
+            pending.spawn(async move {
+                let response = tokio::time::timeout(
+                    BSC_CELL_LOOKUP_TIMEOUT,
+                    BscManagementServiceClient::new(channel).get_cells_by_peer_ip(request),
+                )
+                .await
+                .map_err(|_| Status::deadline_exceeded("BSC cell lookup timed out"))??
+                .into_inner();
+                if response.node_id != node_id.0 {
+                    return Err(Status::failed_precondition(
+                        "BSC identity changed during cell lookup",
+                    ));
+                }
+                Ok(response)
+            });
+        }
+        let mut responses = Vec::new();
+        while let Some(response) = pending.join_next().await {
+            responses.push(
+                response.map_err(|e| Status::internal(format!("BSC cell lookup task: {e}")))??,
+            );
+        }
+        Ok(Response::new(unique_peer_cell_owner(responses)?))
+    }
+
     type StreamRadioMetricsStream = BoxStream<bsc::RadioMetrics>;
     type StreamPchTransmissionsStream = BoxStream<bsc::PagingEvent>;
     type StreamAccessEventsStream = BoxStream<bsc::AccessEvent>;
@@ -800,6 +878,37 @@ fn downstream_error(status: Status, downstream: Downstream) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cell_lookup_requires_one_owning_bsc() {
+        use crate::grpc::bsc_management::v1::{GetCellsByPeerIpResponse, PeerCellInfo};
+        let empty = GetCellsByPeerIpResponse {
+            node_id: "bsc-a".into(),
+            cells: vec![],
+        };
+        let owner = GetCellsByPeerIpResponse {
+            node_id: "bsc-b".into(),
+            cells: vec![PeerCellInfo::default()],
+        };
+        assert_eq!(
+            super::unique_peer_cell_owner(vec![empty.clone(), owner.clone()])
+                .unwrap()
+                .node_id,
+            "bsc-b"
+        );
+        assert_eq!(
+            super::unique_peer_cell_owner(vec![owner.clone(), owner])
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(
+            super::unique_peer_cell_owner(vec![empty])
+                .unwrap()
+                .cells
+                .is_empty()
+        );
+    }
+
     use super::*;
 
     fn selector(id: &str) -> Option<mgmt::BsSelector> {

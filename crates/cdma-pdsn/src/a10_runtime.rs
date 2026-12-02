@@ -3,7 +3,7 @@
 //! One GRE socket serves every PCF, delivered either as raw IP protocol 47 or
 //! encapsulated in UDP. The GRE bytes are identical in both modes. Each session
 //! keeps its own return address: seeded from the A11 registration, then replaced
-//! by the source of the session's uplink packets whenever the two differ.
+//! by the observed UDP port on that PCF address.
 
 use std::{
     collections::HashMap,
@@ -19,6 +19,7 @@ const A10_BEARER_EVENT_QUEUE_DEPTH: usize = 256;
 
 enum PdsnA10Command {
     Register {
+        registration_id: u64,
         key: cdma_a11::SessionKey,
         bearer: cdma_a10::BearerSession,
         peer: SocketAddr,
@@ -27,6 +28,7 @@ enum PdsnA10Command {
         hdlc_framed: bool,
     },
     Release {
+        peer: IpAddr,
         key: cdma_a11::SessionKey,
     },
 }
@@ -45,11 +47,11 @@ enum PdsnA10DownlinkEvent {
 
 #[derive(Clone)]
 pub struct PdsnA10Runtime {
+    next_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
     tx: tokio::sync::mpsc::UnboundedSender<PdsnA10Command>,
 }
 
 impl PdsnA10Runtime {
-    /// Downlink goes to `peer` until an uplink packet arrives from elsewhere.
     pub fn register(
         &self,
         key: cdma_a11::SessionKey,
@@ -58,10 +60,14 @@ impl PdsnA10Runtime {
         uplink_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
         downlink_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         hdlc_framed: bool,
-    ) {
+    ) -> Result<u64, Error> {
+        let registration_id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self
             .tx
             .send(PdsnA10Command::Register {
+                registration_id,
                 key,
                 bearer,
                 peer,
@@ -71,13 +77,15 @@ impl PdsnA10Runtime {
             })
             .is_err()
         {
-            warn!("PDSN A10 runtime stopped before session registration");
+            return Err(Error::from(
+                "PDSN A10 runtime stopped before session registration",
+            ));
         }
+        Ok(registration_id)
     }
 
-    /// Removes a session and its learned return address.
-    pub fn release(&self, key: cdma_a11::SessionKey) {
-        if self.tx.send(PdsnA10Command::Release { key }).is_err() {
+    pub fn release(&self, peer: IpAddr, key: cdma_a11::SessionKey) {
+        if self.tx.send(PdsnA10Command::Release { key, peer }).is_err() {
             warn!("PDSN A10 runtime stopped before session release");
         }
     }
@@ -126,12 +134,12 @@ fn apply_pdsn_a10_command(
     command: PdsnA10Command,
     table: &mut cdma_a10::BearerTable,
     sessions: &mut HashMap<u32, PdsnA10Session>,
-    downlink_event_tx: &tokio::sync::mpsc::Sender<PdsnA10DownlinkEvent>,
-    next_registration_id: &mut u64,
+    downlink_event_tx: &tokio::sync::mpsc::Sender<(IpAddr, PdsnA10DownlinkEvent)>,
     max_gre_payload: u16,
 ) {
     match command {
         PdsnA10Command::Register {
+            registration_id,
             key,
             bearer,
             peer,
@@ -140,8 +148,6 @@ fn apply_pdsn_a10_command(
             hdlc_framed,
         } => match table.apply_session(bearer) {
             Ok(outcome) => {
-                let registration_id = *next_registration_id;
-                *next_registration_id = next_registration_id.wrapping_add(1);
                 let existing = sessions.get_mut(&key.pcf_session_id);
                 let peer = peer_for_registration(existing.as_deref(), key, peer);
                 let downlink_aligner = downlink_aligner_for_registration(
@@ -165,11 +171,14 @@ fn apply_pdsn_a10_command(
                 tokio::spawn(async move {
                     while let Some(payload) = downlink_rx.recv().await {
                         if task_event_tx
-                            .send(PdsnA10DownlinkEvent::Payload {
-                                session_id: key.pcf_session_id,
-                                registration_id,
-                                payload,
-                            })
+                            .send((
+                                peer.ip(),
+                                PdsnA10DownlinkEvent::Payload {
+                                    session_id: key.pcf_session_id,
+                                    registration_id,
+                                    payload,
+                                },
+                            ))
                             .await
                             .is_err()
                         {
@@ -177,10 +186,13 @@ fn apply_pdsn_a10_command(
                         }
                     }
                     let _ = task_event_tx
-                        .send(PdsnA10DownlinkEvent::Closed {
-                            session_id: key.pcf_session_id,
-                            registration_id,
-                        })
+                        .send((
+                            peer.ip(),
+                            PdsnA10DownlinkEvent::Closed {
+                                session_id: key.pcf_session_id,
+                                registration_id,
+                            },
+                        ))
                         .await;
                 });
                 info!(
@@ -190,7 +202,7 @@ fn apply_pdsn_a10_command(
             }
             Err(err) => warn!("PDSN A10: failed to register key={key:?}: {err}"),
         },
-        PdsnA10Command::Release { key } => {
+        PdsnA10Command::Release { key, .. } => {
             let is_registered = sessions
                 .get(&key.pcf_session_id)
                 .is_some_and(|session| session.key == key);
@@ -209,7 +221,7 @@ async fn handle_pdsn_a10_downlink_event(
     bearer: &cdma_a8::GreSocket,
     table: &mut cdma_a10::BearerTable,
     sessions: &mut HashMap<u32, PdsnA10Session>,
-    session_closed_tx: &tokio::sync::mpsc::UnboundedSender<cdma_a11::SessionKey>,
+    session_closed_tx: &tokio::sync::mpsc::UnboundedSender<(IpAddr, cdma_a11::SessionKey, u64)>,
 ) {
     match event {
         PdsnA10DownlinkEvent::Payload {
@@ -262,7 +274,10 @@ async fn handle_pdsn_a10_downlink_event(
                 "PDSN A10: packet session downlink closed key={:?}",
                 session.key
             );
-            if session_closed_tx.send(session.key).is_err() {
+            if session_closed_tx
+                .send((session.peer.ip(), session.key, registration_id))
+                .is_err()
+            {
                 warn!(
                     "PDSN A10: A11 close-notification receiver dropped key={:?}",
                     session.key
@@ -281,22 +296,6 @@ pub(crate) fn bearer_peer(addr: SocketAddr) -> String {
     }
 }
 
-/// Decodes an uplink datagram, rebinding its session to the datagram's source
-/// when the PCF is not the one the session was seeded with.
-fn decode_uplink(
-    table: &mut cdma_a10::BearerTable,
-    rx_endpoint: cdma_a10::BearerEndpoint,
-    wire: &[u8],
-) -> cdma_a10::Result<cdma_a10::InboundPacket> {
-    match table.decode_for_session(rx_endpoint, wire) {
-        Err(cdma_a10::Error::EndpointMismatch { session_id }) => {
-            table.rebind_session(session_id, rx_endpoint)?;
-            table.decode_for_session(rx_endpoint, wire)
-        }
-        decoded => decoded,
-    }
-}
-
 async fn deliver_uplink(
     wire: &[u8],
     from: SocketAddr,
@@ -309,7 +308,7 @@ async fn deliver_uplink(
         return;
     };
     let rx_endpoint = cdma_a10::BearerEndpoint::new(local_ipv4, from_ip.octets());
-    let inbound = match decode_uplink(table, rx_endpoint, wire) {
+    let inbound = match table.decode_for_session(rx_endpoint, wire) {
         Ok(inbound) => inbound,
         Err(err) => {
             warn!("PDSN A10: bearer packet from {from} rejected: {err}");
@@ -354,7 +353,7 @@ async fn deliver_uplink(
 pub fn spawn_pdsn_a10_runtime(
     config: cdma_a10::BearerTransportConfig,
     local_ipv4: [u8; 4],
-    session_closed_tx: tokio::sync::mpsc::UnboundedSender<cdma_a11::SessionKey>,
+    session_closed_tx: tokio::sync::mpsc::UnboundedSender<(IpAddr, cdma_a11::SessionKey, u64)>,
 ) -> Result<PdsnA10Runtime, Error> {
     let bearer = cdma_a8::GreSocket::bind(
         config,
@@ -365,11 +364,10 @@ pub fn spawn_pdsn_a10_runtime(
     let max_gre_payload = config.max_gre_payload();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut table = cdma_a10::BearerTable::new();
-        let mut sessions: HashMap<u32, PdsnA10Session> = HashMap::new();
+        let mut peers =
+            HashMap::<IpAddr, (cdma_a10::BearerTable, HashMap<u32, PdsnA10Session>)>::new();
         let (downlink_event_tx, mut downlink_event_rx) =
             tokio::sync::mpsc::channel(A10_BEARER_EVENT_QUEUE_DEPTH);
-        let mut next_registration_id = 0u64;
         let mut pending_command = None;
         let mut pending_downlink_event = None;
         let mut buf = vec![0u8; 8192];
@@ -378,14 +376,21 @@ pub fn spawn_pdsn_a10_runtime(
             let mut pass_active = false;
             while let Some(command) = pending_command.take().or_else(|| rx.try_recv().ok()) {
                 pass_active = true;
+                let ip = match &command {
+                    PdsnA10Command::Register { peer, .. } => peer.ip(),
+                    PdsnA10Command::Release { peer, .. } => *peer,
+                };
+                let (table, sessions) = peers.entry(ip).or_default();
                 apply_pdsn_a10_command(
                     command,
-                    &mut table,
-                    &mut sessions,
+                    table,
+                    sessions,
                     &downlink_event_tx,
-                    &mut next_registration_id,
                     max_gre_payload,
                 );
+                if sessions.is_empty() {
+                    peers.remove(&ip);
+                }
             }
 
             for _ in 0..A10_BEARER_MAX_DATAGRAMS_PER_PASS {
@@ -393,25 +398,27 @@ pub fn spawn_pdsn_a10_runtime(
                     break;
                 };
                 pass_active = true;
-                deliver_uplink(&wire, from, local_ipv4, &mut table, &mut sessions).await;
+                if let Some((table, sessions)) = peers.get_mut(&from.ip()) {
+                    deliver_uplink(&wire, from, local_ipv4, table, sessions).await;
+                }
             }
 
             for _ in 0..A10_BEARER_MAX_DATAGRAMS_PER_PASS {
                 let event = pending_downlink_event
                     .take()
                     .or_else(|| downlink_event_rx.try_recv().ok());
-                let Some(event) = event else {
+                let Some((ip, event)) = event else {
                     break;
                 };
                 pass_active = true;
-                handle_pdsn_a10_downlink_event(
-                    event,
-                    &bearer,
-                    &mut table,
-                    &mut sessions,
-                    &session_closed_tx,
-                )
-                .await;
+                let Some((table, sessions)) = peers.get_mut(&ip) else {
+                    continue;
+                };
+                handle_pdsn_a10_downlink_event(event, &bearer, table, sessions, &session_closed_tx)
+                    .await;
+                if sessions.is_empty() {
+                    peers.remove(&ip);
+                }
             }
 
             if pass_active {
@@ -437,7 +444,10 @@ pub fn spawn_pdsn_a10_runtime(
             }
         }
     });
-    Ok(PdsnA10Runtime { tx })
+    Ok(PdsnA10Runtime {
+        tx,
+        next_id: Default::default(),
+    })
 }
 
 #[cfg(test)]
@@ -455,7 +465,11 @@ mod tests {
 
     impl TestPcf {
         fn new(pdsn_addr: SocketAddr) -> Self {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            Self::bind(pdsn_addr, LOOPBACK)
+        }
+
+        fn bind(pdsn_addr: SocketAddr, ip: [u8; 4]) -> Self {
+            let socket = UdpSocket::bind((std::net::Ipv4Addr::from(ip), 0)).unwrap();
             let addr = socket.local_addr().unwrap();
             let bearer = cdma_a8::UdpGreEndpoint::from_socket(socket, pdsn_addr)
                 .into_tokio()
@@ -500,17 +514,19 @@ mod tests {
         };
         let (uplink_tx, uplink_rx) = tokio::sync::mpsc::channel(8);
         let (downlink_tx, downlink_rx) = tokio::sync::mpsc::channel(8);
-        runtime.register(
-            key,
-            cdma_a10::BearerSession::new(
-                pcf_session_id,
-                cdma_a10::BearerEndpoint::new(LOOPBACK, peer_ip.octets()),
-            ),
-            peer,
-            uplink_tx,
-            downlink_rx,
-            false,
-        );
+        runtime
+            .register(
+                key,
+                cdma_a10::BearerSession::new(
+                    pcf_session_id,
+                    cdma_a10::BearerEndpoint::new(LOOPBACK, peer_ip.octets()),
+                ),
+                peer,
+                uplink_tx,
+                downlink_rx,
+                false,
+            )
+            .unwrap();
         TestSession {
             key,
             uplink_rx,
@@ -559,17 +575,19 @@ mod tests {
         .unwrap();
         let (uplink_tx, mut uplink_rx) = tokio::sync::mpsc::channel(8);
         let (downlink_tx, downlink_rx) = tokio::sync::mpsc::channel(8);
-        runtime.register(
-            key,
-            cdma_a10::BearerSession::new(
-                key.pcf_session_id,
-                cdma_a10::BearerEndpoint::new(LOOPBACK, LOOPBACK),
-            ),
-            peer_addr,
-            uplink_tx,
-            downlink_rx,
-            false,
-        );
+        runtime
+            .register(
+                key,
+                cdma_a10::BearerSession::new(
+                    key.pcf_session_id,
+                    cdma_a10::BearerEndpoint::new(LOOPBACK, LOOPBACK),
+                ),
+                peer_addr,
+                uplink_tx,
+                downlink_rx,
+                false,
+            )
+            .unwrap();
         let peer = cdma_a8::UdpGreEndpoint::from_socket(peer_socket, pdsn_addr)
             .into_tokio()
             .unwrap();
@@ -618,7 +636,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            key
+            (peer_addr.ip(), key, 0)
         );
     }
 
@@ -661,6 +679,38 @@ mod tests {
             pcf_b.recv().await.is_none(),
             "PCF B got another PCF's traffic"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn same_key_on_two_pcf_addresses_survives_other_peer_release() {
+        let pdsn_addr = free_udp_addr();
+        let a = TestPcf::new(pdsn_addr);
+        let b = TestPcf::bind(pdsn_addr, [127, 0, 0, 2]);
+        let other = TestPcf::bind(pdsn_addr, [127, 0, 0, 3]);
+        let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let runtime =
+            spawn_pdsn_a10_runtime(multi_peer_config(pdsn_addr), LOOPBACK, closed_tx).unwrap();
+        let mut first = register_session(&runtime, 7, a.addr);
+        let mut second = register_session(&runtime, 7, b.addr);
+        first.downlink_tx.send(vec![1]).await.unwrap();
+        second.downlink_tx.send(vec![2]).await.unwrap();
+        assert_eq!(a.recv().await.unwrap().payload, [1]);
+        assert_eq!(b.recv().await.unwrap().payload, [2]);
+        other.send_uplink(7, [0]).await;
+        b.send_uplink(7, [3]).await;
+        a.send_uplink(7, [4]).await;
+        assert_eq!(recv_uplink(&mut first).await.unwrap(), [4]);
+        assert_eq!(recv_uplink(&mut second).await.unwrap(), [3]);
+        runtime.release(a.addr.ip(), first.key);
+        second.downlink_tx.send(vec![5]).await.unwrap();
+        assert_eq!(b.recv().await.unwrap().payload, [5]);
+        drop(second.downlink_tx);
+        let (peer, key, _) = tokio::time::timeout(RECV_TIMEOUT, closed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((peer, key), (b.addr.ip(), second.key));
     }
 
     #[tokio::test]
@@ -710,7 +760,7 @@ mod tests {
         session.downlink_tx.send(vec![0x01]).await.unwrap();
         assert!(pcf.recv().await.is_some());
 
-        runtime.release(session.key);
+        runtime.release(pcf.addr.ip(), session.key);
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         session.downlink_tx.send(vec![0x02]).await.unwrap();
@@ -749,18 +799,20 @@ mod tests {
             gre_segmentation_supported: pcf_accepts_segmentation,
             ..cdma_a10::BearerProfile::standard_packet_data()
         };
-        runtime.register(
-            key,
-            cdma_a10::BearerSession::with_profile(
-                pcf_session_id,
-                cdma_a10::BearerEndpoint::new(LOOPBACK, peer_ip.octets()),
-                profile,
-            ),
-            peer,
-            uplink_tx,
-            downlink_rx,
-            true,
-        );
+        runtime
+            .register(
+                key,
+                cdma_a10::BearerSession::with_profile(
+                    pcf_session_id,
+                    cdma_a10::BearerEndpoint::new(LOOPBACK, peer_ip.octets()),
+                    profile,
+                ),
+                peer,
+                uplink_tx,
+                downlink_rx,
+                true,
+            )
+            .unwrap();
         TestSession {
             key,
             uplink_rx,

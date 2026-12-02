@@ -132,6 +132,9 @@ message PacketSessionInfo {
   // NAI from the mobile's Mobile IP Registration Request (MN-NAI extension,
   // RFC 2794). Empty when the mobile sent none.
   string nai = 38;
+  // Source address of the authenticated A11 registration.
+  optional string pcf_peer_ip = 39;
+  optional uint64 registration_id = 40;
 }
 
 // One trace event emitted by PPP, RLP, IP transport, or capture code.

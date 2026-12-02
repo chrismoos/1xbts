@@ -37,8 +37,14 @@ pub struct A12Config {
     pub accept_unverified_chap: bool,
     #[serde(default)]
     pub validate_subscribers: bool,
+    #[serde(default = "default_allow_username_meid_binding")]
+    pub allow_username_meid_binding: bool,
     #[serde(default)]
     pub subscribers: Vec<A12Subscriber>,
+}
+
+fn default_allow_username_meid_binding() -> bool {
+    true
 }
 
 impl Default for A12Config {
@@ -49,6 +55,7 @@ impl Default for A12Config {
             radius_secret: String::new(),
             accept_unverified_chap: false,
             validate_subscribers: false,
+            allow_username_meid_binding: default_allow_username_meid_binding(),
             subscribers: Vec::new(),
         }
     }
@@ -85,7 +92,7 @@ pub struct A12Server {
 
 impl A12Server {
     pub fn new(config: A12Config) -> Self {
-        Self { config, hlr: None }
+        Self::with_hlr(config, None)
     }
 
     pub fn with_hlr(config: A12Config, hlr: Option<Arc<dyn HlrRepository>>) -> Self {
@@ -114,7 +121,18 @@ impl A12Server {
             .resolve_by_hrpd_hardware_identity(esn, meid.as_deref())
             .await
         {
-            Ok(Some(resolved)) => resolved.primary_identity.and_then(|identity| identity.imsi),
+            Ok(Some(resolved)) => {
+                if resolved.subscriber.status != cdma_hlr::model::SubscriberStatus::Active
+                    || !binding_candidate(
+                        attrs.hardware_id.as_deref(),
+                        meid.as_deref(),
+                        self.config.allow_username_meid_binding,
+                    )
+                {
+                    return None;
+                }
+                resolved.primary_identity?.imsi
+            }
             Ok(None) => {
                 log::info!("A12 HLR has no subscriber for hardware ID {label}");
                 None
@@ -179,6 +197,8 @@ impl A12Server {
 }
 
 struct RadiusResult {
+    #[cfg(test)]
+    verified_imsi: Option<String>,
     accepted: bool,
     nai: Option<String>,
     hardware_id: Option<String>,
@@ -230,9 +250,9 @@ fn handle_access_request(
         .nai
         .as_deref()
         .and_then(|nai| config.subscribers.iter().find(|entry| entry.nai == nai));
+    let identity_matches = subscriber.is_some_and(|entry| hardware_matches(entry, &attrs));
+    let chap_valid = subscriber.is_some_and(|entry| verify_chap(entry, &attrs, &wire[4..20]));
     let accepted = if config.validate_subscribers {
-        let identity_matches = subscriber.is_some_and(|entry| hardware_matches(entry, &attrs));
-        let chap_valid = subscriber.is_some_and(|entry| verify_chap(entry, &attrs, &wire[4..20]));
         identity_matches && (chap_valid || config.accept_unverified_chap)
     } else {
         attrs.nai.is_some()
@@ -256,7 +276,20 @@ fn handle_access_request(
         callback.as_deref(),
         config.radius_secret.as_bytes(),
     );
+    #[cfg(test)]
+    let verified_imsi = subscriber
+        .filter(|entry| {
+            identity_matches
+                && chap_valid
+                && callback
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix('0'))
+                    == Some(entry.imsi.as_str())
+        })
+        .map(|entry| entry.imsi.clone());
     Ok(RadiusResult {
+        #[cfg(test)]
+        verified_imsi,
         accepted,
         nai: attrs.nai,
         hardware_id: attrs.hardware_id,
@@ -314,12 +347,36 @@ fn parse_vendor_attribute(value: &[u8], parsed: &mut RequestAttributes) -> Resul
     if vendor == VENDOR_3GPP2 {
         let vendor_value = &value[6..4 + vendor_len];
         match value[4] {
+            VSA_HARDWARE_ID if parsed.hardware_id.is_some() => {
+                return Err(RadiusError::MalformedAttribute);
+            }
             VSA_HARDWARE_ID => parsed.hardware_id = Some(format_hex(vendor_value)),
             VSA_HRPD_ACCESS_AUTH => {}
             _ => {}
         }
     }
     Ok(())
+}
+
+fn binding_candidate(
+    explicit: Option<&str>,
+    resolved_meid: Option<&str>,
+    allow_username: bool,
+) -> bool {
+    let candidate = explicit.or_else(|| resolved_meid.filter(|_| allow_username));
+    provisioned_hardware_candidate(candidate)
+}
+
+fn provisioned_hardware_candidate(id: Option<&str>) -> bool {
+    const PSEUDO_ESN_MANUFACTURER: u8 = 0x80;
+    match id {
+        Some(id) if id.len() == ESN_HEX_DIGITS => u32::from_str_radix(id, 16)
+            .is_ok_and(|esn| esn != 0 && esn.to_be_bytes()[0] != PSEUDO_ESN_MANUFACTURER),
+        Some(id) if id.len() == MEID_HEX_DIGITS => {
+            u64::from_str_radix(id, 16).is_ok_and(|meid| meid != 0)
+        }
+        _ => false,
+    }
 }
 
 fn hardware_matches(subscriber: &A12Subscriber, request: &RequestAttributes) -> bool {
@@ -415,6 +472,7 @@ mod tests {
             radius_secret: RADIUS_SECRET.to_string(),
             accept_unverified_chap,
             validate_subscribers: true,
+            allow_username_meid_binding: true,
             subscribers: vec![A12Subscriber {
                 nai: NAI.to_string(),
                 imsi: IMSI.to_string(),
@@ -456,6 +514,7 @@ mod tests {
             handle_access_request(&config(false), &access_request(PASSWORD), None).unwrap();
         assert!(result.accepted);
         assert_eq!(result.response[0], ACCESS_ACCEPT);
+        assert_eq!(result.verified_imsi.as_deref(), Some(IMSI));
         assert_eq!(result.response[HEADER_LEN], CALLBACK_ID);
         assert_eq!(
             &result.response[HEADER_LEN + 2..],
@@ -471,9 +530,21 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_imsi_is_not_verified() {
+        let mismatch = handle_access_request(
+            &config(false),
+            &access_request(PASSWORD),
+            Some("310001234567891".to_owned()),
+        )
+        .unwrap();
+        assert!(mismatch.verified_imsi.is_none());
+    }
+
+    #[test]
     fn strict_policy_rejects_bad_chap() {
         let result = handle_access_request(&config(false), &access_request("wrong"), None).unwrap();
         assert!(!result.accepted);
+        assert!(result.verified_imsi.is_none());
         assert_eq!(result.response[0], ACCESS_REJECT);
         assert_eq!(result.response.len(), HEADER_LEN);
     }
@@ -481,6 +552,7 @@ mod tests {
     #[test]
     fn temporary_policy_accepts_bad_chap_for_known_nai() {
         let result = handle_access_request(&config(true), &access_request("wrong"), None).unwrap();
+        assert!(result.verified_imsi.is_none());
         assert!(result.accepted);
         assert_eq!(result.response[0], ACCESS_ACCEPT);
     }
@@ -494,6 +566,7 @@ mod tests {
         assert!(result.accepted);
         assert_eq!(result.response[0], ACCESS_ACCEPT);
         assert!(result.imsi.is_none());
+        assert!(result.verified_imsi.is_none());
         assert_eq!(result.response.len(), HEADER_LEN);
     }
 
@@ -517,6 +590,41 @@ mod tests {
             handle_access_request(&config(false), &packet, None),
             Err(RadiusError::MalformedAttribute)
         ));
+    }
+
+    #[test]
+    fn only_explicit_nonzero_equipment_ids_can_bind_a_session() {
+        for invalid in [
+            None,
+            Some("80010203"),
+            Some("00000000"),
+            Some("00000000000000"),
+            Some("1234"),
+        ] {
+            assert!(!provisioned_hardware_candidate(invalid));
+        }
+        for valid in ["ab010203", "a0010203040506"] {
+            assert!(provisioned_hardware_candidate(Some(valid)));
+        }
+    }
+
+    #[test]
+    fn username_binding_requires_an_eligible_meid_and_no_explicit_id() {
+        let meid = nai_meid("a0010203040506@example.net");
+        assert!(binding_candidate(
+            None,
+            meid.as_deref(),
+            A12Config::default().allow_username_meid_binding
+        ));
+        assert!(!binding_candidate(None, meid.as_deref(), false));
+        assert!(!binding_candidate(Some("00"), meid.as_deref(), true));
+        assert!(!binding_candidate(
+            None,
+            nai_meid("ordinary-user@example.net").as_deref(),
+            true
+        ));
+        assert!(!binding_candidate(None, Some("00000000000000"), true));
+        assert!(binding_candidate(Some("ab010203"), None, false));
     }
 
     #[test]

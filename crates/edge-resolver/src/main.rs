@@ -1,6 +1,3 @@
-//! Edge MSISDN resolver — HTTP sidecar called by nginx auth_request.
-//! See README.md.
-
 use std::env;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,35 +11,85 @@ use log::{error, info, warn};
 use serde::Deserialize;
 use tonic::transport::{Channel, Endpoint};
 
-pub mod pdsn_management {
+pub mod an {
     pub mod v1 {
-        tonic::include_proto!("pdsn_management.v1");
+        tonic::include_proto!("an.v1");
     }
 }
 
-// Server stubs need the imported packet.v1 module visible.
+pub mod bsc_management {
+    pub mod v1 {
+        tonic::include_proto!("bsc_management.v1");
+    }
+}
+
+pub mod bsc {
+    pub mod v1 {
+        tonic::include_proto!("bsc.v1");
+    }
+}
+
+pub mod bts_management {
+    pub mod v1 {
+        tonic::include_proto!("bts_management.v1");
+    }
+}
+
+pub mod events {
+    pub mod v1 {
+        tonic::include_proto!("events.v1");
+    }
+}
+
+pub mod management {
+    pub mod v1 {
+        tonic::include_proto!("management.v1");
+    }
+}
+
+pub mod mgmt {
+    pub mod v1 {
+        tonic::include_proto!("mgmt.v1");
+    }
+}
+
 pub mod packet {
     pub mod v1 {
         tonic::include_proto!("packet.v1");
     }
 }
 
-use pdsn_management::v1::GetPdsnSessionByIpRequest;
-use pdsn_management::v1::pdsn_management_service_client::PdsnManagementServiceClient;
+pub mod pcf {
+    pub mod v1 {
+        tonic::include_proto!("pcf.v1");
+    }
+}
 
-/// Header name we set on the resolver response. nginx copies it to the
-/// upstream request via `auth_request_set $msisdn $upstream_http_x_1xbts_msisdn`.
+pub mod pcf_management {
+    pub mod v1 {
+        tonic::include_proto!("pcf_management.v1");
+    }
+}
+
+pub mod pdsn_management {
+    pub mod v1 {
+        tonic::include_proto!("pdsn_management.v1");
+    }
+}
+
+use mgmt::v1::network_management_service_client::NetworkManagementServiceClient;
+use pdsn_management::v1::GetPdsnSessionByIpRequest;
+
 const MSISDN_HEADER: &str = "X-1xBTS-MSISDN";
 
 #[derive(Clone)]
 struct ResolverState {
-    pdsn: PdsnManagementServiceClient<Channel>,
+    management: NetworkManagementServiceClient<Channel>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct ResolveParams {
-    /// Source IP of the upstream request, as `$remote_addr` from nginx.
     ip: Option<String>,
 }
 
@@ -53,18 +100,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bind: SocketAddr = env::var("BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8088".to_string())
         .parse()?;
-    let mgmt_addr = env::var("MGMT_GRPC_ADDR").unwrap_or_else(|_| "127.0.0.1:17016".to_string());
+    let mgmt_addr = env::var("MGMT_GRPC_ADDR").unwrap_or_else(|_| "127.0.0.1:17017".to_string());
     let mgmt_endpoint = if mgmt_addr.starts_with("http://") || mgmt_addr.starts_with("https://") {
-        mgmt_addr.clone()
+        mgmt_addr
     } else {
         format!("http://{mgmt_addr}")
     };
 
-    info!("edge-resolver: connecting to BSC PdsnManagementService at {mgmt_endpoint}");
-    let channel = Endpoint::from_shared(mgmt_endpoint.clone())?.connect_lazy();
-    let pdsn = PdsnManagementServiceClient::new(channel);
+    info!("edge-resolver: connecting to MSC NetworkManagementService at {mgmt_endpoint}");
+    let channel = Endpoint::from_shared(mgmt_endpoint)?.connect_lazy();
+    let management = NetworkManagementServiceClient::new(channel);
 
-    let state = Arc::new(ResolverState { pdsn });
+    let state = Arc::new(ResolverState { management });
     let app = Router::new()
         .route("/_msisdn", get(handle_resolve))
         .route("/healthz", get(handle_healthz))
@@ -102,8 +149,6 @@ async fn resolve_msisdn(state: &ResolverState, params: &ResolveParams) -> String
             return String::new();
         }
     };
-    // Accept any IP we can parse. We don't restrict to the MS subnet
-    // here — if PDSN doesn't know it, we'll just return empty.
     let ip = match raw.parse::<IpAddr>() {
         Ok(ip) => ip,
         Err(e) => {
@@ -112,7 +157,7 @@ async fn resolve_msisdn(state: &ResolverState, params: &ResolveParams) -> String
         }
     };
 
-    let mut client = state.pdsn.clone();
+    let mut client = state.management.clone();
     let request = GetPdsnSessionByIpRequest {
         peer_ip: ip.to_string(),
     };
@@ -135,7 +180,7 @@ async fn resolve_msisdn(state: &ResolverState, params: &ResolveParams) -> String
             }
         },
         Err(status) => {
-            error!("edge-resolver: PDSN gRPC error for {ip}: {status}");
+            error!("edge-resolver: MSC packet-session lookup failed for {ip}: {status}");
             String::new()
         }
     }
@@ -143,18 +188,17 @@ async fn resolve_msisdn(state: &ResolverState, params: &ResolveParams) -> String
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use async_trait::async_trait;
-    use packet::v1::{GetSessionByIpResponse, PacketSessionInfo};
-    use pdsn_management::v1::pdsn_management_service_server::{
-        PdsnManagementService, PdsnManagementServiceServer,
-    };
-    use pdsn_management::v1::{
-        GetPdsnSessionRequest, PdsnSessionList, SetPacketTraceCaptureRequest,
-    };
     use std::sync::Mutex;
+
+    use async_trait::async_trait;
     use tonic::transport::Server;
     use tonic::{Request, Response, Status};
+
+    use super::*;
+    use mgmt::v1::network_management_service_server::{
+        NetworkManagementService, NetworkManagementServiceServer,
+    };
+    use packet::v1::{GetSessionByIpResponse, PacketSessionInfo};
 
     enum MockBehavior {
         Hit(Box<PacketSessionInfo>),
@@ -162,12 +206,12 @@ mod tests {
         GrpcError,
     }
 
-    struct MockPdsn {
+    struct MockManagement {
         last_request: Mutex<Option<String>>,
         behavior: Mutex<MockBehavior>,
     }
 
-    impl MockPdsn {
+    impl MockManagement {
         fn new(behavior: MockBehavior) -> Self {
             Self {
                 last_request: Mutex::new(None),
@@ -177,21 +221,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl PdsnManagementService for MockPdsn {
-        async fn list_pdsn_sessions(
-            &self,
-            _: Request<()>,
-        ) -> Result<Response<PdsnSessionList>, Status> {
-            Err(Status::unimplemented(""))
-        }
-
-        async fn get_pdsn_session(
-            &self,
-            _: Request<GetPdsnSessionRequest>,
-        ) -> Result<Response<packet::v1::GetSessionStatusResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
-
+    impl NetworkManagementService for MockManagement {
         async fn get_pdsn_session_by_ip(
             &self,
             request: Request<GetPdsnSessionByIpRequest>,
@@ -207,65 +237,29 @@ mod tests {
                 MockBehavior::GrpcError => Err(Status::internal("simulated gRPC failure")),
             }
         }
-
-        async fn set_packet_trace_capture(
-            &self,
-            _: Request<SetPacketTraceCaptureRequest>,
-        ) -> Result<Response<packet::v1::SetSessionCaptureResponse>, Status> {
-            Err(Status::unimplemented(""))
-        }
     }
 
-    async fn start_pdsn(behavior: MockBehavior) -> (Arc<MockPdsn>, SocketAddr) {
+    async fn start_management(behavior: MockBehavior) -> (Arc<MockManagement>, SocketAddr) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let pdsn = Arc::new(MockPdsn::new(behavior));
-        let pdsn_clone = Arc::clone(&pdsn);
+        let management = Arc::new(MockManagement::new(behavior));
+        let service = NetworkManagementServiceServer::from_arc(Arc::clone(&management));
         tokio::spawn(async move {
-            struct Svc(Arc<MockPdsn>);
-            #[async_trait]
-            impl PdsnManagementService for Svc {
-                async fn list_pdsn_sessions(
-                    &self,
-                    request: Request<()>,
-                ) -> Result<Response<PdsnSessionList>, Status> {
-                    self.0.list_pdsn_sessions(request).await
-                }
-                async fn get_pdsn_session(
-                    &self,
-                    request: Request<GetPdsnSessionRequest>,
-                ) -> Result<Response<packet::v1::GetSessionStatusResponse>, Status>
-                {
-                    self.0.get_pdsn_session(request).await
-                }
-                async fn get_pdsn_session_by_ip(
-                    &self,
-                    request: Request<GetPdsnSessionByIpRequest>,
-                ) -> Result<Response<GetSessionByIpResponse>, Status> {
-                    self.0.get_pdsn_session_by_ip(request).await
-                }
-                async fn set_packet_trace_capture(
-                    &self,
-                    request: Request<SetPacketTraceCaptureRequest>,
-                ) -> Result<Response<packet::v1::SetSessionCaptureResponse>, Status>
-                {
-                    self.0.set_packet_trace_capture(request).await
-                }
-            }
-            let _ = Server::builder()
-                .add_service(PdsnManagementServiceServer::new(Svc(pdsn_clone)))
+            Server::builder()
+                .add_service(service)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                .await;
+                .await
+                .unwrap();
         });
-        (pdsn, addr)
+        (management, addr)
     }
 
-    async fn start_resolver(pdsn_addr: SocketAddr) -> SocketAddr {
-        let endpoint = Endpoint::from_shared(format!("http://{pdsn_addr}"))
+    async fn start_resolver(management_addr: SocketAddr) -> SocketAddr {
+        let endpoint = Endpoint::from_shared(format!("http://{management_addr}"))
             .unwrap()
             .connect_lazy();
         let state = Arc::new(ResolverState {
-            pdsn: PdsnManagementServiceClient::new(endpoint),
+            management: NetworkManagementServiceClient::new(endpoint),
         });
         let app = Router::new()
             .route("/_msisdn", get(handle_resolve))
@@ -340,26 +334,25 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_header_for_known_ip() {
-        let (pdsn, pdsn_addr) = start_pdsn(MockBehavior::Hit(Box::new(session_with(
-            "10.55.0.2",
-            "15551234567",
-        ))))
+        let (management, management_addr) = start_management(MockBehavior::Hit(Box::new(
+            session_with("10.55.0.2", "15551234567"),
+        )))
         .await;
-        let resolver_addr = start_resolver(pdsn_addr).await;
+        let resolver_addr = start_resolver(management_addr).await;
 
         let resp = get_msisdn(resolver_addr, "10.55.0.2").await;
         assert_eq!(resp.status, 200);
         assert_eq!(resp.msisdn_header, "15551234567");
         assert_eq!(
-            pdsn.last_request.lock().unwrap().as_deref(),
+            management.last_request.lock().unwrap().as_deref(),
             Some("10.55.0.2")
         );
     }
 
     #[tokio::test]
     async fn returns_empty_header_for_unknown_ip() {
-        let (_pdsn, pdsn_addr) = start_pdsn(MockBehavior::Miss).await;
-        let resolver_addr = start_resolver(pdsn_addr).await;
+        let (_management, management_addr) = start_management(MockBehavior::Miss).await;
+        let resolver_addr = start_resolver(management_addr).await;
 
         let resp = get_msisdn(resolver_addr, "10.55.0.99").await;
         assert_eq!(resp.status, 200);
@@ -368,8 +361,8 @@ mod tests {
 
     #[tokio::test]
     async fn returns_empty_header_on_invalid_ip_query() {
-        let (_pdsn, pdsn_addr) = start_pdsn(MockBehavior::Miss).await;
-        let resolver_addr = start_resolver(pdsn_addr).await;
+        let (_management, management_addr) = start_management(MockBehavior::Miss).await;
+        let resolver_addr = start_resolver(management_addr).await;
 
         let resp = get_msisdn(resolver_addr, "not-an-ip").await;
         assert_eq!(resp.status, 200);
@@ -378,8 +371,8 @@ mod tests {
 
     #[tokio::test]
     async fn returns_empty_header_on_missing_ip_query() {
-        let (_pdsn, pdsn_addr) = start_pdsn(MockBehavior::Miss).await;
-        let resolver_addr = start_resolver(pdsn_addr).await;
+        let (_management, management_addr) = start_management(MockBehavior::Miss).await;
+        let resolver_addr = start_resolver(management_addr).await;
 
         let resp = get_msisdn(resolver_addr, "").await;
         assert_eq!(resp.status, 200);
@@ -387,9 +380,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_empty_header_on_pdsn_grpc_error() {
-        let (_pdsn, pdsn_addr) = start_pdsn(MockBehavior::GrpcError).await;
-        let resolver_addr = start_resolver(pdsn_addr).await;
+    async fn returns_empty_header_on_management_grpc_error() {
+        let (_management, management_addr) = start_management(MockBehavior::GrpcError).await;
+        let resolver_addr = start_resolver(management_addr).await;
 
         let resp = get_msisdn(resolver_addr, "10.55.0.2").await;
         assert_eq!(resp.status, 200);

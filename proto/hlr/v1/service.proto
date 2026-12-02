@@ -307,6 +307,19 @@ message ResolveSubscriberByIdentityResponse {
   optional SubscriberIdentity primary_identity = 3;
 }
 
+message ResolveSubscriberByImsiRequest {
+  string imsi = 1;
+}
+
+message SubscriberSummary {
+  string subscriber_id = 1;
+  string phone_number = 2;
+}
+
+message ResolveSubscriberByImsiResponse {
+  optional SubscriberSummary subscriber = 1;
+}
+
 message ResolveSubscriberByRegisteredImsiRequest {
   string imsi = 1;
   string serving_bs_id = 2;
@@ -467,6 +480,8 @@ service HlrService {
   rpc GetSubscriber(GetSubscriberRequest) returns (GetSubscriberResponse);
   // Resolves a complete mobile identity to subscriber state.
   rpc ResolveSubscriberByIdentity(ResolveSubscriberByIdentityRequest) returns (ResolveSubscriberByIdentityResponse);
+  // Returns the active subscriber for a uniquely provisioned IMSI.
+  rpc ResolveSubscriberByImsi(ResolveSubscriberByImsiRequest) returns (ResolveSubscriberByImsiResponse);
   // Requires a unique subscriber with a matching provisioned hardware identity in its registration.
   rpc ResolveSubscriberByRegisteredImsi(ResolveSubscriberByRegisteredImsiRequest) returns (ResolveSubscriberByIdentityResponse);
   // Resolves a hardware identity observed from HRPD to subscriber state.

@@ -274,6 +274,7 @@ mod tests {
             radius_secret: SECRET.into(),
             accept_unverified_chap: false,
             validate_subscribers: validate,
+            allow_username_meid_binding: true,
             subscribers: vec![A12Subscriber {
                 nai: "a0000025f07973@hrpd.example".into(),
                 imsi: "310550000000042".into(),

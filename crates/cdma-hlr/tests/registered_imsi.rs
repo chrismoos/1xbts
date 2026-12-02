@@ -61,6 +61,49 @@ async fn verify(pool: PgPool) {
     repo.run_migrations().await.unwrap();
     let first = subscriber(&repo, &pool, "555100", ESN, MEID, SERVING_NODE).await;
     let service = HlrServiceImpl::new(repo.clone());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let api = proto::hlr_service_server::HlrServiceServer::new(HlrServiceImpl::new(repo.clone()));
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(api)
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
+    );
+    let client = cdma_hlr::repository::GrpcHlrRepository::connect_lazy(&endpoint).unwrap();
+
+    let summary = client
+        .resolve_subscriber_by_imsi(IMSI)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.subscriber_id, first.to_string());
+    assert_eq!(summary.phone_number, "555100");
+    sqlx::query("UPDATE subscribers SET status='suspended' WHERE subscriber_id=$1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .resolve_subscriber_by_imsi(IMSI)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE subscribers SET status='active' WHERE subscriber_id=$1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .resolve_subscriber_by_imsi("310005551239877")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let result = lookup(&service, IMSI, SERVING_NODE).await.unwrap();
     assert_eq!(result.subscriber.unwrap().phone_number, "555100");
     assert_eq!(result.binding.unwrap().esn, Some(ESN));
@@ -188,6 +231,14 @@ async fn verify(pool: PgPool) {
     )
     .await;
     assert_eq!(
+        client
+            .resolve_subscriber_by_imsi(IMSI)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
         lookup(&service, IMSI, SERVING_NODE)
             .await
             .unwrap_err()
@@ -240,6 +291,7 @@ async fn verify(pool: PgPool) {
             .subscriber
             .is_none()
     );
+    server.abort();
 }
 
 #[tokio::test]

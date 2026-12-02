@@ -42,6 +42,7 @@ pub async fn start_packet_core() -> PacketCore {
         ),
         a11_security: a11_security(),
         a11_peers: Vec::new(),
+        msc_management_endpoint: None,
         packet,
         ppp_session_timeout_secs: 1_800,
         events_endpoint: None,
