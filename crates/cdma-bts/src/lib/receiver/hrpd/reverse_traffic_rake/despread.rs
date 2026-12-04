@@ -22,6 +22,9 @@ pub const HRPD_TRAFFIC_FRAME_CHIPS: usize = HRPD_SLOT_CHIPS * HRPD_TRAFFIC_SLOTS
 /// Pilot coherence threshold below which the finger considers itself dropped
 /// (per-frame). Matches the production live worker's gate.
 pub const HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE: f32 = 0.44;
+/// Minimum pilot SNR, after integrating one slot of pilot symbols, for the
+/// pilot to count as present. A noise-only slot integrates to about 3 dB.
+pub const HRPD_PILOT_PRESENT_MIN_SLOT_SNR_DB: f32 = 10.0;
 /// Number of chips at the head of each reverse slot reserved for the RRI burst
 /// (C.S0024-0 v4.0 §9.2.1.3.3.1: pilot is TDM-displaced by RRI on slots that
 /// carry one).
@@ -32,6 +35,9 @@ pub const HRPD_RRI_HEAD_CHIPS: usize = 256;
 /// ACK-free second half-slot.
 pub const HRPD_PILOT_CLEAN_START_CHIPS: usize = ACK_CHIPS_PER_BIT;
 const HRPD_PILOT_WALSH_CHIPS: usize = 16;
+pub(crate) const HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT: usize =
+    (HRPD_SLOT_CHIPS - HRPD_PILOT_CLEAN_START_CHIPS) / HRPD_PILOT_WALSH_CHIPS;
+pub(crate) const HRPD_PILOT_FULL_SYMBOLS_PER_SLOT: usize = HRPD_SLOT_CHIPS / HRPD_PILOT_WALSH_CHIPS;
 
 /// One reverse-traffic mask candidate (long-code mask pair plus the Q-arm sign
 /// and pair-phase conventions handed in from the assignment).
@@ -422,6 +428,18 @@ impl PilotMoments {
                 + self.phase_step_rad_per_slot * chip_idx as f32 / HRPD_SLOT_CHIPS as f32,
         )
     }
+
+    pub fn pilot_present(&self, symbols_per_slot: usize) -> bool {
+        pilot_present_from_snr_db(self.snr_db, symbols_per_slot)
+    }
+}
+
+/// `snr_db` is the per-symbol pilot SNR. It is combined non-coherently across
+/// slots, so residual frequency offset between slots does not lower it.
+pub fn pilot_present_from_snr_db(snr_db: f32, symbols_per_slot: usize) -> bool {
+    snr_db.is_finite()
+        && snr_db + 10.0 * (symbols_per_slot.max(1) as f32).log10()
+            >= HRPD_PILOT_PRESENT_MIN_SLOT_SNR_DB
 }
 
 fn half_amplitude_step_db(

@@ -3072,6 +3072,11 @@ fn log_noise_floor(runtime: &mut RxRuntime) {
         return;
     }
     runtime.last_noise_floor_log = Instant::now();
+    if let Some(floor) = runtime.noise_floor.reading() {
+        crate::receiver::hrpd::reverse_traffic_rake::finger::set_hrpd_rpc_thermal_floor_dbfs(
+            adc_referenced_power_dbfs(floor.mean_power),
+        );
+    }
     match runtime.noise_floor.reading() {
         Some(floor) => info!(
             "rx_noise_floor: floor_dbfs={:.2} stale={} quiet_pcgs={}",

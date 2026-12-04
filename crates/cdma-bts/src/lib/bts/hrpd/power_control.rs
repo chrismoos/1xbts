@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-pub const HRPD_INITIAL_TARGET_DB: f32 = 5.0;
-pub const HRPD_AUTO_MIN_TARGET_DB: f32 = 3.0;
+pub const HRPD_INITIAL_TARGET_DB: f32 = -3.0;
+pub const HRPD_AUTO_MIN_TARGET_DB: f32 = -4.5;
 pub const HRPD_AUTO_MAX_TARGET_DB: f32 = 10.0;
 pub const HRPD_TARGET_PER: f32 = 0.01;
 const HRPD_ERASURE_STEP_UP_DB: f32 = 0.25;
@@ -19,6 +19,12 @@ const HRPD_OUTER_LOOP_MIN_SUCCESSES: u64 = 10;
 const HRPD_TUNE_AWAY_RETURN_SUCCESSES: u8 = 10;
 const HRPD_PER_WINDOW_PACKETS: usize = 500;
 const HRPD_OUTER_SUMMARY_INTERVAL: Duration = Duration::from_secs(5);
+// Smallest High Capacity payload scored against the burst termination target.
+const HRPD_BURST_MIN_PAYLOAD_BITS: u32 = 3072;
+const HRPD_BURST_TERMINATION_TARGET_SUBPACKETS: u8 = 1;
+const HRPD_BURST_BOOST_HOLD: Duration = Duration::from_secs(10);
+const HRPD_BURST_BOOST_FADE: Duration = Duration::from_secs(5);
+const HRPD_BURST_BOOST_INITIAL_DB: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HrpdTransmissionMode {
@@ -59,7 +65,19 @@ pub enum HrpdPacketExclusion {
     UnknownTerminationTarget,
 }
 
+const HRPD_EXCLUSION_REASONS: usize = 5;
+
 impl HrpdPacketExclusion {
+    fn index(self) -> usize {
+        match self {
+            Self::MobilePowerLimited => 0,
+            Self::ReceiverReacquiring => 1,
+            Self::TuneAway => 2,
+            Self::AbandonedHarq => 3,
+            Self::UnknownTerminationTarget => 4,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::MobilePowerLimited => "mobile_power_limited",
@@ -100,7 +118,9 @@ pub struct HrpdPowerControlSnapshot {
     pub uati: u32,
     pub mac_index: u8,
     pub generation: u64,
+    /// Includes `burst_boost_db`.
     pub target_db: f32,
+    pub burst_boost_db: f32,
     pub target_per: f32,
     pub window_per: f32,
     pub window_packets: usize,
@@ -109,6 +129,8 @@ pub struct HrpdPowerControlSnapshot {
     pub packets_erased: u64,
     pub packets_excluded: u64,
     pub packets_tune_away_excluded: u64,
+    /// Indexed by `HrpdPacketExclusion::index`.
+    pub packets_excluded_by_reason: [u64; HRPD_EXCLUSION_REASONS],
     pub packets_late_success: u64,
     pub tune_away_active: bool,
     pub return_successes_remaining: u8,
@@ -126,12 +148,15 @@ struct AssignmentKey {
 struct AssignmentState {
     generation: u64,
     target_db: f32,
+    burst_boost_db: f32,
+    last_burst_packet_at: Option<Instant>,
     outcomes: VecDeque<bool>,
     packets_total: u64,
     packets_success: u64,
     packets_erased: u64,
     packets_excluded: u64,
     packets_tune_away_excluded: u64,
+    packets_excluded_by_reason: [u64; HRPD_EXCLUSION_REASONS],
     packets_late_success: u64,
     tune_away_active: bool,
     return_successes_remaining: u8,
@@ -143,12 +168,15 @@ impl AssignmentState {
         Self {
             generation,
             target_db: HRPD_INITIAL_TARGET_DB,
+            burst_boost_db: 0.0,
+            last_burst_packet_at: None,
             outcomes: VecDeque::with_capacity(HRPD_PER_WINDOW_PACKETS),
             packets_total: 0,
             packets_success: 0,
             packets_erased: 0,
             packets_excluded: 0,
             packets_tune_away_excluded: 0,
+            packets_excluded_by_reason: [0; HRPD_EXCLUSION_REASONS],
             packets_late_success: 0,
             last_summary_at: Instant::now(),
             tune_away_active: false,
@@ -160,9 +188,41 @@ impl AssignmentState {
         HRPD_ERASURE_STEP_UP_DB * HRPD_TARGET_PER / (1.0 - HRPD_TARGET_PER)
     }
 
+    fn active_burst_boost_db(&self, now: Instant) -> f32 {
+        let Some(at) = self.last_burst_packet_at else {
+            return 0.0;
+        };
+        let fading_for = now.duration_since(at).saturating_sub(HRPD_BURST_BOOST_HOLD);
+        let remaining = 1.0 - fading_for.as_secs_f32() / HRPD_BURST_BOOST_FADE.as_secs_f32();
+        self.burst_boost_db * remaining.clamp(0.0, 1.0)
+    }
+
+    fn effective_target_db(&self, now: Instant) -> f32 {
+        (self.target_db + self.active_burst_boost_db(now)).min(HRPD_AUTO_MAX_TARGET_DB)
+    }
+
+    fn burst_active(&self, now: Instant) -> bool {
+        self.last_burst_packet_at.is_some_and(|at| {
+            now.duration_since(at) < HRPD_BURST_BOOST_HOLD + HRPD_BURST_BOOST_FADE
+        })
+    }
+
     fn observe(&mut self, observation: HrpdPacketObservation) {
-        if let HrpdPacketOutcome::Excluded(_) = observation.outcome {
+        let burst = observation
+            .payload_bits
+            .is_some_and(|bits| bits >= HRPD_BURST_MIN_PAYLOAD_BITS);
+        if burst {
+            let now = Instant::now();
+            if !self.burst_active(now) {
+                self.burst_boost_db =
+                    HRPD_BURST_BOOST_INITIAL_DB.min(HRPD_AUTO_MAX_TARGET_DB - self.target_db);
+                self.last_burst_packet_at = Some(now);
+            }
+        }
+        if let HrpdPacketOutcome::Excluded(reason) = observation.outcome {
             self.packets_excluded = self.packets_excluded.saturating_add(1);
+            let by_reason = &mut self.packets_excluded_by_reason[reason.index()];
+            *by_reason = by_reason.saturating_add(1);
             if observation.outcome == HrpdPacketOutcome::Excluded(HrpdPacketExclusion::TuneAway) {
                 self.packets_tune_away_excluded = self.packets_tune_away_excluded.saturating_add(1);
             }
@@ -190,7 +250,16 @@ impl AssignmentState {
         }
 
         if self.packets_success >= HRPD_OUTER_LOOP_MIN_SUCCESSES {
-            if success {
+            if burst {
+                let now = Instant::now();
+                let boost = self.active_burst_boost_db(now);
+                self.burst_boost_db = if success {
+                    (boost - Self::success_step_down_db()).max(0.0)
+                } else {
+                    (boost + HRPD_ERASURE_STEP_UP_DB).min(HRPD_AUTO_MAX_TARGET_DB - self.target_db)
+                };
+                self.last_burst_packet_at = Some(now);
+            } else if success {
                 self.target_db =
                     (self.target_db - Self::success_step_down_db()).max(HRPD_AUTO_MIN_TARGET_DB);
             } else {
@@ -201,13 +270,15 @@ impl AssignmentState {
     }
 
     fn snapshot(&self, key: AssignmentKey) -> HrpdPowerControlSnapshot {
+        let now = Instant::now();
         let erased = self.outcomes.iter().filter(|success| !**success).count();
         let window_packets = self.outcomes.len();
         HrpdPowerControlSnapshot {
             uati: key.uati,
             mac_index: key.mac_index,
             generation: self.generation,
-            target_db: self.target_db,
+            target_db: self.effective_target_db(now),
+            burst_boost_db: self.active_burst_boost_db(now),
             target_per: HRPD_TARGET_PER,
             window_per: erased as f32 / window_packets.max(1) as f32,
             window_packets,
@@ -216,6 +287,7 @@ impl AssignmentState {
             packets_erased: self.packets_erased,
             packets_excluded: self.packets_excluded,
             packets_tune_away_excluded: self.packets_tune_away_excluded,
+            packets_excluded_by_reason: self.packets_excluded_by_reason,
             packets_late_success: self.packets_late_success,
             tune_away_active: self.tune_away_active,
             return_successes_remaining: self.return_successes_remaining,
@@ -305,7 +377,7 @@ pub struct HrpdPowerControlHandle {
 
 impl HrpdPowerControlHandle {
     pub fn target_db(&self) -> f32 {
-        self.with_state(|state| state.target_db)
+        self.with_state(|state| state.effective_target_db(Instant::now()))
             .unwrap_or(HRPD_INITIAL_TARGET_DB)
     }
 
@@ -324,6 +396,9 @@ impl HrpdPowerControlHandle {
         // default attributes are 1 for Low Latency and 3 for High Capacity.
         Some(match mode {
             HrpdTransmissionMode::LowLatency => 2,
+            HrpdTransmissionMode::HighCapacity if payload_bits >= HRPD_BURST_MIN_PAYLOAD_BITS => {
+                HRPD_BURST_TERMINATION_TARGET_SUBPACKETS
+            }
             HrpdTransmissionMode::HighCapacity => 4,
         })
     }
@@ -342,7 +417,7 @@ impl HrpdPowerControlHandle {
         } else {
             observation
         };
-        let previous_target = state.target_db;
+        let previous_target = state.effective_target_db(Instant::now());
         state.observe(observation);
         let snapshot = state.snapshot(self.key);
         let now = Instant::now();
@@ -404,7 +479,7 @@ impl HrpdPowerControlHandle {
         }
         if report_summary {
             log::info!(
-                "hrpd_power[m{}]: summary uati=0x{:08x} target={:.3}dB per={:.2}% window={} packets={} erased={} excluded={} tuneaway_excluded={} late={} tuneaway_active={} return_warmup={} saturated_low={}",
+                "hrpd_power[m{}]: summary uati=0x{:08x} target={:.3}dB per={:.2}% window={} packets={} erased={} excluded={} tuneaway_excluded={} late={} tuneaway_active={} return_warmup={} saturated_low={} excluded_power_limited={} excluded_reacquiring={} excluded_abandoned={} excluded_unknown_target={} burst_boost={:.2}dB",
                 self.key.mac_index,
                 self.key.uati,
                 snapshot.target_db,
@@ -418,6 +493,14 @@ impl HrpdPowerControlHandle {
                 snapshot.tune_away_active,
                 snapshot.return_successes_remaining,
                 snapshot.target_saturated_low,
+                snapshot.packets_excluded_by_reason
+                    [HrpdPacketExclusion::MobilePowerLimited.index()],
+                snapshot.packets_excluded_by_reason
+                    [HrpdPacketExclusion::ReceiverReacquiring.index()],
+                snapshot.packets_excluded_by_reason[HrpdPacketExclusion::AbandonedHarq.index()],
+                snapshot.packets_excluded_by_reason
+                    [HrpdPacketExclusion::UnknownTerminationTarget.index()],
+                snapshot.burst_boost_db,
             );
         }
         Some(snapshot)

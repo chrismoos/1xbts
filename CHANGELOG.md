@@ -1,4 +1,5 @@
 # HEAD
+- Improve EV-DO reverse power with multiple ATs.
 - OTASP always reads back the MMS URI.
 - Fixed MT SMS on a newly paged traffic channel (was never sent, so MMS notifications arrived only after several retries).
 - Fix issue with MMS failing to lookup MSISDN.

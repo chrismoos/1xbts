@@ -34,12 +34,13 @@ use crate::receiver::pipelined::{PipelineProcessorShared, RxSampleTimeAnchor, Sa
 
 use super::data_ordering::ReverseDataOrdering;
 use super::despread::{
-    HRPD_PILOT_CLEAN_START_CHIPS, HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE, HRPD_SLOT_CHIPS,
-    HRPD_TRAFFIC_FRAME_CHIPS, HRPD_TRAFFIC_SLOTS_PER_FRAME, HrpdReverseTrafficDespreadParams,
-    HrpdTrafficMaskCandidate, PilotMoments, despread_chips_with_reference,
-    despread_frame_with_reference, hrpd_reverse_traffic_reference_conj,
-    pilot_moments_by_slot_from_despread, pilot_moments_from_despread, pilot_moments_from_slot,
-    pilot_moments_from_subtype2_slot_regions, pilot_phase_ramp_from_slots, sample_chip_at_delay,
+    HRPD_PILOT_CLEAN_START_CHIPS, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT,
+    HRPD_PILOT_FULL_SYMBOLS_PER_SLOT, HRPD_SLOT_CHIPS, HRPD_TRAFFIC_FRAME_CHIPS,
+    HRPD_TRAFFIC_SLOTS_PER_FRAME, HrpdReverseTrafficDespreadParams, HrpdTrafficMaskCandidate,
+    PilotMoments, despread_chips_with_reference, despread_frame_with_reference,
+    hrpd_reverse_traffic_reference_conj, pilot_moments_by_slot_from_despread,
+    pilot_moments_from_despread, pilot_moments_from_slot, pilot_moments_from_subtype2_slot_regions,
+    pilot_phase_ramp_from_slots, pilot_present_from_snr_db, sample_chip_at_delay,
 };
 use super::drc_processor::{drc_completion_slot_for_repetition, drc_window_start_slot_at_or_after};
 use super::rri_subtype2::{
@@ -91,7 +92,6 @@ const HRPD_REVERSE_TRAFFIC_PILOT_LOSS_TIMEOUT_CHIPS: u64 = 5 * HRPD_CHIP_RATE_HZ
 const HRPD_REVERSE_TRAFFIC_PILOT_REPORT_INTERVAL_CHIPS: u64 = HRPD_CHIP_RATE_HZ;
 // Full-complex residuals include quadrature noise that real-only projection omits.
 pub(super) const HRPD_RPC_TARGET_SNR_DB: f32 = HRPD_INITIAL_TARGET_DB;
-const HRPD_RPC_MIN_COHERENCE_FOR_DECISION: f32 = 0.90;
 // Envelope edges otherwise appear as noise variance and bias the power command upward.
 const HRPD_RPC_MAX_PILOT_AMPLITUDE_STEP_DB: f32 = 3.0;
 // Subtype-2 RPC uses one phase per four slots. Metric reuse must not bridge a DTX interval.
@@ -103,6 +103,19 @@ const FAST_DRC_MIN_CONFIRMED_REPETITIONS: u8 = 2;
 // Carrier-wide input power cannot identify which AT should move.
 const HRPD_RPC_MOBILE_HARD_LIMIT_DBFS: f32 = -24.0;
 const HRPD_RPC_MOBILE_HARD_RELEASE_DBFS: f32 = -30.0;
+// An AT pilot this far above the receiver thermal floor is commanded down.
+const HRPD_RPC_THERMAL_ANCHOR_MARGIN_DB: f32 = 10.0;
+static HRPD_RPC_THERMAL_FLOOR_DBFS_BITS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(f32::NAN.to_bits());
+
+pub fn set_hrpd_rpc_thermal_floor_dbfs(floor_dbfs: f32) {
+    HRPD_RPC_THERMAL_FLOOR_DBFS_BITS
+        .store(floor_dbfs.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hrpd_rpc_thermal_floor_dbfs() -> f32 {
+    f32::from_bits(HRPD_RPC_THERMAL_FLOOR_DBFS_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
 const HRPD_RPC_MOBILE_LIMIT_COOLDOWN_SLOTS: u8 = 12;
 const HRPD_RPC_RAW_FILTER_ALPHA: f32 = 0.05;
 const HRPD_RPC_RAW_HOT_DIAG_DBFS: f32 = -6.0;
@@ -145,7 +158,6 @@ const HRPD_POWER_CONTROL_TUNE_AWAY_MIN_SLOTS: u32 = 300;
 // while the pilot ramp is coherent. 2.8 rad/slot stays below the ±π unwrap
 // ambiguity but is wide enough for the live bladeRF/AT captures. Very low
 // coherence frames still do not seed the next despread.
-const HRPD_PHASE_TRACK_MIN_COHERENCE: f32 = 0.60;
 const HRPD_PHASE_TRACK_MAX_STEP_RAD_PER_SLOT: f32 =
     super::despread::HRPD_PILOT_PHASE_RAMP_MAX_STEP_RAD_PER_SLOT;
 // The traffic correlator refines sample timing at acquisition, but the live
@@ -157,17 +169,17 @@ const HRPD_TIMING_TRACK_CHIP_STEP: usize = 16;
 const HRPD_TIMING_TRACK_STEP_SAMPLES: f32 = 0.5;
 const HRPD_TIMING_TRACK_NORMAL_RADIUS_SAMPLES: f32 = 3.0;
 const HRPD_TIMING_TRACK_LOST_RADIUS_SAMPLES: f32 = 24.0;
-const HRPD_TIMING_TRACK_MIN_IMPROVEMENT: f32 = 0.08;
-const HRPD_TIMING_TRACK_RELOCK_MIN_COHERENCE: f32 = 0.60;
-const HRPD_TIMING_TRACK_RELOCK_MIN_SNR_DB: f32 = 0.0;
+const HRPD_TIMING_TRACK_MIN_SNR_GAIN_DB: f32 = 3.0;
+const HRPD_TIMING_TRACK_REFINED_SNR_SLACK_DB: f32 = 0.5;
 const HRPD_TIMING_TRACK_REPORTS_MAX: u32 = 8;
 // Lost-pilot relock searches are deliberately wider than steady-state tracking,
 // so do not run them on every low-coherence frame/slot. Keeping the IQ timeline
 // contiguous matters more than spending all CPU on repeated no-lock searches.
 const HRPD_TIMING_TRACK_LOST_INTERVAL_FRAMES: u32 = 4;
 const HRPD_RPC_TIMING_TRACK_REPORTS_MAX: u32 = 12;
-const HRPD_RPC_CLEAN_DIAG_MIN_COHERENCE: f32 = 0.90;
-const HRPD_TIMING_REACQUIRE_MIN_COHERENCE: f32 = 0.90;
+const HRPD_TIMING_RELOCK_MIN_POWER_GAIN: f32 = 2.0;
+// Above the pilot-present threshold so the best of a whole delay search is not a noise peak.
+const HRPD_TIMING_RELOCK_MIN_SLOT_SNR_DB: f32 = 14.0;
 const HRPD_TIMING_REACQUIRE_UNRELIABLE_SLOTS: u8 = 4;
 const HRPD_TIMING_REACQUIRE_CONFIRM_SLOTS: u8 = 2;
 const HRPD_TIMING_REACQUIRE_SEARCH_INITIAL_SLOTS: u32 = 16;
@@ -260,6 +272,7 @@ pub(super) struct HrpdRpcController {
     raw_hot_slots: u32,
     raw_limit_downs: u32,
     mobile_limit_downs: u32,
+    thermal_anchor_downs: u32,
     unreliable: u32,
     envelope_rejects: u32,
     reused_metric_controls: u32,
@@ -318,6 +331,7 @@ impl HrpdRpcController {
             raw_hot_slots: 0,
             raw_limit_downs: 0,
             mobile_limit_downs: 0,
+            thermal_anchor_downs: 0,
             unreliable: 0,
             envelope_rejects: 0,
             reused_metric_controls: 0,
@@ -350,7 +364,12 @@ impl HrpdRpcController {
             || self.mobile_hard_limiter_active
     }
 
-    fn record_log_metric(&mut self, moments: PilotMoments, raw_power_dbfs: f32) {
+    fn record_log_metric(
+        &mut self,
+        moments: PilotMoments,
+        raw_power_dbfs: f32,
+        pilot_present: bool,
+    ) {
         if moments.snr_db.is_finite() && moments.coherence.is_finite() {
             self.metric_samples = self.metric_samples.saturating_add(1);
             self.metric_snr_sum_db += f64::from(moments.snr_db);
@@ -360,7 +379,7 @@ impl HrpdRpcController {
             self.metric_coherence_min = self.metric_coherence_min.min(moments.coherence);
             self.metric_coherence_max = self.metric_coherence_max.max(moments.coherence);
         }
-        if moments.coherence >= HRPD_RPC_CLEAN_DIAG_MIN_COHERENCE
+        if pilot_present
             && moments.pilot_amplitude_step_db <= HRPD_RPC_MAX_PILOT_AMPLITUDE_STEP_DB
             && moments.snr_db.is_finite()
             && moments.rc3_sinr_db.is_finite()
@@ -400,6 +419,7 @@ impl HrpdRpcController {
         self.raw_hot_slots = 0;
         self.raw_limit_downs = 0;
         self.mobile_limit_downs = 0;
+        self.thermal_anchor_downs = 0;
         self.unreliable = 0;
         self.envelope_rejects = 0;
         self.reused_metric_controls = 0;
@@ -440,10 +460,8 @@ impl HrpdRpcController {
         if pilot_amplitude_step_db > HRPD_RPC_MAX_PILOT_AMPLITUDE_STEP_DB {
             self.envelope_rejects = self.envelope_rejects.saturating_add(1);
         }
-        if snr_db.is_finite()
-            && coherence >= HRPD_RPC_MIN_COHERENCE_FOR_DECISION
-            && pilot_amplitude_step_db <= HRPD_RPC_MAX_PILOT_AMPLITUDE_STEP_DB
-        {
+        let _ = coherence;
+        if snr_db.is_finite() {
             if self.last_reliable_metric_age_slots > HRPD_RPC_MAX_REUSED_METRIC_AGE_SLOTS {
                 self.metric_history.clear();
             }
@@ -654,6 +672,15 @@ impl HrpdRpcController {
             || self.mobile_hard_limiter_active
         {
             self.mobile_limit_downs = self.mobile_limit_downs.saturating_add(1);
+            self.power_residual_db = 0.0;
+            return self.record_emit(1);
+        }
+        let thermal_floor_dbfs = hrpd_rpc_thermal_floor_dbfs();
+        if thermal_floor_dbfs.is_finite()
+            && mobile_power_dbfs.is_finite()
+            && mobile_power_dbfs >= thermal_floor_dbfs + HRPD_RPC_THERMAL_ANCHOR_MARGIN_DB
+        {
+            self.thermal_anchor_downs = self.thermal_anchor_downs.saturating_add(1);
             self.power_residual_db = 0.0;
             return self.record_emit(1);
         }
@@ -1051,7 +1078,7 @@ impl HrpdReverseTrafficFinger {
             &reference,
         )?;
         let moments = pilot_moments_from_subtype2_slot_regions(&chips, 4);
-        if moments.coherence < HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE {
+        if !moments.pilot_present(HRPD_PILOT_FULL_SYMBOLS_PER_SLOT) {
             return Some((moments, None));
         }
         derotate_frame_by_pilot_ramp(&mut chips, moments);
@@ -1466,7 +1493,7 @@ impl HrpdReverseTrafficFinger {
                 continue;
             };
             let moments = pilot_moments_from_subtype2_slot_regions(&chips, 4);
-            if moments.coherence < HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE {
+            if !moments.pilot_present(HRPD_PILOT_FULL_SYMBOLS_PER_SLOT) {
                 self.subframe_stats.total = self.subframe_stats.total.saturating_add(1);
                 self.subframe_stats.low_coherence =
                     self.subframe_stats.low_coherence.saturating_add(1);
@@ -1964,11 +1991,10 @@ impl HrpdReverseTrafficFinger {
             ) else {
                 continue;
             };
-            if best.as_ref().is_none_or(|old: &TimingRefinement| {
-                candidate.coherence > old.coherence
-                    || ((candidate.coherence - old.coherence).abs() < 1.0e-3
-                        && candidate.snr_db > old.snr_db)
-            }) {
+            if best
+                .as_ref()
+                .is_none_or(|old: &TimingRefinement| candidate.snr_db > old.snr_db)
+            {
                 best = Some(candidate);
             }
         }
@@ -2032,9 +2058,7 @@ impl HrpdReverseTrafficFinger {
                 continue;
             };
             if best.as_ref().is_none_or(|old: &RpcSlotTimingCandidate| {
-                candidate.moments.coherence > old.moments.coherence
-                    || ((candidate.moments.coherence - old.moments.coherence).abs() < 1.0e-3
-                        && candidate.moments.snr_db > old.moments.snr_db)
+                candidate.moments.coherent_pilot_power > old.moments.coherent_pilot_power
             }) {
                 best = Some(candidate);
             }
@@ -2042,8 +2066,8 @@ impl HrpdReverseTrafficFinger {
         best
     }
 
-    fn timing_refinement_radius(&mut self, current_coherence: f32) -> Option<f32> {
-        if current_coherence < HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE {
+    fn timing_refinement_radius(&mut self, pilot_present: bool) -> Option<f32> {
+        if !pilot_present {
             self.frames_since_timing_refine = 0;
             self.frames_since_lost_timing_refine =
                 self.frames_since_lost_timing_refine.saturating_add(1);
@@ -2069,9 +2093,8 @@ impl HrpdReverseTrafficFinger {
         measured_slot: u64,
         moments: PilotMoments,
         raw_power_dbfs: f32,
+        pilot_reliable: bool,
     ) -> bool {
-        let pilot_reliable =
-            moments.snr_db.is_finite() && moments.coherence >= HRPD_TIMING_REACQUIRE_MIN_COHERENCE;
         self.timing_last_pilot_reliable = pilot_reliable;
 
         if self.timing_state == HrpdTrafficTimingState::Tracking {
@@ -2369,6 +2392,11 @@ impl HrpdReverseTrafficFinger {
             HRPD_PILOT_CLEAN_START_CHIPS
         };
         let pilot_region_len = HRPD_SLOT_CHIPS - pilot_region_start;
+        let rpc_pilot_symbols = if pilot_region_start == 0 {
+            HRPD_PILOT_FULL_SYMBOLS_PER_SLOT
+        } else {
+            HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT
+        };
         loop {
             let Some(buf_abs) = self.buffer_abs_sample else {
                 return;
@@ -2440,8 +2468,12 @@ impl HrpdReverseTrafficFinger {
                     .map_or(HRPD_RPC_TARGET_SNR_DB, HrpdPowerControlHandle::target_db),
             );
             self.rpc.observe_raw_power(raw_power_dbfs);
-            let reacquire_search_due =
-                self.update_timing_state(measured_slot, moments, raw_power_dbfs);
+            let reacquire_search_due = self.update_timing_state(
+                measured_slot,
+                moments,
+                raw_power_dbfs,
+                moments.pilot_present(rpc_pilot_symbols),
+            );
             if reacquire_search_due {
                 let ref_slice = &self.ref_conj[ref_range.clone()];
                 let best = self.best_rpc_slot_timing_candidate(
@@ -2457,11 +2489,11 @@ impl HrpdReverseTrafficFinger {
                     let current_fraction = self.next_params.sample_delay_fraction;
                     let delay_changed = current_delay != best.sample_delay
                         || (current_fraction - best.sample_delay_fraction).abs() > 1.0e-3;
-                    let recovered_lock = best.moments.coherence
-                        >= HRPD_TIMING_REACQUIRE_MIN_COHERENCE
-                        && best.moments.snr_db >= HRPD_TIMING_TRACK_RELOCK_MIN_SNR_DB
-                        && best.moments.coherence
-                            >= moments.coherence + HRPD_TIMING_TRACK_MIN_IMPROVEMENT;
+                    let recovered_lock = best.moments.snr_db
+                        + 10.0 * (rpc_pilot_symbols as f32).log10()
+                        >= HRPD_TIMING_RELOCK_MIN_SLOT_SNR_DB
+                        && best.moments.coherent_pilot_power
+                            >= moments.coherent_pilot_power * HRPD_TIMING_RELOCK_MIN_POWER_GAIN;
 
                     if delay_changed && recovered_lock {
                         self.next_params.sample_delay = best.sample_delay;
@@ -2510,7 +2542,13 @@ impl HrpdReverseTrafficFinger {
             }
             let mobile_power_dbfs = mobile_pilot_power_dbfs(moments);
             self.rpc.observe_mobile_power(mobile_power_dbfs);
-            let control_snr_db = self.rpc.control_snr_db(moments);
+            let pilot_present = moments.pilot_present(rpc_pilot_symbols);
+            // An absent pilot must hold the command pattern, not request more power.
+            let control_snr_db = if pilot_present {
+                self.rpc.control_snr_db(moments)
+            } else {
+                f32::NAN
+            };
             let level = self.rpc.ingest_with_amplitude_step(
                 control_snr_db,
                 moments.coherence,
@@ -2550,7 +2588,8 @@ impl HrpdReverseTrafficFinger {
                 scheduled_rpc_bit = Some((bit, control_mobile_power_dbfs));
             }
 
-            self.rpc.record_log_metric(moments, raw_power_dbfs);
+            self.rpc
+                .record_log_metric(moments, raw_power_dbfs, pilot_present);
             self.rpc.slots_since_log = self.rpc.slots_since_log.saturating_add(1);
             if let Some((bit, control_mobile_power_dbfs)) =
                 scheduled_rpc_bit.filter(|_| hrpd_rpc_control_verbose())
@@ -2595,7 +2634,7 @@ impl HrpdReverseTrafficFinger {
                     .as_ref()
                     .map_or((0, 0), |bus| bus.rpc_lookup_stats(self.config.mac_index));
                 debug!(
-                    "rx_hrpd_traffic[m{}]: rpc_summary uati=0x{:08x} slots={} target_pilot_sinr={:.1}dB avg_projected_snr={:.2}dB min_projected_snr={:.2}dB max_projected_snr={:.2}dB avg_coh={:.3} min_coh={:.3} max_coh={:.3} clean_n={} clean_projected_snr={:.2}dB clean_pilot_sinr={:.2}dB clean_coh={:.3} clean_raw={:.1}dBFS clean_pilot_power={:.1}dBFS clean_corr_snr_raw={:.3} clean_corr_pilot_sinr_raw={:.3} clean_corr_pilot_sinr_power={:.3} latest_sinr={:.2}dB fitted={:.2}dB control={:.2}dB slope={:+.3}dB/observation residual={:+.2}dB filt_raw={:.1}dBFS delay={}+{:+.2} raw={:.1}dBFS mobile={:.1}dBFS mobile_ref={:.1}dBFS raw_ref={:.1}dBFS noise_floor={:.1}dBFS up_bits={} down_bits={} metric_holds={} raw_hot={} raw_limit_downs={} mobile_limit_downs={} unreliable={} envelope_rejects={} reused_controls={} metric_age={} tx_sched_hits={} tx_sched_misses={}",
+                    "rx_hrpd_traffic[m{}]: rpc_summary uati=0x{:08x} slots={} target_pilot_sinr={:.1}dB avg_projected_snr={:.2}dB min_projected_snr={:.2}dB max_projected_snr={:.2}dB avg_coh={:.3} min_coh={:.3} max_coh={:.3} clean_n={} clean_projected_snr={:.2}dB clean_pilot_sinr={:.2}dB clean_coh={:.3} clean_raw={:.1}dBFS clean_pilot_power={:.1}dBFS clean_corr_snr_raw={:.3} clean_corr_pilot_sinr_raw={:.3} clean_corr_pilot_sinr_power={:.3} latest_sinr={:.2}dB fitted={:.2}dB control={:.2}dB slope={:+.3}dB/observation residual={:+.2}dB filt_raw={:.1}dBFS delay={}+{:+.2} raw={:.1}dBFS mobile={:.1}dBFS mobile_ref={:.1}dBFS raw_ref={:.1}dBFS noise_floor={:.1}dBFS up_bits={} down_bits={} metric_holds={} raw_hot={} raw_limit_downs={} mobile_limit_downs={} thermal_anchor_downs={} thermal_floor={:.1}dBFS unreliable={} envelope_rejects={} reused_controls={} metric_age={} tx_sched_hits={} tx_sched_misses={}",
                     self.config.mac_index,
                     self.config.uati,
                     self.rpc.slots_since_log,
@@ -2636,6 +2675,8 @@ impl HrpdReverseTrafficFinger {
                     self.rpc.raw_hot_slots,
                     self.rpc.raw_limit_downs,
                     self.rpc.mobile_limit_downs,
+                    self.rpc.thermal_anchor_downs,
+                    hrpd_rpc_thermal_floor_dbfs(),
                     self.rpc.unreliable,
                     self.rpc.envelope_rejects,
                     self.rpc.reused_metric_controls,
@@ -2969,7 +3010,9 @@ impl RakeFinger for HrpdReverseTrafficFinger {
             let mut moments = pilot_moments_from_despread(&despread);
             if self.timing_state == HrpdTrafficTimingState::Tracking
                 && self.timing_last_pilot_reliable
-                && let Some(radius_samples) = self.timing_refinement_radius(moments.coherence)
+                && let Some(radius_samples) = self.timing_refinement_radius(
+                    moments.pilot_present(HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT),
+                )
             {
                 let best = self.best_timing_candidate(
                     &self.buffer,
@@ -2982,14 +3025,12 @@ impl RakeFinger for HrpdReverseTrafficFinger {
                     let current_fraction = self.next_params.sample_delay_fraction;
                     let delay_changed = current_delay != best.sample_delay
                         || (current_fraction - best.sample_delay_fraction).abs() > 1.0e-3;
-                    let current_locked =
-                        moments.coherence >= HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
-                    let best_locked = best.coherence >= HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
+                    let current_locked = moments.pilot_present(HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT);
+                    let best_locked =
+                        pilot_present_from_snr_db(best.snr_db, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT);
                     let strong_improvement =
-                        best.coherence >= moments.coherence + HRPD_TIMING_TRACK_MIN_IMPROVEMENT;
-                    let recovered_lock = !current_locked
-                        && best.coherence >= HRPD_TIMING_TRACK_RELOCK_MIN_COHERENCE
-                        && best.snr_db >= HRPD_TIMING_TRACK_RELOCK_MIN_SNR_DB;
+                        best.snr_db >= moments.snr_db + HRPD_TIMING_TRACK_MIN_SNR_GAIN_DB;
+                    let recovered_lock = !current_locked && best_locked;
                     let apply_candidate = if current_locked {
                         best_locked && strong_improvement
                     } else {
@@ -3007,11 +3048,13 @@ impl RakeFinger for HrpdReverseTrafficFinger {
                             &self.ref_conj,
                         ) {
                             let refined_moments = pilot_moments_from_despread(&redespread);
-                            let refined_locked = refined_moments.coherence
-                                >= HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
+                            let refined_locked =
+                                refined_moments.pilot_present(HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT);
                             let refined_safe = if current_locked {
                                 refined_locked
-                                    && refined_moments.coherence + 0.02 >= moments.coherence
+                                    && refined_moments.snr_db
+                                        + HRPD_TIMING_TRACK_REFINED_SNR_SLACK_DB
+                                        >= moments.snr_db
                             } else {
                                 refined_locked
                             };
@@ -3091,13 +3134,12 @@ impl RakeFinger for HrpdReverseTrafficFinger {
                 }
             }
 
-            let pilot_locked = moments.coherence >= HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
+            let pilot_locked = moments.pilot_present(HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT);
             let mut corrected_chips = despread;
             if pilot_locked || moments.phase_ramp_valid {
                 derotate_frame_by_pilot_ramp(&mut corrected_chips, moments);
             }
             let phase_feedback_reliable = moments.phase_ramp_valid
-                && moments.coherence >= HRPD_PHASE_TRACK_MIN_COHERENCE
                 && moments.phase_step_rad_per_slot.abs() <= HRPD_PHASE_TRACK_MAX_STEP_RAD_PER_SLOT;
 
             if pilot_locked {
@@ -3359,11 +3401,11 @@ mod tests {
             }
             assert!((level.expect("reliable pilot") - latest_db).abs() < 0.001);
             for _ in 0..HRPD_RPC_MAX_REUSED_METRIC_AGE_SLOTS {
-                assert!(rpc.ingest(0.0, 0.0).is_none());
+                assert!(rpc.ingest(f32::NAN, 0.0).is_none());
                 let held = rpc.control_level(None).expect("recent fitted level");
                 assert!((held - latest_db).abs() < 0.001);
             }
-            assert!(rpc.ingest(0.0, 0.0).is_none());
+            assert!(rpc.ingest(f32::NAN, 0.0).is_none());
             assert!(rpc.control_level(None).is_none());
         }
     }
@@ -3389,20 +3431,16 @@ mod tests {
     }
 
     #[test]
-    fn rpc_rejects_borderline_coherence_measurements() {
+    fn rpc_rejects_absent_pilot_but_not_low_coherence() {
         let mut rpc = HrpdRpcController::new();
 
         assert!(
-            rpc.ingest(HRPD_RPC_TARGET_SNR_DB + 2.0, 0.50).is_none(),
-            "borderline-coherence pilot samples should not update the RPC level"
+            rpc.ingest(f32::NAN, 1.0).is_none(),
+            "an absent pilot should not update the RPC level"
         );
         assert!(
-            rpc.ingest(
-                HRPD_RPC_TARGET_SNR_DB + 2.0,
-                HRPD_RPC_MIN_COHERENCE_FOR_DECISION
-            )
-            .is_some(),
-            "the configured reliability gate remains inclusive"
+            rpc.ingest(HRPD_RPC_TARGET_SNR_DB + 2.0, 0.50).is_some(),
+            "a present pilot updates the RPC level at any coherence"
         );
     }
 

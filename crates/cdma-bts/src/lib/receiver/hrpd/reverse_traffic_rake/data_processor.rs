@@ -16,7 +16,10 @@ use crate::receiver::pipelined::{PipelineProcessor, SampleBlock};
 use cdma_common::hrpd::air::HrpdTrafficEvent;
 use cdma_common::hrpd::traffic::REVERSE_TRAFFIC_MAC_SUBTYPE3;
 
-use super::despread::{HRPD_SLOT_CHIPS, HRPD_TRAFFIC_SLOTS_PER_FRAME};
+use super::despread::{
+    HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT, HRPD_SLOT_CHIPS, HRPD_TRAFFIC_SLOTS_PER_FRAME,
+    pilot_present_from_snr_db,
+};
 use super::finger::{
     TAG_FRAME_OFFSET, TAG_FRAME_START_CHIP, TAG_MAC_INDEX, TAG_PHYSICAL_LAYER_SUBTYPE,
     TAG_PILOT_COHERENCE_X1000, TAG_PILOT_SNR_DB_TENTHS, TAG_POWER_CONTROL_MOBILE_POWER_LIMITED,
@@ -31,9 +34,9 @@ pub struct HrpdReverseTrafficDataProcessor {
     frames_seen: u64,
     q_polarity_locked: bool,
     // Reverse packet-error-rate accounting. A packet counts as good when any
-    // rate/polarity decodes CRC-clean, and as erased when the Q arm carries
-    // data (`data_arm_present`) but no candidate decodes. Pilot-only frames
-    // carry no data and are excluded. Window counters reset on each log; total
+    // rate/polarity decodes CRC-clean, and as erased when the AT sent a packet
+    // (`reverse_packet_present`) but no candidate decodes. Frames without a
+    // packet are excluded. Window counters reset on each log; total
     // counters are cumulative for the connection.
     per_window_ok: u32,
     per_window_erased: u32,
@@ -50,7 +53,6 @@ const DATA_ARM_PRESENT_DB: f32 = -6.0;
 // Once Q polarity is CRC-established, a very low W0 pilot metric means the
 // frame timing/phase estimate is not reliable enough for useful FCS decoding.
 // Keep setup permissive before lock; skip only established traffic during loss.
-const DATA_DECODE_MIN_COHERENCE_AFTER_Q_LOCK: f32 = 0.35;
 /// Number of data-bearing reverse packets between reverse-PER log lines (~1.7 s
 /// at the 26.67 ms reverse frame period).
 const PER_LOG_WINDOW_PACKETS: u32 = 64;
@@ -218,6 +220,25 @@ fn reverse_data_decode_candidate_rates(
         return REVERSE_DATA_DECODE_RATES.to_vec();
     }
     Vec::new()
+}
+
+/// Rev 0 RRI 000 means the Data Channel is not transmitted (§9.2.1.3.3.2).
+/// The data-arm ratio reads above `DATA_ARM_PRESENT_DB` on an idle frame at
+/// low pilot SNR, so it decides only on subtype 2.
+fn reverse_packet_present(
+    rri_rate: Option<ReverseDataRate>,
+    physical_layer_subtype: u16,
+    pilot_locked: bool,
+    data_arm_db: f32,
+) -> bool {
+    if !pilot_locked {
+        return false;
+    }
+    if physical_layer_subtype == 2 {
+        data_arm_db > DATA_ARM_PRESENT_DB
+    } else {
+        rri_rate.is_some()
+    }
 }
 
 fn uses_subtype3_subframe_decoder(
@@ -434,9 +455,11 @@ impl PipelineProcessor for HrpdReverseTrafficDataProcessor {
         }
 
         let data_arm_db = data_arm_to_pilot_ratio_db(&block.samples);
-        let pilot_locked = pilot_coh >= super::despread::HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
-        let data_arm_present = pilot_locked && data_arm_db > DATA_ARM_PRESENT_DB;
-        if self.q_polarity_locked && pilot_coh < DATA_DECODE_MIN_COHERENCE_AFTER_Q_LOCK {
+        let pilot_locked =
+            pilot_present_from_snr_db(pilot_snr_db, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT);
+        let data_arm_present =
+            reverse_packet_present(rri_rate, physical_layer_subtype, pilot_locked, data_arm_db);
+        if self.q_polarity_locked && !pilot_locked {
             self.decode_skipped = self.decode_skipped.saturating_add(1);
             self.record_reverse_per(
                 mac_index,
@@ -670,6 +693,29 @@ fn invert_q_arm(samples: &[num_complex::Complex32]) -> Vec<num_complex::Complex3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rev0_null_rri_frame_is_not_a_packet_even_with_a_noisy_data_arm() {
+        assert!(!reverse_packet_present(None, 0, true, -0.5));
+        assert!(reverse_packet_present(
+            Some(ReverseDataRate::Kbps9_6),
+            0,
+            true,
+            -20.0
+        ));
+        assert!(!reverse_packet_present(
+            Some(ReverseDataRate::Kbps9_6),
+            0,
+            false,
+            0.0
+        ));
+    }
+
+    #[test]
+    fn subtype2_packet_presence_uses_the_data_arm() {
+        assert!(reverse_packet_present(None, 2, true, -3.0));
+        assert!(!reverse_packet_present(None, 2, true, -9.0));
+    }
 
     #[test]
     fn subtype2_data_arm_fallback_tries_all_rates_without_rri() {

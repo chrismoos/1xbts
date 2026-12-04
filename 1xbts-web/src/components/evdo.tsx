@@ -15,10 +15,10 @@ const VERDICT_CHIP: Record<EvdoVerdict, { label: string; className: string }> = 
 
 const CHIP = "inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap";
 
-const SNR_FLOOR_DB = -5;
-const SNR_SPAN_DB = 20;
-const SNR_GOOD_DB = 7;
-const SNR_FAIR_DB = 2;
+const SNR_FLOOR_DB = -10;
+const SNR_SPAN_DB = 15;
+const SNR_GOOD_DB = -3;
+const SNR_FAIR_DB = -6;
 
 export function EvdoChip({ label, className }: { label: string; className: string }) {
   return <span className={`${CHIP} ${className}`}>{label}</span>;

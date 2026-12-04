@@ -18,11 +18,12 @@ use crate::receiver::hrpd::drc_decoder::{DRC_CHIPS_PER_SLOT, DrcDecoder, DrcSymb
 use crate::receiver::pipelined::{PipelineProcessor, SampleBlock};
 
 use super::despread::{
-    HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE, HRPD_SLOT_CHIPS, HRPD_TRAFFIC_SLOTS_PER_FRAME,
+    HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT, HRPD_SLOT_CHIPS, HRPD_TRAFFIC_SLOTS_PER_FRAME,
+    pilot_present_from_snr_db,
 };
 use super::finger::{
     TAG_DRC_COVER, TAG_DRC_LENGTH, TAG_FRAME_OFFSET, TAG_FRAME_START_CHIP, TAG_MAC_INDEX,
-    TAG_PHYSICAL_LAYER_SUBTYPE, TAG_PILOT_COHERENCE_X1000, TAG_Q_SIGN_X1000, TAG_UATI,
+    TAG_PHYSICAL_LAYER_SUBTYPE, TAG_PILOT_SNR_DB_TENTHS, TAG_Q_SIGN_X1000, TAG_UATI,
 };
 
 /// Packed per-slot DRC values: 4 bits per slot (slot 0 = bits 0..3, ...,
@@ -114,11 +115,9 @@ impl PipelineProcessor for HrpdReverseTrafficDrcProcessor {
             .copied()
             .unwrap_or(0) as u16;
         let frame_start_slot = frame_start_chip / HRPD_SLOT_CHIPS as u64;
-        let pilot_coherence = block
-            .tags
-            .get(TAG_PILOT_COHERENCE_X1000)
-            .map(|v| *v as f32 / 1000.0)
-            .unwrap_or(HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE);
+        let pilot_locked = block.tags.get(TAG_PILOT_SNR_DB_TENTHS).is_none_or(|v| {
+            pilot_present_from_snr_db(*v as f32 / 10.0, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT)
+        });
         let q_sign = block
             .tags
             .get(TAG_Q_SIGN_X1000)
@@ -132,7 +131,6 @@ impl PipelineProcessor for HrpdReverseTrafficDrcProcessor {
         for slot in 0..HRPD_TRAFFIC_SLOTS_PER_FRAME {
             packed |= (DRC_SLOT_GATED_VALUE as u64) << (slot * 4);
         }
-        let pilot_locked = pilot_coherence >= HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE;
         // DRC symbols start at the mid-slot point with boundaries at
         // T == FrameOffset - 1 (mod DRCLength). The despread frame is
         // slot-aligned, so a FrameOffset-aligned decode mixes two adjacent DRC

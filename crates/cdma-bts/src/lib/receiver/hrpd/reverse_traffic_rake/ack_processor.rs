@@ -18,12 +18,12 @@ use crate::receiver::hrpd::ack_decoder::{
 use crate::receiver::pipelined::{PipelineProcessor, SampleBlock};
 
 use super::despread::{
-    HRPD_PILOT_CLEAN_START_CHIPS, HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE, HRPD_SLOT_CHIPS,
-    HRPD_TRAFFIC_SLOTS_PER_FRAME,
+    HRPD_PILOT_CLEAN_START_CHIPS, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT, HRPD_SLOT_CHIPS,
+    HRPD_TRAFFIC_SLOTS_PER_FRAME, pilot_present_from_snr_db,
 };
 use super::finger::{
     TAG_FRAME_START_CHIP, TAG_MAC_INDEX, TAG_PHYSICAL_LAYER_SUBTYPE, TAG_PILOT_COHERENCE_X1000,
-    TAG_UATI,
+    TAG_PILOT_SNR_DB_TENTHS, TAG_UATI,
 };
 
 pub const TAG_ACK_PATTERN_PACKED: &str = "hrpd_reverse_ack_pattern_packed";
@@ -442,9 +442,11 @@ impl PipelineProcessor for HrpdReverseTrafficAckProcessor {
             .tags
             .get(TAG_PILOT_COHERENCE_X1000)
             .map(|v| *v as f32 / 1000.0)
-            .unwrap_or(HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE);
-        if physical_layer_subtype != 2 && pilot_coherence < HRPD_REVERSE_TRAFFIC_PILOT_MIN_COHERENCE
-        {
+            .unwrap_or(f32::NAN);
+        let pilot_present = block.tags.get(TAG_PILOT_SNR_DB_TENTHS).is_none_or(|v| {
+            pilot_present_from_snr_db(*v as f32 / 10.0, HRPD_PILOT_CLEAN_SYMBOLS_PER_SLOT)
+        });
+        if physical_layer_subtype != 2 && !pilot_present {
             let mut keep = Vec::with_capacity(self.pending_emissions.len());
             let mut pilot_unlocked = Vec::new();
             for ev in self.pending_emissions.drain(..) {
