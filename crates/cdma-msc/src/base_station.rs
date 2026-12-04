@@ -133,6 +133,10 @@ pub trait MscA1Endpoint: Send + Sync {
     /// Whether the MSC currently holds `node`'s A1 connection.
     fn is_attached(&self, node: &BaseStationId) -> bool;
 
+    fn supports_binary_sms_adds_page(&self, _node: &BaseStationId) -> bool {
+        false
+    }
+
     /// The overhead of one cell on one node, when the node enrolled it.
     fn served_cell(&self, node: &BaseStationId, cell: cdma_ios::CellId) -> Option<ServedCell>;
 
@@ -163,6 +167,7 @@ pub fn complete_imsi(mcc: &str, imsi_11_12: &str, identity: &str) -> String {
 }
 
 struct NodeEntry {
+    supports_binary_sms_adds_page: bool,
     management_endpoint: String,
     node_id: Option<BaseStationId>,
     a1_addr: Option<SocketAddr>,
@@ -270,6 +275,7 @@ impl BaseStations {
                 configs
                     .iter()
                     .map(|config| NodeEntry {
+                        supports_binary_sms_adds_page: false,
                         management_endpoint: config.management_endpoint.clone(),
                         node_id: None,
                         a1_addr: None,
@@ -340,6 +346,7 @@ impl BaseStations {
         node_id: BaseStationId,
         a1_addr: SocketAddr,
         cells: Vec<ServedCell>,
+        supports_binary_sms_adds_page: bool,
     ) -> Result<(), AttachError> {
         let mut entries = self.entries.lock().expect("base station registry lock");
         if let Some(other) = entries.iter().find(|entry| {
@@ -362,6 +369,7 @@ impl BaseStations {
         entry.node_id = Some(node_id);
         entry.a1_addr = Some(a1_addr);
         entry.cells = cells;
+        entry.supports_binary_sms_adds_page = supports_binary_sms_adds_page;
         Ok(())
     }
 
@@ -376,13 +384,19 @@ impl BaseStations {
         }
     }
 
-    fn refresh_cells(&self, endpoint: &str, cells: Vec<ServedCell>) {
+    fn refresh_cells(
+        &self,
+        endpoint: &str,
+        cells: Vec<ServedCell>,
+        supports_binary_sms_adds_page: bool,
+    ) {
         let mut entries = self.entries.lock().expect("base station registry lock");
         if let Some(entry) = entries
             .iter_mut()
             .find(|entry| entry.management_endpoint == endpoint)
         {
             entry.cells = cells;
+            entry.supports_binary_sms_adds_page = supports_binary_sms_adds_page;
         }
     }
 
@@ -486,6 +500,16 @@ impl MscA1Endpoint for BaseStations {
         self.link_for(node).is_some()
     }
 
+    fn supports_binary_sms_adds_page(&self, node: &BaseStationId) -> bool {
+        self.entries
+            .lock()
+            .expect("base station registry lock")
+            .iter()
+            .any(|entry| {
+                entry.node_id.as_ref() == Some(node) && entry.supports_binary_sms_adds_page
+            })
+    }
+
     fn served_cell(&self, node: &BaseStationId, cell: cdma_ios::CellId) -> Option<ServedCell> {
         self.entries
             .lock()
@@ -568,6 +592,7 @@ async fn attach_once(
         enrolled.node_id.clone(),
         enrolled.a1_addr,
         enrolled.cells,
+        enrolled.supports_binary_sms_adds_page,
     )?;
     let node = enrolled.node_id;
 
@@ -604,7 +629,7 @@ async fn attach_once(
             },
             _ = tokio::time::sleep(LIVENESS_POLL) => {
                 match tokio::time::timeout(OAM_REQUEST_TIMEOUT, enroll(&mut client, nodes.enroll_request())).await {
-                    Ok(Ok(refreshed)) => nodes.refresh_cells(endpoint, refreshed.cells),
+                    Ok(Ok(refreshed)) => nodes.refresh_cells(endpoint, refreshed.cells, refreshed.supports_binary_sms_adds_page),
                     Ok(Err(error)) => {
                         warn!("MSC: base station {node} stopped answering its management plane: {error}");
                         break "management plane unreachable";
@@ -637,6 +662,7 @@ async fn attach_once(
 }
 
 struct Enrolled {
+    supports_binary_sms_adds_page: bool,
     node_id: BaseStationId,
     a1_addr: SocketAddr,
     cells: Vec<ServedCell>,
@@ -676,6 +702,7 @@ async fn enroll(
         })
         .collect();
     Ok(Enrolled {
+        supports_binary_sms_adds_page: response.supports_binary_sms_adds_page,
         node_id: BaseStationId(response.node_id),
         a1_addr,
         cells,
@@ -803,8 +830,10 @@ mod tests {
             .unwrap();
         let ((bsc_sender, mut bsc_rx), _listener) = bsc.await.unwrap();
         nodes
-            .record_enrollment("http://127.0.0.1:1", node("bsc-9"), addr, Vec::new())
+            .record_enrollment("http://127.0.0.1:1", node("bsc-9"), addr, Vec::new(), true)
             .unwrap();
+        assert!(nodes.supports_binary_sms_adds_page(&node("bsc-9")));
+        assert!(!nodes.supports_binary_sms_adds_page(&node("other-bsc")));
         nodes.set_link("http://127.0.0.1:1", Some(sender), None);
 
         let bs_call = 5;

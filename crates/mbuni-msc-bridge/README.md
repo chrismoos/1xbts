@@ -1,9 +1,15 @@
 # mbuni-msc-bridge
 
 Kannel-compatible `sendsms` HTTP shim that forwards Mbuni's MMS notifications
-into `MscManagementService.SendSms`. Routing through the MSC (rather than
-queuing directly in the SMSC) makes each notification page the BSC over A1 in
-the same request — no SMSC retry-sweep wait.
+into `MscManagementService.SendSms`. The SMSC queues delivery and retries
+through the recipient's serving base station.
+
+For MMS notifications, the bridge sets `message_idempotency_key` to the
+`X-Mms-Transaction-ID` from the notification. The SMSC stores one submission
+per sender, recipient and key. Repeated notifications return HTTP 202 without
+creating another SMS submission or replacing the original payload or delivery
+state. Other SMS requests omit the key. Submissions without a key remain
+independent.
 
 The MMS pipeline that calls this lives at <https://1xbts.org/docs/guides/mms>.
 

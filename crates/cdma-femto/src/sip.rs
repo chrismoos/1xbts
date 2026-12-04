@@ -2215,6 +2215,10 @@ impl ImsCore {
                 .lock()
                 .expect("paging sessions lock")
                 .insert(identity.clone(), call_id);
+            self.call_mobile_identities
+                .lock()
+                .expect("call mobile identities lock")
+                .insert(call_id, identity.clone());
         }
         if downlink.mobile_identity.is_none() {
             downlink.mobile_identity = encoded.call_id().and_then(|call_id| {
@@ -4169,8 +4173,10 @@ mod tests {
                 Some(call_id),
             )
         };
-        let (_, assign_peer, _, _) = core.downlink_request(&assignment_for(42), local).unwrap();
+        let (request, assign_peer, _, _) =
+            core.downlink_request(&assignment_for(42), local).unwrap();
         assert_eq!(assign_peer, second_peer);
+        assert_eq!(request.headers.to(), Some("<sip:5551239999@example.test>"));
 
         assert!(matches!(
             core.downlink_request(&assignment_for(99), local),

@@ -27,6 +27,7 @@ message SmsSubmission {
   optional bytes raw_user_data = 14;
   // Inbound interconnect messages must not be routed back out, or they loop.
   bool from_interconnect = 15;
+  optional string message_idempotency_key = 16;
 }
 
 // One delivery attempt for an SMS submission.
@@ -65,6 +66,8 @@ message CreateSmsSubmissionRequest {
   // carrying an MMS M-Notification.ind PDU). When set, `text` is ignored.
   optional bytes raw_user_data = 9;
   bool from_interconnect = 10;
+  // A key is unique per sender and destination. Retries reuse the original payload and state.
+  optional string message_idempotency_key = 11;
 }
 
 // Created SMS submission.
@@ -186,6 +189,8 @@ message SubmitMtRequest {
   optional string destination_subscriber_id = 8;
   // Overrides registration routing when its binding has not yet been persisted.
   optional string serving_node = 9;
+  // A key is unique per sender and destination. Retries reuse the original payload and state.
+  optional string message_idempotency_key = 10;
 }
 
 message SubmitMtResponse {

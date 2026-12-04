@@ -33,6 +33,7 @@ impl MtSink for RepositoryMtSink {
                     raw_user_data: message.bearer_data.as_deref(),
                     // Inbound interconnect messages must not be routed back out, or they loop.
                     from_interconnect: true,
+                    message_idempotency_key: None,
                 },
             )
             .await?;

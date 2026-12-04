@@ -2602,6 +2602,7 @@ impl SmscRepository for FakeSmscRepository {
             teleservice_id: options.teleservice_id,
             raw_user_data: options.raw_user_data.map(<[u8]>::to_vec),
             from_interconnect: false,
+            message_idempotency_key: None,
         };
         self.submissions
             .lock()
@@ -2653,6 +2654,7 @@ impl SmscRepository for FakeSmscRepository {
             teleservice_id: None,
             raw_user_data: None,
             from_interconnect: false,
+            message_idempotency_key: None,
         };
         self.submissions
             .lock()
@@ -3055,6 +3057,7 @@ fn test_sms_submission(sms_id: Uuid, state: SmsState, destination_number: &str) 
         teleservice_id: None,
         raw_user_data: None,
         from_interconnect: false,
+        message_idempotency_key: None,
     }
 }
 
@@ -3081,6 +3084,7 @@ fn test_sms_submission_for_esn(
         teleservice_id: None,
         raw_user_data: None,
         from_interconnect: false,
+        message_idempotency_key: None,
     }
 }
 

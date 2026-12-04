@@ -90,6 +90,7 @@ impl std::fmt::Display for SmsDestinationKey {
 /// Inputs to a management-plane SMS send request.
 #[derive(Debug)]
 pub struct SmsSendRequest {
+    pub message_idempotency_key: Option<String>,
     pub originating_number: String,
     pub text: String,
     pub destination: SmsDestinationKey,
@@ -355,7 +356,7 @@ impl MscSmsCoordinator {
                 return;
             }
         };
-        if command.raw_user_data.is_none() {
+        if command.raw_user_data.is_none() || a1.supports_binary_sms_adds_page(&node) {
             let encoded = cdma_ios::EncodedA1Message::from_message(&cdma_ios::Message::new(
                 cdma_ios::MessageType::AddsPage,
                 page_payload,
@@ -433,6 +434,7 @@ impl MscSmsCoordinator {
             .with("feature", "smsc"));
         };
         let message = cdma_smsc::client::MtSubmission {
+            message_idempotency_key: req.message_idempotency_key.clone(),
             originating_number: req.originating_number.clone(),
             destination: match &req.destination {
                 SmsDestinationKey::PhoneNumber(number) => {
@@ -779,6 +781,107 @@ fn mo_sms_lookup(
 mod tests {
     use super::*;
     use cdma_hlr::model::MobileIdentityKey;
+
+    struct BinarySmsEndpoint {
+        supports_adds_page: bool,
+        sent: std::sync::Mutex<Vec<cdma_ios::EncodedA1Message>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MscA1Endpoint for BinarySmsEndpoint {
+        async fn recv(&self) -> Option<crate::base_station::A1Event> {
+            None
+        }
+        async fn send(
+            &self,
+            message: cdma_ios::EncodedA1Message,
+        ) -> Result<(), cdma_ios::A1TransportError> {
+            self.sent.lock().unwrap().push(message);
+            Ok(())
+        }
+        async fn send_to_node(
+            &self,
+            _: &BaseStationId,
+            message: cdma_ios::EncodedA1Message,
+        ) -> Result<(), cdma_ios::A1TransportError> {
+            self.sent.lock().unwrap().push(message);
+            Ok(())
+        }
+        fn bind_call(&self, _: crate::call_control::CallId, _: &BaseStationId) {}
+        fn release_call(&self, _: crate::call_control::CallId) {}
+        fn node_for_call(&self, _: crate::call_control::CallId) -> Option<BaseStationId> {
+            None
+        }
+        fn is_attached(&self, _: &BaseStationId) -> bool {
+            true
+        }
+        fn supports_binary_sms_adds_page(&self, _: &BaseStationId) -> bool {
+            self.supports_adds_page
+        }
+        fn served_cell(
+            &self,
+            _: &BaseStationId,
+            _: cdma_ios::CellId,
+        ) -> Option<crate::base_station::ServedCell> {
+            None
+        }
+        fn serving_imsi_prefix(&self, _: &BaseStationId) -> Option<(String, String)> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_sms_uses_the_enrolled_nodes_delivery_capability() {
+        for supports_adds_page in [true, false] {
+            let mut coordinator = MscSmsCoordinator::new(
+                Arc::new(
+                    cdma_smsc::repository::GrpcSmscRepository::connect_lazy("http://127.0.0.1:1")
+                        .unwrap(),
+                ),
+                Arc::new(
+                    cdma_hlr::repository::GrpcHlrRepository::connect_lazy("http://127.0.0.1:1")
+                        .unwrap(),
+                ),
+                crate::admission::AccessMode::Open,
+            );
+            let endpoint = BinarySmsEndpoint {
+                supports_adds_page,
+                sent: Default::default(),
+            };
+            let command = cdma_smsc::proto::DeliveryCommand {
+                sms_id: Uuid::new_v4().to_string(),
+                attempt_id: Uuid::new_v4().to_string(),
+                target: Some(cdma_smsc::proto::DeliveryTarget {
+                    identity: Some(cdma_smsc::proto::delivery_target::Identity::Imsi(
+                        "310006054426442".into(),
+                    )),
+                    serving_node: Some("serving-node".into()),
+                }),
+                originating_number: "2025550167".into(),
+                text: String::new(),
+                teleservice_id: Some(u32::from(cdma_common::sms::TELESERVICE_WAP)),
+                raw_user_data: Some(vec![0, 1, 2, 3]),
+            };
+            let expected_payload = encode_delivery_payload(&command, 1);
+            coordinator.deliver_from_smsc(command, &endpoint).await;
+            let sent = endpoint.sent.lock().unwrap();
+            let traffic = coordinator.take_traffic_deliveries();
+            assert_eq!(sent.len(), usize::from(supports_adds_page));
+            assert_eq!(traffic.len(), usize::from(!supports_adds_page));
+            let payload = if supports_adds_page {
+                assert_eq!(sent[0].message_type(), cdma_ios::MessageType::AddsPage);
+                sent[0].decode().unwrap().payload
+            } else {
+                traffic[0].adds_page.clone()
+            };
+            let page = AddsPageMessage::decode(&payload).unwrap();
+            assert_eq!(page.adds_user_part.data, expected_payload);
+            assert_eq!(
+                page.mobile_identity,
+                MobileIdentity::Imsi("310006054426442".into())
+            );
+        }
+    }
 
     #[test]
     fn mo_sms_identity_accepts_meid_without_esn() {

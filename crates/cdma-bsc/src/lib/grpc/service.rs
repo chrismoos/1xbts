@@ -482,6 +482,7 @@ impl BaseStationService for BscServiceImpl {
             })
             .collect();
         Ok(Response::new(BaseStationEnrollResponse {
+            supports_binary_sms_adds_page: false,
             node_id: self.state.node_id.clone(),
             a1_addr: self.state.a1_bind_addr.to_string(),
             cells,

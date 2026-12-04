@@ -63,6 +63,7 @@ pub struct MoSubmission {
 
 #[derive(Debug, Clone)]
 pub struct MtSubmission {
+    pub message_idempotency_key: Option<String>,
     pub originating_number: String,
     pub destination: crate::model::SmsDestination,
     pub text: String,
@@ -139,6 +140,7 @@ impl MoSubmitter for GrpcMoSubmitter {
             raw_user_data: message.raw_user_data,
             destination_subscriber_id: message.destination_subscriber_id.map(|id| id.to_string()),
             serving_node: message.serving_node,
+            message_idempotency_key: message.message_idempotency_key,
         };
         let response = self
             .client

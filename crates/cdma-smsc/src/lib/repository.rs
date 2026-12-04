@@ -48,6 +48,7 @@ const MO_DEDUP_HASH_SEED: i64 = 0;
 /// ID and an opaque User Data byte payload (used for WAP Push notifications).
 #[derive(Debug, Clone, Default)]
 pub struct CreateSubmissionOptions<'a> {
+    pub message_idempotency_key: Option<&'a str>,
     /// C.S0015-B teleservice ID. `None` selects WMT (0x1002).
     pub teleservice_id: Option<u16>,
     /// Opaque User Data bytes. When set, the BSC must emit these verbatim
@@ -185,6 +186,7 @@ fn timestamp_to_datetime(ts: Option<prost_types::Timestamp>) -> Result<DateTime<
 
 fn submission_from_proto(value: proto::SmsSubmission) -> Result<SmsSubmission, String> {
     Ok(SmsSubmission {
+        message_idempotency_key: value.message_idempotency_key,
         sms_id: Uuid::parse_str(&value.sms_id).map_err(|e| format!("invalid sms_id: {e}"))?,
         originating_number: value.originating_number,
         destination_number: value.destination_number,
@@ -280,6 +282,7 @@ impl SmscRepository for GrpcSmscRepository {
                 teleservice_id: options.teleservice_id.map(u32::from),
                 raw_user_data: options.raw_user_data.map(<[u8]>::to_vec),
                 from_interconnect: options.from_interconnect,
+                message_idempotency_key: options.message_idempotency_key.map(str::to_owned),
             })
             .await
             .map_err(|e| format!("SMSC CreateSmsSubmission: {e}"))?
@@ -484,10 +487,11 @@ const SUBMISSION_COLUMNS: &str = "sms_id, originating_number, \
     originating_subscriber_id, destination_subscriber_id, text, \
     mo_teleservice_id, mo_message_type, mo_message_id, \
     state, failure_reason, created_at, updated_at, \
-    teleservice_id, raw_user_data, from_interconnect";
+    teleservice_id, raw_user_data, from_interconnect, message_idempotency_key";
 
 #[derive(sqlx::FromRow)]
 struct SmsSubmissionRow {
+    pub message_idempotency_key: Option<String>,
     pub sms_id: Uuid,
     pub originating_number: String,
     pub destination_number: Option<String>,
@@ -521,6 +525,7 @@ impl SmsSubmissionRow {
             .transpose()?;
         Ok(SmsSubmission {
             sms_id: self.sms_id,
+            message_idempotency_key: self.message_idempotency_key,
             originating_number: self.originating_number,
             destination_number: self.destination_number,
             destination_esn: self.destination_esn.map(|v| v as u32),
@@ -732,28 +737,52 @@ impl SmscRepository for PostgresSmscRepository {
                 destination_number, destination_esn, destination_imsi,
                 text, originating_subscriber_id, destination_subscriber_id,
                 mo_teleservice_id, mo_message_type, mo_message_id,
-                teleservice_id, raw_user_data, from_interconnect
+                teleservice_id, raw_user_data, from_interconnect, message_idempotency_key
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9, $10, $11, $12)
+            ON CONFLICT (originating_number, destination_number, destination_esn,
+                         destination_imsi, message_idempotency_key)
+                WHERE message_idempotency_key IS NOT NULL
+                DO NOTHING
             RETURNING {SUBMISSION_COLUMNS}
             "#,
             SUBMISSION_COLUMNS = SUBMISSION_COLUMNS
         ))
         .bind(id)
         .bind(originating_number)
-        .bind(dest_number)
+        .bind(&dest_number)
         .bind(dest_esn)
-        .bind(dest_imsi)
+        .bind(&dest_imsi)
         .bind(text)
         .bind(originating_subscriber_id)
         .bind(destination_subscriber_id)
         .bind(options.teleservice_id.map(i32::from))
         .bind(options.raw_user_data)
         .bind(options.from_interconnect)
-        .fetch_one(&self.pool)
+        .bind(options.message_idempotency_key)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|e| format!("db error: {}", e))?;
 
+        let row = match row {
+            Some(row) => row,
+            None => sqlx::query_as::<_, SmsSubmissionRow>(&format!(
+                "SELECT {SUBMISSION_COLUMNS} FROM sms_submissions \
+                 WHERE originating_number=$1 \
+                 AND destination_number IS NOT DISTINCT FROM $2 \
+                 AND destination_esn IS NOT DISTINCT FROM $3 \
+                 AND destination_imsi IS NOT DISTINCT FROM $4 \
+                 AND message_idempotency_key=$5"
+            ))
+            .bind(originating_number)
+            .bind(dest_number)
+            .bind(dest_esn)
+            .bind(dest_imsi)
+            .bind(options.message_idempotency_key)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("db error: {e}"))?,
+        };
         row.try_into_submission()
     }
 

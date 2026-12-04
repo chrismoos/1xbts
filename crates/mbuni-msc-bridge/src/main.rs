@@ -58,6 +58,16 @@ const DEFAULT_WSP_DST_PORT: u16 = 0x0B84;
 /// MSG_ENCODING/NUM_FIELDS bit prefix and round down.
 const MAX_USER_DATA_BYTES: usize = 240;
 
+// WAP-259 §6.5 defines the unsegmented WDP header as seven octets.
+const WDP_HEADER_LEN: usize = 7;
+const WSP_PUSH: u8 = 0x06;
+const WSP_MMS_CONTENT_TYPE: u8 = 0xbe;
+const WSP_UINTVAR_MAX_OCTETS: usize = 5;
+const WSP_UINTVAR_VALUE_MASK: u8 = 0x7f;
+const WSP_UINTVAR_CONTINUATION: u8 = 0x80;
+// MMS Encapsulation defines these well-known header and message-type tokens.
+const MMS_NOTIFICATION_PREFIX: [u8; 3] = [0x8c, 0x82, 0x98];
+
 #[derive(Clone)]
 struct BridgeState {
     msc: MscManagementServiceClient<Channel>,
@@ -263,9 +273,13 @@ async fn handle_sendsms(
         return kannel_error(&format!("Unsupported coding={coding}"));
     };
 
-    // Recipient is a phone number — Mbuni's `to` parameter is the MSISDN.
-    // The MSC resolves it through HLR.
+    let message_idempotency_key = raw_user_data
+        .as_deref()
+        .and_then(|data| data.get(WDP_HEADER_LEN..))
+        .and_then(mms_notification_transaction_id)
+        .map(str::to_owned);
     let request = SendSmsRequest {
+        message_idempotency_key,
         originating_number: from,
         text,
         timeout_ms: None,
@@ -299,6 +313,38 @@ async fn handle_sendsms(
             kannel_error(&format!("MSC error: {status}"))
         }
     }
+}
+
+fn mms_notification_transaction_id(push: &[u8]) -> Option<&str> {
+    let (_, rest) = push.split_first()?;
+    let (&pdu_type, rest) = rest.split_first()?;
+    if pdu_type != WSP_PUSH {
+        return None;
+    }
+    let mut headers_len = 0usize;
+    for (index, &byte) in rest.iter().take(WSP_UINTVAR_MAX_OCTETS).enumerate() {
+        headers_len = headers_len
+            .checked_mul(usize::from(WSP_UINTVAR_CONTINUATION))?
+            .checked_add(usize::from(byte & WSP_UINTVAR_VALUE_MASK))?;
+        if byte & WSP_UINTVAR_CONTINUATION != 0 {
+            continue;
+        }
+        let body = rest.get(index + 1..)?;
+        let headers = body.get(..headers_len)?;
+        if headers.first().copied() != Some(WSP_MMS_CONTENT_TYPE) {
+            return None;
+        }
+        let transaction = body
+            .get(headers_len..)?
+            .strip_prefix(&MMS_NOTIFICATION_PREFIX)?;
+        let end = transaction.iter().position(|&byte| byte == 0)?;
+        let transaction = &transaction[..end];
+        if transaction.is_empty() || !transaction.iter().all(|byte| byte.is_ascii_graphic()) {
+            return None;
+        }
+        return std::str::from_utf8(transaction).ok();
+    }
+    None
 }
 
 /// Build the User Data subparameter octet payload for a single-segment
@@ -580,6 +626,60 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         addr
+    }
+
+    #[tokio::test]
+    async fn mms_retries_forward_the_same_transaction_id() {
+        let (msc, msc_addr) = start_servers().await;
+        let bridge_addr = start_bridge(msc_addr).await;
+        let transaction_id = "mmsc.example.test-qf1234.1";
+        let mut previous_payload = None;
+        for push_id in [1u8, 2] {
+            let mut push = vec![push_id, WSP_PUSH, 3, WSP_MMS_CONTENT_TYPE, 0xaf, 0x84];
+            push.extend_from_slice(&MMS_NOTIFICATION_PREFIX);
+            push.extend_from_slice(transaction_id.as_bytes());
+            push.extend_from_slice(&[0, 0x8d, 0x90, 0x88, 3, 0x81, 1, push_id]);
+            let url = format!(
+                "http://{bridge_addr}/cgi-bin/sendsms?from=1234&to=5912&udh=0605040B8423F0&data={}",
+                hex::encode(push)
+            );
+            assert_eq!(reqwest_get(&url).await.status, 202);
+            let captured = msc.last_request.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                captured.message_idempotency_key.as_deref(),
+                Some(transaction_id)
+            );
+            if let Some(previous) = previous_payload {
+                assert_ne!(captured.raw_user_data, previous);
+            }
+            previous_payload = Some(captured.raw_user_data);
+        }
+    }
+
+    #[test]
+    fn notification_key_requires_a_valid_mms_notification() {
+        let mut push = vec![1, WSP_PUSH, 3, WSP_MMS_CONTENT_TYPE, 0xaf, 0x84];
+        push.extend_from_slice(&MMS_NOTIFICATION_PREFIX);
+        push.extend_from_slice(b"stable-id\0");
+        assert_eq!(mms_notification_transaction_id(&push), Some("stable-id"));
+        for end in 0..push.len() {
+            assert_eq!(mms_notification_transaction_id(&push[..end]), None);
+        }
+        let mut long_length = push.clone();
+        long_length.splice(2..3, [0x80, 3]);
+        assert_eq!(
+            mms_notification_transaction_id(&long_length),
+            Some("stable-id")
+        );
+        for (offset, value) in [(1, 0), (2, 127), (3, 0x83), (7, 0x80), (8, 0x97), (9, 0)] {
+            let mut invalid = push.clone();
+            invalid[offset] = value;
+            assert_eq!(mms_notification_transaction_id(&invalid), None);
+        }
+        assert_eq!(
+            mms_notification_transaction_id(&[1, WSP_PUSH, 0x80, 0x80, 0x80, 0x80, 0x80, 0]),
+            None
+        );
     }
 
     #[tokio::test]

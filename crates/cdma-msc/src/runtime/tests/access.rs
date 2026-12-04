@@ -389,7 +389,8 @@ fn origination(imsi: &str, esn: u32, dialed: &[u8], service_option: u16) -> Enco
     request.mobile_identity_imsi = MobileIdentity::Imsi(imsi.to_string());
     request.mobile_identity_esn = Some(MobileIdentity::Esn(esn));
     request.called_party_ascii_number = None;
-    request.called_party_bcd_number = Some(cdma_ios::CalledPartyBcdNumber(dialed.to_vec()));
+    request.called_party_bcd_number =
+        (!dialed.is_empty()).then(|| cdma_ios::CalledPartyBcdNumber(dialed.to_vec()));
     request.service_option = Some(ServiceOption(service_option));
     cli3.layer3_information =
         cdma_ios::Layer3Information::from_cm_service_request(&request).unwrap();
@@ -696,6 +697,152 @@ impl cdma_smsc::client::MoSubmitter for SmsSubmissions {
     }
     async fn submit_mt(&self, _: cdma_smsc::client::MtSubmission) -> Result<uuid::Uuid, String> {
         Ok(uuid::Uuid::new_v4())
+    }
+}
+
+#[tokio::test]
+async fn mo_traffic_sms_retains_identity_after_assignment_until_clear() {
+    for service_option in [
+        SERVICE_OPTION_SMS,
+        cdma_common::consts::SERVICE_OPTION_SMS_RS2,
+    ] {
+        for authentication in [
+            crate::authentication::AuthenticationMode::Off,
+            crate::authentication::AuthenticationMode::Monitor,
+        ] {
+            let hlr = Arc::new(StubHlrRepo::default());
+            hlr.subscribers.lock().unwrap().push(subscriber(
+                AUTH_TEST_IMSI,
+                Some(GENUINE_ESN),
+                None,
+                SubscriberStatus::Active,
+            ));
+            let mut runtime =
+                closed_runtime(authentication, RegisterPolicy::SubscriberOnly, hlr.clone());
+            let repo =
+                cdma_smsc::repository::GrpcSmscRepository::connect_lazy("http://127.0.0.1:1")
+                    .unwrap();
+            runtime.smsc = Some(crate::sms::MscSmsCoordinator::new(
+                Arc::new(repo),
+                hlr,
+                AccessMode::Closed,
+            ));
+            let recorder = Arc::new(SmsSubmissions::default());
+            runtime.set_mo_submitter(recorder.clone());
+            let (client, endpoint) = cdma_bsc_a1_edge_compat::InProcessMscClient::pair(8);
+            let origination = origination(AUTH_TEST_IMSI, GENUINE_ESN, &[], service_option);
+            let call = CallId(origination.call_id().unwrap());
+            runtime
+                .handle_bsc_a1_message(&endpoint, &test_node(), origination)
+                .await;
+            let assignment = timeout(REPLY_WAIT, client.poll_a1())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                assignment.message_type(),
+                cdma_ios::MessageType::AssignmentRequest
+            );
+            let complete = AssignmentCompleteMessage {
+                channel_number: ChannelNumber(50),
+                encryption_information: None,
+                service_option: Some(ServiceOption(service_option)),
+                a2p_bearer_session_params: None,
+                a2p_bearer_format_params: None,
+            };
+            runtime
+                .handle_bsc_a1_message(
+                    &endpoint,
+                    &test_node(),
+                    EncodedA1Message::from_message_for_call(
+                        &cdma_ios::Message::new(
+                            cdma_ios::MessageType::AssignmentComplete,
+                            complete.encode().unwrap(),
+                        ),
+                        Some(call.0),
+                    ),
+                )
+                .await;
+            let snapshot = runtime
+                .controller
+                .snapshot(call)
+                .expect("SMS identity must survive assignment");
+            assert_eq!(
+                snapshot.mobile_identity,
+                Some(MobileIdentity::Imsi(AUTH_TEST_IMSI.into()))
+            );
+            assert_eq!(
+                snapshot.mobile_identity_esn,
+                Some(MobileIdentity::Esn(GENUINE_ESN))
+            );
+            let message = cdma_ios::AddsDeliverMessage {
+                adds_user_part: cdma_ios::AddsUserPart {
+                    burst_type: cdma_common::consts::BURST_TYPE_SMS,
+                    data: cdma_common::sms::encode_mo_sms_submit("5912", "Hi", 2),
+                },
+                tag: None,
+            };
+            runtime
+                .handle_bsc_a1_message(
+                    &endpoint,
+                    &test_node(),
+                    EncodedA1Message::from_message_for_call(
+                        &cdma_ios::Message::new(
+                            cdma_ios::MessageType::AddsDeliver,
+                            message.encode().unwrap(),
+                        ),
+                        Some(call.0),
+                    ),
+                )
+                .await;
+            tokio::task::yield_now().await;
+            assert_eq!(
+                recorder.0.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "SO{service_option} {authentication:?}"
+            );
+            let clear = cdma_ios::ClearRequestMessage {
+                cause: Cause(0),
+                cause_layer3: None,
+            };
+            runtime
+                .handle_bsc_a1_message(
+                    &endpoint,
+                    &test_node(),
+                    EncodedA1Message::from_message_for_call(
+                        &cdma_ios::Message::new(
+                            cdma_ios::MessageType::ClearRequest,
+                            clear.encode().unwrap(),
+                        ),
+                        Some(call.0),
+                    ),
+                )
+                .await;
+            let reply = timeout(REPLY_WAIT, client.poll_a1())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.message_type(), cdma_ios::MessageType::ClearCommand);
+            let complete = cdma_ios::ClearCompleteMessage {
+                power_down_indicator: false,
+            };
+            runtime
+                .handle_bsc_a1_message(
+                    &endpoint,
+                    &test_node(),
+                    EncodedA1Message::from_message_for_call(
+                        &cdma_ios::Message::new(
+                            cdma_ios::MessageType::ClearComplete,
+                            complete.encode().unwrap(),
+                        ),
+                        Some(call.0),
+                    ),
+                )
+                .await;
+            assert!(runtime.controller.snapshot(call).is_none());
+            assert!(runtime.circuits.circuits.is_empty());
+            assert!(!runtime.call_auth_context.contains_key(&call));
+        }
     }
 }
 

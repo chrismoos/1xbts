@@ -10,6 +10,7 @@ use log::{debug, info, warn};
 use cdma_common::consts::{
     SERVICE_OPTION_ASYNC_DATA, SERVICE_OPTION_BASIC_VOICE, SERVICE_OPTION_OTASP,
     SERVICE_OPTION_PACKET_DATA, SERVICE_OPTION_PACKET_DATA_RC3, SERVICE_OPTION_SMS,
+    SERVICE_OPTION_SMS_RS2,
 };
 use cdma_hlr::model::{RegistrationBinding, SubscriberIdentity};
 use cdma_ios::{EncodedA1Message, VoiceBearerFrame, VoiceBearerManager};
@@ -42,7 +43,7 @@ pub(crate) enum PagePurpose {
 }
 
 fn is_sms_traffic_service_option(so: u16) -> bool {
-    matches!(so, SERVICE_OPTION_SMS | 14)
+    matches!(so, SERVICE_OPTION_SMS | SERVICE_OPTION_SMS_RS2)
 }
 
 pub(crate) fn is_packet_data_service_option(so: u16) -> bool {
@@ -1174,6 +1175,7 @@ impl MscRuntime {
             }
         };
         smsc.send_sms(crate::sms::SmsSendRequest {
+            message_idempotency_key: None,
             originating_number: welcome_cfg.originating_number.clone(),
             text: welcome_cfg.text.clone(),
             destination,
@@ -2544,17 +2546,25 @@ impl MscRuntime {
                         .await;
                     return;
                 }
-                let completed_non_voice = completed_circuit_id
+                if let Some(service_option) = completed_circuit_id
                     .and_then(|cid| self.circuits.circuits.get(&cid))
-                    .is_some_and(|session| is_non_voice_a1_service_option(session.service_option));
-                if completed_non_voice {
-                    debug!(
-                        "MSC: AssignmentComplete call_id={} completed non-voice A1 context",
-                        call_id.0
-                    );
-                    self.controller.remove_call(call_id);
-                    self.stop_media_for_call(call_id);
-                    a1.release_call(call_id);
+                    .map(|session| session.service_option)
+                    && is_non_voice_a1_service_option(service_option)
+                {
+                    if is_sms_traffic_service_option(service_option) {
+                        debug!(
+                            "MSC: AssignmentComplete call_id={} retains SO{} SMS context until release",
+                            call_id.0, service_option
+                        );
+                    } else {
+                        debug!(
+                            "MSC: AssignmentComplete call_id={} completed non-voice A1 context",
+                            call_id.0
+                        );
+                        self.controller.remove_call(call_id);
+                        self.stop_media_for_call(call_id);
+                        a1.release_call(call_id);
+                    }
                     return;
                 }
                 if self.pending_ssd_calls.remove(&call_id) {

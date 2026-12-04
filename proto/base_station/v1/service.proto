@@ -28,6 +28,8 @@ message EnrollResponse {
   // Address the node's A1 signaling listener accepts the MSC on.
   string a1_addr = 2;
   repeated ServedCell cells = 3;
+  // X.S0059-200 §8.10.2 permits the FAP to establish a traffic channel for an ADDS Page SMS.
+  bool supports_binary_sms_adds_page = 4;
 }
 
 // One cell a base station serves, with the identity it broadcasts.

@@ -278,6 +278,9 @@ impl MscManagementService for MscManagementServiceImpl {
         request: Request<mgmt_proto::SendSmsRequest>,
     ) -> Result<Response<mgmt_proto::SendSmsResponse>, Status> {
         let inner = request.into_inner();
+        if inner.message_idempotency_key.as_deref() == Some("") {
+            return Err(MSC.invalid_field("message_idempotency_key", "The key must not be empty"));
+        }
         let destination = match inner.destination {
             Some(mgmt_proto::send_sms_request::Destination::DestinationNumber(num)) => {
                 crate::sms::SmsDestinationKey::PhoneNumber(num)
@@ -304,6 +307,7 @@ impl MscManagementService for MscManagementServiceImpl {
         self.mgmt_tx
             .send(crate::management::PendingControlRequest::SendSms {
                 request: crate::sms::SmsSendRequest {
+                    message_idempotency_key: inner.message_idempotency_key,
                     originating_number: inner.originating_number,
                     text: inner.text,
                     destination,

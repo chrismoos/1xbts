@@ -27,6 +27,7 @@ pub struct MoSmsFingerprint {
 #[derive(Debug, Clone)]
 pub struct SmsSubmission {
     pub sms_id: Uuid,
+    pub message_idempotency_key: Option<String>,
     pub originating_number: String,
     /// Set when targeting by phone number.
     pub destination_number: Option<String>,

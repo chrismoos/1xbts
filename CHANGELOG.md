@@ -1,4 +1,7 @@
 # HEAD
+- Fixed mobile-originated SMS delivery after traffic-channel assignment.
+- MMS notification retries now reuse one SMS submission to prevent duplicate delivery.
+- Fixed SMS and MMS notification delivery through femtocells.
 - Improve EV-DO reverse power with multiple ATs.
 - OTASP always reads back the MMS URI.
 - Fixed MT SMS on a newly paged traffic channel (was never sent, so MMS notifications arrived only after several retries).

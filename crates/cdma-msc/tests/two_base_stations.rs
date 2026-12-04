@@ -53,6 +53,7 @@ fn msc_config() -> A1pConfig {
 }
 
 struct FakeEnrollService {
+    supports_binary_sms_adds_page: bool,
     node_id: &'static str,
     a1_addr: SocketAddr,
     cell: u32,
@@ -66,6 +67,7 @@ impl BaseStationService for FakeEnrollService {
         _request: Request<EnrollRequest>,
     ) -> Result<Response<EnrollResponse>, Status> {
         Ok(Response::new(EnrollResponse {
+            supports_binary_sms_adds_page: self.supports_binary_sms_adds_page,
             node_id: self.node_id.to_string(),
             a1_addr: self.a1_addr.to_string(),
             cells: vec![ServedCell {
@@ -92,7 +94,12 @@ struct FakeNode {
     links: mpsc::UnboundedReceiver<A1Link>,
 }
 
-async fn start_fake_node(node_id: &'static str, cell: u32, sid: u32) -> FakeNode {
+async fn start_fake_node(
+    node_id: &'static str,
+    cell: u32,
+    sid: u32,
+    supports_binary_sms_adds_page: bool,
+) -> FakeNode {
     let a1_listener = A1Listener::bind(
         &["127.0.0.1:0".parse().unwrap()],
         in_process(A1pConfig::for_role(A1Role::BaseStation)),
@@ -115,6 +122,7 @@ async fn start_fake_node(node_id: &'static str, cell: u32, sid: u32) -> FakeNode
     let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", grpc_listener.local_addr().unwrap());
     let service = FakeEnrollService {
+        supports_binary_sms_adds_page,
         node_id,
         a1_addr,
         cell,
@@ -190,8 +198,8 @@ async fn wait_attached(nodes: &Arc<BaseStations>) -> BaseStationId {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_base_stations_enroll_route_and_detach_independently() {
-    let mut node_a = start_fake_node("bsc-a", 1, 100).await;
-    let mut node_b = start_fake_node("bsc-b", 2, 200).await;
+    let mut node_a = start_fake_node("bsc-a", 1, 100, true).await;
+    let mut node_b = start_fake_node("bsc-b", 2, 200, false).await;
 
     let nodes = BaseStations::new(&[
         BaseStationConfig {
@@ -226,6 +234,8 @@ async fn two_base_stations_enroll_route_and_detach_independently() {
     let id_b = BaseStationId("bsc-b".to_string());
     assert!(nodes.is_attached(&id_a));
     assert!(nodes.is_attached(&id_b));
+    assert!(nodes.supports_binary_sms_adds_page(&id_a));
+    assert!(!nodes.supports_binary_sms_adds_page(&id_b));
 
     let summaries = nodes.summaries();
     assert_eq!(summaries.len(), 2);

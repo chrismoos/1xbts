@@ -67,6 +67,7 @@ impl proto::base_station_service_server::BaseStationService for FemtoBaseStation
         _: Request<proto::EnrollRequest>,
     ) -> Result<Response<proto::EnrollResponse>, Status> {
         Ok(Response::new(proto::EnrollResponse {
+            supports_binary_sms_adds_page: true,
             node_id: self.node_id.clone(),
             a1_addr: self.a1_addr.clone(),
             cells: self

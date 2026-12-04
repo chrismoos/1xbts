@@ -163,6 +163,7 @@ fn submission_to_proto(s: &SmsSubmission) -> crate::proto::SmsSubmission {
         teleservice_id: s.teleservice_id.map(u32::from),
         raw_user_data: s.raw_user_data.clone(),
         from_interconnect: s.from_interconnect,
+        message_idempotency_key: s.message_idempotency_key.clone(),
     }
 }
 
@@ -191,11 +192,13 @@ fn parse_uuid(s: &str, field: &str) -> Result<Uuid, Status> {
 fn cdma_smsc_lib_options<'a>(
     teleservice_id: Option<u16>,
     raw_user_data: Option<&'a [u8]>,
+    message_idempotency_key: Option<&'a str>,
 ) -> crate::repository::CreateSubmissionOptions<'a> {
     crate::repository::CreateSubmissionOptions {
         teleservice_id,
         raw_user_data,
         from_interconnect: false,
+        message_idempotency_key,
     }
 }
 
@@ -206,6 +209,9 @@ impl SmscService for SmscServiceImpl {
         request: Request<CreateSmsSubmissionRequest>,
     ) -> Result<Response<CreateSmsSubmissionResponse>, Status> {
         let req = request.into_inner();
+        if req.message_idempotency_key.as_deref() == Some("") {
+            return Err(SMSC.invalid_field("message_idempotency_key", "The key must not be empty"));
+        }
 
         let orig_sub_id = match req.originating_subscriber_id {
             Some(ref id) => Some(parse_uuid(id, "originating_subscriber_id")?),
@@ -233,7 +239,11 @@ impl SmscService for SmscServiceImpl {
             .teleservice_id
             .map(|v| u16::try_from(v).map_err(|_| teleservice_out_of_range()))
             .transpose()?;
-        let options = cdma_smsc_lib_options(teleservice_id, req.raw_user_data.as_deref());
+        let options = cdma_smsc_lib_options(
+            teleservice_id,
+            req.raw_user_data.as_deref(),
+            req.message_idempotency_key.as_deref(),
+        );
 
         let submission = self
             .repo
@@ -517,6 +527,9 @@ impl SmscService for SmscServiceImpl {
     ) -> Result<Response<SubmitMtResponse>, Status> {
         use crate::proto::submit_mt_request::Destination;
         let req = request.into_inner();
+        if req.message_idempotency_key.as_deref() == Some("") {
+            return Err(SMSC.invalid_field("message_idempotency_key", "The key must not be empty"));
+        }
         let destination = match req.destination {
             Some(Destination::Number(number)) => SmsDestination::PhoneNumber(number),
             Some(Destination::Esn(esn)) => SmsDestination::Esn(
@@ -547,6 +560,7 @@ impl SmscService for SmscServiceImpl {
                 cdma_smsc_lib_options(
                     req.teleservice_id.map(|t| t as u16),
                     req.raw_user_data.as_deref(),
+                    req.message_idempotency_key.as_deref(),
                 ),
             )
             .await

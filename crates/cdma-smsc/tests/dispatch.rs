@@ -314,6 +314,7 @@ impl Store {
             teleservice_id: None,
             raw_user_data: None,
             from_interconnect: false,
+            message_idempotency_key: None,
         };
         self.submissions.lock().unwrap().push(submission.clone());
         submission

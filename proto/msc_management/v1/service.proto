@@ -29,6 +29,8 @@ message SendSmsRequest {
   // already framed per WAP-259 §6.5). When set, `text` is ignored and the
   // BSC emits these as MSG_ENCODING=0x00 octet user data.
   optional bytes raw_user_data = 7;
+  // A key is unique per sender and destination. Retries reuse the original payload and state.
+  optional string message_idempotency_key = 8;
 }
 
 message SendSmsResponse {

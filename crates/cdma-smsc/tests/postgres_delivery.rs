@@ -215,3 +215,156 @@ async fn claims_and_outcomes_are_atomic_across_database_connections() {
         .unwrap();
     admin.close().await;
 }
+
+#[tokio::test]
+#[ignore = "requires SMSC_TEST_DSN with permission to create a temporary database"]
+async fn mt_idempotency_is_atomic_scoped_and_preserves_delivery() {
+    use std::sync::Arc;
+
+    use cdma_smsc::proto::{SubmitMtRequest, smsc_service_server::SmscService, submit_mt_request};
+    use cdma_smsc::service::SmscServiceImpl;
+    use tonic::Request;
+
+    let admin_dsn = std::env::var("SMSC_TEST_DSN").expect("set SMSC_TEST_DSN");
+    let admin = PgPoolOptions::new().connect(&admin_dsn).await.unwrap();
+    let database = format!("smsc_idempotency_test_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let (base, _) = admin_dsn.rsplit_once('/').unwrap();
+    let pool = PgPoolOptions::new()
+        .max_connections(4)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET search_path TO smsc, public")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&format!("{base}/{database}"))
+        .await
+        .unwrap();
+    let repository = Arc::new(PostgresSmscRepository::new(pool.clone()));
+    repository.run_migrations().await.unwrap();
+    let service = SmscServiceImpl::new(repository.clone());
+    let request = SubmitMtRequest {
+        originating_number: "1000".into(),
+        destination: Some(submit_mt_request::Destination::Number("5912".into())),
+        teleservice_id: Some(0x1004),
+        raw_user_data: Some(vec![1, 2, 3]),
+        message_idempotency_key: Some("mmsc.example.test-qf1234.1".into()),
+        ..Default::default()
+    };
+    let mut retry_request = request.clone();
+    retry_request.raw_user_data = Some(vec![2, 2, 3]);
+    let (first, retry) = tokio::join!(
+        service.submit_mt(Request::new(request.clone())),
+        service.submit_mt(Request::new(retry_request.clone())),
+    );
+    let sms_id = first.unwrap().into_inner().sms_id;
+    assert_eq!(sms_id, retry.unwrap().into_inner().sms_id);
+    let sms_id = uuid::Uuid::parse_str(&sms_id).unwrap();
+    let original = repository.get_submission(sms_id).await.unwrap().unwrap();
+    assert_eq!(
+        original.message_idempotency_key,
+        request.message_idempotency_key
+    );
+    let attempt = repository
+        .claim_delivery(sms_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        repository
+            .finish_delivery(
+                sms_id,
+                attempt.sms_delivery_attempt_id,
+                DeliveryCompletion::Delivered
+            )
+            .await
+            .unwrap()
+    );
+    let retry = service
+        .submit_mt(Request::new(retry_request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(retry.sms_id, sms_id.to_string());
+    let existing = repository.get_submission(sms_id).await.unwrap().unwrap();
+    assert_eq!(existing.state, SmsState::Delivered);
+    assert_eq!(existing.raw_user_data, original.raw_user_data);
+    assert_eq!(existing.created_at, original.created_at);
+    assert!(
+        repository
+            .claim_delivery(sms_id, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        repository
+            .get_delivery_attempts(sms_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let mut other_sender = request.clone();
+    other_sender.originating_number = "1001".into();
+    let mut other_recipient = request.clone();
+    other_recipient.destination = Some(submit_mt_request::Destination::Number("5913".into()));
+    let mut imsi_recipient = request.clone();
+    imsi_recipient.destination = Some(submit_mt_request::Destination::Imsi("5912".into()));
+    let mut esn_recipient = request.clone();
+    esn_recipient.destination = Some(submit_mt_request::Destination::Esn(5912));
+    let mut other_key = request.clone();
+    other_key.message_idempotency_key = Some("another-transaction".into());
+    let mut unkeyed = request.clone();
+    unkeyed.message_idempotency_key = None;
+    let mut ids = std::collections::HashSet::from([sms_id.to_string()]);
+    for different in [
+        other_sender,
+        other_recipient,
+        imsi_recipient,
+        esn_recipient,
+        other_key,
+        unkeyed.clone(),
+        unkeyed,
+    ] {
+        let id = service
+            .submit_mt(Request::new(different))
+            .await
+            .unwrap()
+            .into_inner()
+            .sms_id;
+        assert!(ids.insert(id));
+    }
+    let mut invalid = request;
+    invalid.message_idempotency_key = Some(String::new());
+    assert_eq!(
+        service
+            .submit_mt(Request::new(invalid))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        repository
+            .list_submissions(100, 0, None, None, None, None, None)
+            .await
+            .unwrap()
+            .1,
+        ids.len() as u32
+    );
+
+    pool.close().await;
+    sqlx::query(&format!("DROP DATABASE {database}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    admin.close().await;
+}
