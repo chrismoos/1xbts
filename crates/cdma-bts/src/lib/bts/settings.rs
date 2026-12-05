@@ -687,11 +687,10 @@ pub struct RxSettings {
     pub overhead_mcc: u16,
     /// Overhead IMSI_11_12 for IMSI class-0 forward address resolution.
     pub overhead_imsi_11_12: u8,
-    /// Inherent RX pipeline delay in samples (at `sample_rate_hz`). Subtracted
-    /// from the hardware-time → absolute-sample mapping so each received sample
-    /// is labeled with the absolute sample number at which it was transmitted.
-    /// Calibrated per-SDR via the `calibrate_rx_delay` bin.
-    pub rx_sample_delay: i64,
+    /// TX-to-RX loop delay of the radio in nanoseconds. It is subtracted from each
+    /// RX timestamp, so a received sample is labeled with the absolute sample it was
+    /// transmitted at. The BTS sets it from the radio once the streams are open.
+    pub rx_delay_ns: i64,
     /// Shared TX→RX timing anchor. When `Some`, the RX thread waits for TX to
     /// publish its (tick, chip) anchor before processing samples — until then it
     /// just drains to prevent overflow. `None` for the injected-RX test path.

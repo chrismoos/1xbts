@@ -27,7 +27,7 @@ export function Stat({
   title,
 }: {
   label: string;
-  value: string;
+  value: React.ReactNode;
   mono?: boolean;
   title?: string;
 }) {

@@ -9,6 +9,7 @@ use std::{collections::HashMap, collections::VecDeque, sync::Arc};
 use parking_lot::Mutex;
 
 use super::handle::{TrafficChannelPool, TrafficChannelWrapper};
+use super::traffic_delay::TrafficDelayMeasurement;
 use crate::channels::ftch_rc3::Rc3PcgPcbSchedulerSnapshot;
 
 // Keep the RC1 and RC2 targets fixed to prevent multi-mobile noise-floor
@@ -1871,6 +1872,12 @@ mod sinr_tests;
 pub struct BtsPowerControlRegistry {
     states: Arc<Mutex<HashMap<u8, BtsReversePowerControlState>>>,
     rx_power_adj_dbfs: Arc<Mutex<f32>>,
+    /// Latest one-way delay per traffic Walsh code. The reverse receiver
+    /// writes it and nothing in the control loops reads it.
+    traffic_delays: Arc<Mutex<HashMap<u8, TrafficDelayMeasurement>>>,
+    /// Arrival delay that RX sample labeling leaves out, in millichips. The
+    /// reverse receiver writes it and adds it to the delays it reports.
+    rx_label_offset_millichips: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Default for BtsPowerControlRegistry {
@@ -1878,6 +1885,8 @@ impl Default for BtsPowerControlRegistry {
         Self {
             states: Arc::default(),
             rx_power_adj_dbfs: Arc::default(),
+            traffic_delays: Arc::default(),
+            rx_label_offset_millichips: Arc::default(),
         }
     }
 }
@@ -1985,6 +1994,25 @@ impl BtsPowerControlRegistry {
 
     pub fn remove(&self, walsh_code: u8) {
         self.states.lock().remove(&walsh_code);
+        self.traffic_delays.lock().remove(&walsh_code);
+    }
+
+    pub fn record_traffic_delay(&self, walsh_code: u8, measurement: TrafficDelayMeasurement) {
+        self.traffic_delays.lock().insert(walsh_code, measurement);
+    }
+
+    pub fn set_rx_label_offset_millichips(&self, millichips: i64) {
+        self.rx_label_offset_millichips
+            .store(millichips, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn rx_label_offset_millichips(&self) -> i64 {
+        self.rx_label_offset_millichips
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn traffic_delay(&self, walsh_code: u8) -> Option<TrafficDelayMeasurement> {
+        self.traffic_delays.lock().get(&walsh_code).copied()
     }
 
     /// When `walsh_code` decoded its `back`-th most recent valid reverse frame,

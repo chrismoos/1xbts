@@ -201,10 +201,6 @@ pub struct MsCalibrationConfig {
     /// RMS. The radio scales each burst to hit its commanded power from this.
     #[serde(default = "default_tx_reference_dbm")]
     pub tx_reference_dbm: f32,
-    /// Fallback transmit timing correction when the selected radio has no
-    /// `tx_sample_delay` calibration.
-    #[serde(default)]
-    pub tx_delay_samples: i64,
     #[serde(default)]
     pub tx_power_control: bool,
     #[serde(default = "default_tx_peak_limit")]
@@ -233,7 +229,6 @@ impl Default for MsCalibrationConfig {
         MsCalibrationConfig {
             rx_reference_dbm: default_rx_reference_dbm(),
             tx_reference_dbm: default_tx_reference_dbm(),
-            tx_delay_samples: 0,
             tx_power_control: false,
             tx_peak_limit: default_tx_peak_limit(),
             relative_access_power: false,

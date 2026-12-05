@@ -25,6 +25,7 @@ pub mod rx;
 pub mod settings;
 pub mod synthesis_service;
 pub mod time_source;
+pub mod traffic_delay;
 pub mod traffic_lac;
 pub use bearer_transport_service::BearerTransportService;
 pub use config::{
@@ -529,15 +530,6 @@ impl Bts {
         self.runtime.validate()?;
         self.configure_radio()?;
 
-        let radio = self.radio.take().expect("radio consumed before split");
-        let (mut radio_tx, mut radio_rx) = {
-            let _driver_priority = realtime::DriverPriorityGuard::enter(
-                "radio-stream-init",
-                &self.runtime.realtime,
-                self.stream_init_thread_budget(),
-            );
-            radio.split()?
-        };
         let tx_center_frequency_hz = self
             .evdo
             .as_ref()
@@ -549,7 +541,22 @@ impl Bts {
                 }
             })
             .unwrap_or(self.config.tx_center_frequency_hz);
+        let radio = self.radio.take().expect("radio consumed before split");
+        let (mut radio_tx, mut radio_rx) = {
+            let _driver_priority = realtime::DriverPriorityGuard::enter(
+                "radio-stream-init",
+                &self.runtime.realtime,
+                self.stream_init_thread_budget(),
+            );
+            radio.split()?
+        };
+        // The radio measures its loop delay on the first TX tune.
         radio_tx.set_tx_frequency_hz(tx_center_frequency_hz as f64)?;
+        let rx_delay_ns = radio_tx.rx_to_tx_delay_ns().map_or(0, i64::saturating_neg);
+        if let Some(rx) = self.config.rx.as_mut() {
+            rx.rx_delay_ns = rx_delay_ns;
+            info!("RX timestamps are corrected by the radio's loop delay of {rx_delay_ns} ns");
+        }
         if let (Some(rx), Some(frequency_hz)) = (
             radio_rx.as_mut(),
             self.config

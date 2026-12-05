@@ -40,9 +40,6 @@ fn tx_calibration_for(sdr: &SdrRadioConfig, config: &MsNodeConfig) -> TxCalibrat
     TxCalibration {
         tx_reference_dbm: estimated_full_scale_dbm.unwrap_or(config.calibration.tx_reference_dbm),
         estimated_full_scale_dbm,
-        tx_delay_samples: sdr
-            .tx_sample_delay()
-            .unwrap_or(config.calibration.tx_delay_samples),
         power_control: config.calibration.tx_power_control,
         peak_limit: config.calibration.tx_peak_limit,
         relative_access_power: config.calibration.relative_access_power,
@@ -698,24 +695,19 @@ mod tests {
     }
 
     #[test]
-    fn selected_radio_supplies_tx_delay_and_power_estimate() {
-        let mut config: MsNodeConfig = serde_json::from_str(
+    fn selected_radio_supplies_the_power_estimate() {
+        let config: MsNodeConfig = serde_json::from_str(
             r#"{
                 "identity": {"esn": 305419896, "imsi": "310001234567890"},
                 "channel": {"band_class": "bc1", "cdma_channel": 50}
             }"#,
         )
         .unwrap();
-        config.calibration.tx_delay_samples = -68;
 
         let calibrated: SdrRadioConfig = serde_json::from_str(
-            r#"{"kind":"uhd","device":"type=b200","channel":0,"antenna":"TX/RX","tx_gain_db":65.0,"tx_sample_delay":-70,"tx_max_gain_db":89.75,"tx_max_gain_power_estimate_dbm":18.75}"#,
+            r#"{"kind":"uhd","device":"type=b200","channel":0,"antenna":"TX/RX","tx_gain_db":65.0,"tx_max_gain_db":89.75,"tx_max_gain_power_estimate_dbm":18.75}"#,
         )
         .unwrap();
-        assert_eq!(
-            tx_calibration_for(&calibrated, &config).tx_delay_samples,
-            -70
-        );
         assert_eq!(
             tx_calibration_for(&calibrated, &config).estimated_full_scale_dbm,
             Some(-6.0)
@@ -753,10 +745,6 @@ mod tests {
             r#"{"kind":"uhd","device":"type=b200","channel":0,"antenna":"TX/RX"}"#,
         )
         .unwrap();
-        assert_eq!(
-            tx_calibration_for(&uncalibrated, &config).tx_delay_samples,
-            -68
-        );
         assert_eq!(
             tx_calibration_for(&uncalibrated, &config).estimated_full_scale_dbm,
             None

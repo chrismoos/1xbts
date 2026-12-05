@@ -163,6 +163,7 @@ pub struct MobileInfo {
     /// cell enrolled a reverse-link power reference.
     pub access_rx_reference_dbm: Option<f32>,
     pub recent_access_eb_nt_db: Vec<f32>,
+    pub access_delay: Option<AccessDelayReading>,
     /// Milliseconds since Unix epoch of last access probe.
     pub last_heard_ms: Option<u64>,
     /// Subscriber phone number from HLR (if resolved).
@@ -320,9 +321,17 @@ pub(crate) struct MobileStation {
     pub(crate) traffic_channel: Option<TrafficChannelInfo>,
     pub(crate) last_handoff_history: Vec<super::soft_handoff::HandoffHistoryEntry>,
     pub(crate) cell_history: VecDeque<CellHistoryEntry>,
-    /// One-way delay from the cell that decoded the mobile's last access
-    /// probe, in units of 100 ns.
-    pub(crate) access_one_way_delay: Option<(AccessCellId, u16)>,
+    pub(crate) access_delay: Option<AccessDelayReading>,
+}
+
+/// One-way delay from the cell that decoded a mobile's access message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccessDelayReading {
+    pub cell: AccessCellId,
+    /// A.S0003-A §7.24 CDMA Serving One Way Delay, in units of 100 ns.
+    pub one_way_delay_100ns: u16,
+    pub message: String,
+    pub measured_at_ms: u64,
 }
 
 impl MobileStation {
@@ -394,7 +403,7 @@ impl MobileStation {
             traffic_channel: None,
             last_handoff_history: Vec::new(),
             cell_history: VecDeque::new(),
-            access_one_way_delay: None,
+            access_delay: None,
         }
     }
 
@@ -1292,6 +1301,7 @@ impl MobileRegistry {
                     access_signal: ms.access_signal.latest().cloned(),
                     access_rx_reference_dbm: rx_reference_dbm.map(|ref_dbm| ref_dbm as f32),
                     recent_access_eb_nt_db: ms.access_signal.recent_eb_nt_db(),
+                    access_delay: ms.access_delay.clone(),
                     last_heard_ms: ms.last_heard_ms,
                     phone_number: ms.phone_number.clone(),
                     subscriber_display_name: ms.subscriber_display_name.clone(),
@@ -1348,10 +1358,8 @@ impl MobileRegistry {
         ms.signal_power_db = event.signal_power_db.or(ms.signal_power_db);
         ms.raw_power_db = event.raw_power_db.or(ms.raw_power_db);
         ms.demod_quality_pct = event.demod_quality_pct.or(ms.demod_quality_pct);
-        if let (Some(cell), Some(delay)) =
-            (event.cell, event.access_signal.serving_one_way_delay_100ns)
-        {
-            ms.access_one_way_delay = Some((cell, delay));
+        if let Some(reading) = access_delay_reading(event, last_heard_ms) {
+            ms.access_delay = Some(reading);
         }
         true
     }
@@ -1575,7 +1583,7 @@ impl MobileRegistry {
             traffic_channel: None,
             last_handoff_history: Vec::new(),
             cell_history: VecDeque::new(),
-            access_one_way_delay: None,
+            access_delay: access_delay_reading(event, update.last_heard_ms),
         });
         let idx = self.entries.len() - 1;
         if let Some(msg_seq) = event.msg_seq {
@@ -1695,6 +1703,18 @@ impl MobileRegistry {
         });
         before - self.entries.len()
     }
+}
+
+fn access_delay_reading(
+    event: &AccessChannelEvent,
+    last_heard_ms: u64,
+) -> Option<AccessDelayReading> {
+    Some(AccessDelayReading {
+        cell: event.cell?,
+        one_way_delay_100ns: event.access_signal.serving_one_way_delay_100ns?,
+        message: event.msg_type_name.clone(),
+        measured_at_ms: last_heard_ms,
+    })
 }
 
 impl Bsc {

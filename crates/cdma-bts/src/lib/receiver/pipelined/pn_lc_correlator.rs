@@ -37,6 +37,7 @@ mod join;
 use config::DEFAULT_REPLAY_PREAMBLE_SYMBOLS;
 pub use config::{PnLcConfig, TrafficJoinConfig};
 pub use finger::PnLcFinger;
+pub(crate) use finger::TRACKED_DELAY_TAG;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -68,6 +69,17 @@ const ACCESS_PN_CHIPS_PER_SYMBOL: usize = RC1_PN_CHIPS_PER_WALSH_CHIP * RC1_WALS
 // exceeds 10 in about 0.3% of symbols.
 const BURST_SYMBOL_PEAK_RATIO_MIN: f32 = 10.0;
 pub(crate) const MILLICHIPS_PER_CHIP: i64 = 1000;
+/// Whole-sample offsets on each side of the acquired delay used to refine it.
+const ARRIVAL_REFINE_HALF_SPAN_SAMPLES: i32 = 2;
+
+/// Walsh symbol energies summed over one verification window.
+#[derive(Default)]
+struct WalshWindowEnergy {
+    w0: f32,
+    off_code: f32,
+    /// Sum of each symbol's largest Walsh code energy, so data counts as well as preamble.
+    strongest: f32,
+}
 const BURST_START_QUIET_SYMBOLS: usize = 4;
 const BURST_START_GUARD_SYMBOLS: usize = 2;
 
@@ -590,6 +602,72 @@ impl PnLcCorrelator {
         lc_chip: usize,
         cfo_rad_per_chip: f32,
     ) -> f32 {
+        let Some(energy) = self.walsh_window_energy(
+            pn_reference,
+            window,
+            delay_samples,
+            timing_mu,
+            base_phase,
+            lc_chip,
+            cfo_rad_per_chip,
+        ) else {
+            return 0.0;
+        };
+        let off_code_mean = energy.off_code / (RC1_WALSH_CHIPS_PER_SYMBOL - 1) as f32;
+        energy.w0 / off_code_mean.max(1e-12)
+    }
+
+    /// Sub-sample offset from `delay_samples` to the energy peak, positive when later.
+    fn arrival_delay_refinement_samples(
+        &self,
+        pn_reference: &[Complex32],
+        window: &[Complex32],
+        delay_samples: i32,
+        base_phase: usize,
+        lc_chip: usize,
+        cfo_rad_per_chip: f32,
+    ) -> f32 {
+        let amplitudes: Vec<f32> = (-ARRIVAL_REFINE_HALF_SPAN_SAMPLES
+            ..=ARRIVAL_REFINE_HALF_SPAN_SAMPLES)
+            .map(|offset| {
+                self.walsh_window_energy(
+                    pn_reference,
+                    window,
+                    delay_samples,
+                    offset as f32,
+                    base_phase,
+                    lc_chip,
+                    cfo_rad_per_chip,
+                )
+                .map_or(0.0, |energy| energy.strongest.sqrt())
+            })
+            .collect();
+        let Some(peak) =
+            (1..amplitudes.len() - 1).max_by(|&a, &b| amplitudes[a].total_cmp(&amplitudes[b]))
+        else {
+            return 0.0;
+        };
+        let (early, prompt, late) = (amplitudes[peak - 1], amplitudes[peak], amplitudes[peak + 1]);
+        let curvature = early - 2.0 * prompt + late;
+        let fraction = if curvature < 0.0 {
+            (0.5 * (early - late) / curvature).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        peak as f32 - ARRIVAL_REFINE_HALF_SPAN_SAMPLES as f32 + fraction
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walsh_window_energy(
+        &self,
+        pn_reference: &[Complex32],
+        window: &[Complex32],
+        delay_samples: i32,
+        timing_mu: f32,
+        base_phase: usize,
+        lc_chip: usize,
+        cfo_rad_per_chip: f32,
+    ) -> Option<WalshWindowEnergy> {
         let n_chips = self.cfg.coherent_chips;
         let despread = if timing_mu.abs() <= f32::EPSILON {
             self.pn_despread_with_reference(
@@ -613,12 +691,11 @@ impl PnLcCorrelator {
             % ACCESS_PN_CHIPS_PER_SYMBOL;
         let symbols = n_chips.saturating_sub(first) / ACCESS_PN_CHIPS_PER_SYMBOL;
         if symbols == 0 {
-            return 0.0;
+            return None;
         }
         let lc_signs = self.i_lc_signs_from(lc_chip + first, symbols * ACCESS_PN_CHIPS_PER_SYMBOL);
 
-        let mut w0_energy = 0.0f32;
-        let mut off_code_energy = 0.0f32;
+        let mut energy = WalshWindowEnergy::default();
         for symbol in 0..symbols {
             let mut walsh_chips = [Complex32::new(0.0, 0.0); RC1_WALSH_CHIPS_PER_SYMBOL];
             for (walsh_idx, walsh_chip) in walsh_chips.iter_mut().enumerate() {
@@ -632,11 +709,14 @@ impl PnLcCorrelator {
                 }
             }
             WalshGenerator::fwht_fixed(&mut walsh_chips);
-            w0_energy += walsh_chips[0].norm_sqr();
-            off_code_energy += walsh_chips[1..].iter().map(|c| c.norm_sqr()).sum::<f32>();
+            energy.w0 += walsh_chips[0].norm_sqr();
+            energy.off_code += walsh_chips[1..].iter().map(|c| c.norm_sqr()).sum::<f32>();
+            energy.strongest += walsh_chips
+                .iter()
+                .map(|c| c.norm_sqr())
+                .fold(0.0f32, f32::max);
         }
-        let off_code_mean = off_code_energy / (RC1_WALSH_CHIPS_PER_SYMBOL - 1) as f32;
-        w0_energy / off_code_mean.max(1e-12)
+        Some(energy)
     }
 
     /// First sample of the burst containing the verified hit. Uses the
@@ -1702,6 +1782,25 @@ impl PnLcCorrelator {
                     timing_offsets
                 };
                 let timing_total = timing_offsets.len();
+                // HPSK has no separate PN despread, so its delay stays on the sample grid.
+                let arrival_refinement_millichips = if hpsk_verify {
+                    0
+                } else {
+                    let pn_reference: &[Complex32] = match finger_pn_kind {
+                        PnReferenceKind::Plain => &self.pn_fft_seq,
+                        PnReferenceKind::Oqpsk => &self.pn_despread_seq,
+                    };
+                    let lc_chip = (expected_chip as i64 + best_phase as i64).max(0) as usize;
+                    let refinement_samples = self.arrival_delay_refinement_samples(
+                        pn_reference,
+                        window,
+                        verify_delay,
+                        verify_base_phase,
+                        lc_chip,
+                        est_cfo,
+                    );
+                    (refinement_samples * MILLICHIPS_PER_CHIP as f32 / os as f32).round() as i64
+                };
 
                 for (timing_idx, timing_mu_samples) in timing_offsets.into_iter().enumerate() {
                     let finger_id = if timing_idx == 0 {
@@ -1784,6 +1883,7 @@ impl PnLcCorrelator {
                     // arrival delay is the PN delay less the long code phase.
                     finger.set_arrival_delay_millichips(
                         i64::from(aligned_delay) * MILLICHIPS_PER_CHIP / os as i64
+                            + arrival_refinement_millichips
                             - i64::from(best_phase) * MILLICHIPS_PER_CHIP,
                     );
                     finger.set_nonpilot_cfo_tracking(self.cfg.nonpilot_cfo_tracking);
@@ -4400,6 +4500,91 @@ mod tests {
                 finger.base.id,
                 chip_adj,
                 max_replay_chips
+            );
+        }
+    }
+
+    /// `signal` delayed by `delay_samples`, by cubic Lagrange interpolation.
+    fn delay_by_samples(signal: &[Complex32], delay_samples: f32) -> Vec<Complex32> {
+        let at = |i: i64| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| signal.get(i))
+                .copied()
+                .unwrap_or_default()
+        };
+        (0..signal.len())
+            .map(|n| {
+                let t = n as f32 - delay_samples;
+                let i = t.floor() as i64;
+                let mu = t - i as f32;
+                let weights = [
+                    -mu * (mu - 1.0) * (mu - 2.0) / 6.0,
+                    (mu + 1.0) * (mu - 1.0) * (mu - 2.0) / 2.0,
+                    -(mu + 1.0) * mu * (mu - 2.0) / 2.0,
+                    (mu + 1.0) * mu * (mu - 1.0) / 6.0,
+                ];
+                (0..4).map(|k| at(i - 1 + k as i64) * weights[k]).sum()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn arrival_delay_resolves_fractions_of_a_sample() {
+        use crate::sdr::{cdma2000_baseband_filter_taps_f64, fir::ComplexFir32};
+
+        const MAX_ERROR_MILLICHIPS: f32 = 10.0;
+
+        let oversample = 4usize;
+        let phase_period = 32768 * oversample;
+        let pn_conj = build_pn_conj(phase_period, oversample);
+        let taps = cdma2000_baseband_filter_taps_f64();
+        let preamble_chips = 4096usize;
+        let lc_template = LongCodeGenerator::new_access_channel_with_state(0, 1, 1, 0, 1u64 << 41);
+
+        let mut lc_tx = lc_template.clone();
+        let tx_raw = generate_tx_signal(&pn_conj, &mut lc_tx, 0, preamble_chips, oversample);
+        let tx_shaped = ComplexFir32::new(&taps).process_block(&tx_raw);
+        let rx_signal = ComplexFir32::new(&taps).process_block(&tx_shaped);
+
+        let arrival_millichips = |delay_samples: f32| -> f32 {
+            let mut cfg = PnLcConfig::default_4x();
+            cfg.composite_filter_delay = taps.len() - 1;
+            cfg.snr_threshold = 20.0;
+            cfg.search_interval_windows = 1;
+            cfg = cfg
+                .with_finger_timing_adaptive_search(0.5, 0.5)
+                .with_active_finger_delay_suppression(true, 0)
+                .with_gardner_timing(GardnerTimingConfig::reverse_access_4x());
+            let mut correlator =
+                PnLcCorrelator::new(cfg, lc_template.clone(), noop_chain_builder());
+            let delayed = delay_by_samples(&rx_signal, delay_samples);
+            let block_size = 2048usize;
+            for (i, chunk) in delayed.chunks(block_size).enumerate() {
+                let mut block = SampleBlock::new(chunk.to_vec(), i * block_size)
+                    .with_sample_rate_hz(oversample as f64 * 1_228_800.0);
+                if i == 0 {
+                    block.tags.insert("absolute_sample_start", 0);
+                }
+                if let Some((finger, _)) = correlator.correlate(&block).first() {
+                    return finger
+                        .arrival_delay_millichips()
+                        .expect("an acquired finger reports its arrival delay")
+                        as f32;
+                }
+            }
+            panic!("no finger acquired at delay {delay_samples}");
+        };
+
+        // Chips held for a whole period add a fixed offset to every reading.
+        let reference = arrival_millichips(0.0);
+        for delay_samples in [0.25f32, 0.5, 0.75, 1.0, 1.5, 2.5, 6.25, 9.75] {
+            let expected = delay_samples * super::MILLICHIPS_PER_CHIP as f32 / oversample as f32;
+            let measured = arrival_millichips(delay_samples) - reference;
+            eprintln!("delay_samples={delay_samples} expected={expected} measured={measured}");
+            assert!(
+                (measured - expected).abs() <= MAX_ERROR_MILLICHIPS,
+                "delay of {delay_samples} samples read {measured} millichips, expected {expected}"
             );
         }
     }

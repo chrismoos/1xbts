@@ -171,6 +171,7 @@ pub fn build_radio_from_config(
     config.tx_sample_rate_hz = options.tx_sample_rate_hz;
     config.rx_sample_rate_hz = options.configure_rx.then_some(options.rx_sample_rate_hz);
     config.rx_bandwidth_hz = options.configure_rx.then_some(options.rx_bandwidth_hz);
+    config.calibrate_loop_delay = radio_config.calibrates_loop_delay();
     let radio = config.open()?;
     if options.null_radio {
         Ok(Box::new(sdr_hal::CalibratedRadio::new(radio, calibration)?))
@@ -367,7 +368,7 @@ pub fn build_bts_launch_parts(
                 .message_defaults
                 .extended_system_parameters
                 .imsi_11_12,
-            rx_sample_delay: bts_config.radio.rx_sample_delay(),
+            rx_delay_ns: 0,
             tx_rx_anchor: None,
             reverse_access_finger_pool_size: bts_config
                 .runtime
@@ -1159,8 +1160,8 @@ mod tests {
             rx_antenna: None,
             rx_gain_db: None,
             rx_power_adj: 0.0,
-            rx_sample_delay: 0,
-            tx_sample_delay: None,
+            rx_to_tx_delay_ns: None,
+            calibrate_loop_delay: false,
         };
 
         let plan = resolve_reverse_rx_plan(&bts).expect("resolve reverse RX plan");
@@ -1187,8 +1188,8 @@ mod tests {
             rx_antenna: None,
             rx_gain_db: None,
             rx_power_adj: 0.0,
-            rx_sample_delay: 0,
-            tx_sample_delay: None,
+            rx_to_tx_delay_ns: None,
+            calibrate_loop_delay: false,
         };
 
         let plan = resolve_reverse_rx_plan(&bts).expect("resolve reverse RX plan");

@@ -8,6 +8,5 @@
   "rx_gain_db": 50,
   "rx_reference_dbm": null,
   "rx_power_adj": 5.0,
-  "rx_sample_delay": 97,
   "oversample": 0
 }

@@ -59,7 +59,7 @@ import type {
   HrpdTrafficEvent,
 } from "@/lib/proto/events/v1/an";
 import type { SubscriberIdentity } from "@/lib/proto/hlr/v1/service";
-import type { AccessSignal } from "@/lib/proto/bsc/v1/service";
+import type { AccessDelay, AccessSignal, TrafficDelay } from "@/lib/proto/bsc/v1/service";
 import { SoftHandoffLegState } from "@/lib/proto/bsc/v1/service";
 import type {
   CellHistoryEvent,
@@ -73,7 +73,7 @@ import {
 } from "@/components/mobile/cells-tab";
 import {
   Bars,
-  RxPowerCard,
+  ReverseLinkCard,
   SignalQualityCard,
   accessSignalBars,
   barsTier,
@@ -94,6 +94,8 @@ interface MobileInfo {
   pgslot?: number;
   slotCycleIndex: number;
   accessSignal?: AccessSignal;
+  accessDelay?: AccessDelay;
+  trafficDelay?: TrafficDelay;
   recentAccessEbNtDb?: number[];
   trafficPower?: {
     targetEbNtDb: number;
@@ -1755,7 +1757,7 @@ export default function MobileDetailPage({
             )}
           </Card>
 
-          <RxPowerCard signal={mobile.accessSignal} />
+          <ReverseLinkCard signal={mobile.accessSignal} delays={mobile} />
 
           {mobilePacketSessions.length > 0 && (
             <Card title="Data Session" action={<span className="text-xs text-muted">{mobilePacketSessions[0].phase}</span>}>

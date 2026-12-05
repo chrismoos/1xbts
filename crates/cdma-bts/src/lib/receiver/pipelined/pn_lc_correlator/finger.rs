@@ -9,6 +9,7 @@ use super::super::gardner_timing_recovery::{
     GardnerTimingAdjustment, GardnerTimingConfig, GardnerTimingRecovery,
 };
 use super::super::generic_rake_receiver::{BaseFinger, FingerProgress, RakeFinger};
+use super::MILLICHIPS_PER_CHIP;
 use super::interpolation::{interp_complex_clamped, interp_complex_contiguous};
 use crate::phy::coding::long_code::LongCodeGenerator;
 use crate::phy::walsh::WalshGenerator;
@@ -480,6 +481,9 @@ const DELAY_TRACK_REVERT_CHIPS: u64 = 100 * RC12_PCGS_PER_FRAME as u64 * PCG_CHI
 /// At 4096 chips × ~814 ns/chip ≈ 3.3 ms = 16 Walsh symbols worth.
 const EPL_WINDOW_CHIPS: usize = 4096;
 
+/// Per-PCG tracked arrival delay, in millichips.
+pub(crate) const TRACKED_DELAY_TAG: &str = "traffic_pcg_tracked_delay_millichips";
+
 /// Number of chips between log lines, independent of window size.
 /// 1.2288 M chips ≈ 1 s of signal time at the nominal chip rate.
 const EPL_LOG_CHIP_INTERVAL: u64 = 1_228_800;
@@ -564,8 +568,35 @@ impl PnLcFinger {
         self.base.tick_and_validate(output, processed_chips);
     }
 
+    #[cfg(test)]
+    pub(crate) fn arrival_delay_millichips(&self) -> Option<i64> {
+        self.arrival_delay_millichips
+    }
+
     pub(crate) fn set_arrival_delay_millichips(&mut self, delay: i64) {
         self.arrival_delay_millichips = Some(delay);
+    }
+
+    /// Includes tracking steps and the sub-sample pilot peak.
+    fn tracked_delay_millichips(&self) -> Option<i64> {
+        let acquired = self.arrival_delay_millichips?;
+        let step_samples = self.epl_slew_total + self.pilot_peak_offset_samples();
+        let tracked_chips =
+            step_samples / self.oversample as f64 + self.delay_track_total_chips as f64;
+        Some(acquired + (tracked_chips * MILLICHIPS_PER_CHIP as f64).round() as i64)
+    }
+
+    /// Pilot peak offset from the prompt tap in samples, positive toward late.
+    fn pilot_peak_offset_samples(&self) -> f64 {
+        let early = self.epl_last_window_pilot_pwr_early.sqrt();
+        let prompt = self.epl_last_window_pilot_pwr_prompt.sqrt();
+        let late = self.epl_last_window_pilot_pwr_late.sqrt();
+        let curvature = early - 2.0 * prompt + late;
+        if curvature < 0.0 {
+            (0.5 * (early - late) / curvature).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
     }
 
     pub(crate) fn set_delay_tracking_enabled(&mut self, enable: bool) {
@@ -824,6 +855,9 @@ impl PnLcFinger {
         block
             .tags
             .insert("traffic_pcg_smoothing_window", smoothing_window_len as i64);
+        if let Some(delay) = self.tracked_delay_millichips() {
+            block.tags.insert(TRACKED_DELAY_TAG, delay);
+        }
         if !hard_validated {
             block.tags.insert("traffic_pcg_raw_only", 1);
         }
@@ -3145,6 +3179,32 @@ mod raw_power_tests {
             .is_none(),
             "A=P contains no positive unbiased coherent pilot estimate"
         );
+    }
+
+    #[test]
+    fn tracked_delay_adds_timing_steps_and_the_peak_position_to_the_acquired_delay() {
+        let mut finger = test_nonpilot_finger();
+        assert_eq!(finger.tracked_delay_millichips(), None);
+
+        finger.set_arrival_delay_millichips(500);
+        assert_eq!(finger.tracked_delay_millichips(), Some(500));
+
+        // Two quarter-sample steps later at 4 samples per chip is 1/8 chip.
+        finger.epl_slew_total = 2.0 * EPL_SLEW_STEP_SAMPLES as f64;
+        assert_eq!(finger.tracked_delay_millichips(), Some(625));
+
+        finger.delay_track_total_chips = -1;
+        assert_eq!(finger.tracked_delay_millichips(), Some(-375));
+
+        // Amplitudes 0.8, 1.0 and 0.9 put the peak 1/6 sample toward late.
+        finger.epl_last_window_pilot_pwr_early = 0.64;
+        finger.epl_last_window_pilot_pwr_prompt = 1.0;
+        finger.epl_last_window_pilot_pwr_late = 0.81;
+        assert_eq!(finger.tracked_delay_millichips(), Some(-333));
+
+        // A prompt tap that is not the peak adds nothing.
+        finger.epl_last_window_pilot_pwr_late = 4.0;
+        assert_eq!(finger.tracked_delay_millichips(), Some(-375));
     }
 
     #[test]

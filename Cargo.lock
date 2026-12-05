@@ -5503,9 +5503,9 @@ dependencies = [
 
 [[package]]
 name = "sdr-hal"
-version = "0.2.0"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b30f5739f1dab70cfa4fc633ba7d4911eb72aca3810e136e8c7528e18897f1da"
+checksum = "60edc0cfa2750bf01036179d0585c9765832a29d57a3f52a76a2787cbcba11a1"
 dependencies = [
  "clap",
  "crossbeam-channel",

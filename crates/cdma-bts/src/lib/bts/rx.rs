@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::receiver::pipelined::pn_lc_correlator::MILLICHIPS_PER_CHIP;
+use crate::receiver::pipelined::pn_lc_correlator::{MILLICHIPS_PER_CHIP, TRACKED_DELAY_TAG};
 use cdma_abis::{
     bearer::{ChannelFamily, Direction, FrameContent, ReverseFchDcchFrame, TrafficFrame},
     udp_bearer::UdpBearerDatagram,
@@ -436,17 +436,35 @@ const HRPD_TRAFFIC_MAX_INTERPOLATED_GAP_SLOTS: usize = 8;
 #[allow(dead_code)]
 const HRPD_TRAFFIC_FRAME_CHIPS: usize = HRPD_SLOT_CHIPS * 16;
 
-/// `rx_sample_delay` is calibrated at the single-carrier 4× chip rate.
-const RX_SAMPLE_DELAY_CALIBRATION_OVERSAMPLE: i64 = 4;
-
 pub(crate) fn rx_target_batch_samples(sample_rate_hz: usize, chip_rate_hz: usize) -> usize {
     let oversample = (sample_rate_hz / chip_rate_hz.max(1)).max(1);
     oversample.saturating_mul(RX_TARGET_BATCH_CHIPS)
 }
 
-fn scaled_rx_sample_delay(rx_sample_delay: i64, rx_oversample: usize) -> i64 {
-    rx_sample_delay * rx_oversample as i64 / RX_SAMPLE_DELAY_CALIBRATION_OVERSAMPLE
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+/// Whole and fractional samples on the TX timeline, with the loop delay removed.
+fn rx_sample_position(
+    elapsed_ticks: u64,
+    rx_delay_ns: i64,
+    sample_rate_hz: usize,
+    tick_rate: u64,
+) -> (u64, f64) {
+    let denominator = i128::from(tick_rate) * NANOS_PER_SECOND;
+    let numerator = (i128::from(elapsed_ticks) * NANOS_PER_SECOND
+        - i128::from(rx_delay_ns) * i128::from(tick_rate))
+        * sample_rate_hz as i128;
+    if numerator <= 0 || denominator == 0 {
+        return (0, 0.0);
+    }
+    (
+        (numerator / denominator) as u64,
+        (numerator % denominator) as f64 / denominator as f64,
+    )
 }
+
+/// A smaller step against the hardware timestamps is rounding.
+const RX_TIMESTAMP_SKEW_LOG_STEP_SAMPLES: i64 = 2;
 
 // The reader materializes hardware gaps as samples, so delivered sample count owns continuity.
 fn continuous_rx_absolute_sample_start(timestamp_start: u64, expected_start: Option<u64>) -> u64 {
@@ -1231,6 +1249,9 @@ pub(super) struct RxRuntime {
     active_capture: Option<ActiveCapture>,
     next_sample_index: usize,
     expected_absolute_sample_start: Option<u64>,
+    timestamp_skew_samples: i64,
+    /// Arrival delay that sample numbering leaves out, in millichips.
+    label_offset_millichips: i64,
     absolute_sample_origin: u64,
     hardware_start_time_ns: u64,
     last_hardware_time_ns: u64,
@@ -1651,7 +1672,7 @@ pub(super) fn open_rx_runtime(rx: RxSettings) -> Result<RxRuntime, Error> {
         info!("rx: startup IQ capture disabled; use gRPC start/stop capture controls");
     }
     info!(
-        "rx: sample_rate_hz={} chip_rate_hz={} center_freq_hz={:?} 1x_reverse_hz={:?} 1x_shift_hz={:+} hrpd_reverse_hz={:?} hrpd_shift_hz={:?} capture=<ui-driven> hw_start_ns={:?} absolute_chip_start={:?} rx_sample_delay={}",
+        "rx: sample_rate_hz={} chip_rate_hz={} center_freq_hz={:?} 1x_reverse_hz={:?} 1x_shift_hz={:+} hrpd_reverse_hz={:?} hrpd_shift_hz={:?} capture=<ui-driven> hw_start_ns={:?} absolute_chip_start={:?} rx_delay_ns={}",
         rx.sample_rate_hz,
         rx.chip_rate_hz,
         rx.rx_center_frequency_hz,
@@ -1661,7 +1682,7 @@ pub(super) fn open_rx_runtime(rx: RxSettings) -> Result<RxRuntime, Error> {
         rx.hrpd_rx_shift_hz,
         rx.hardware_start_time_ns,
         rx.absolute_chip_start,
-        rx.rx_sample_delay,
+        rx.rx_delay_ns,
     );
 
     let hardware_start_time_ns = rx.hardware_start_time_ns;
@@ -1782,6 +1803,8 @@ pub(super) fn open_rx_runtime(rx: RxSettings) -> Result<RxRuntime, Error> {
         active_capture: None,
         next_sample_index: 0,
         expected_absolute_sample_start: None,
+        timestamp_skew_samples: 0,
+        label_offset_millichips: 0,
         absolute_sample_origin,
         hardware_start_time_ns,
         last_hardware_time_ns: hardware_start_time_ns,
@@ -2294,30 +2317,39 @@ fn process_rx_message(
 
     // Compute absolute sample position from this buffer's hardware timestamp.
     let delta_ns = msg.time_ns.saturating_sub(runtime.hardware_start_time_ns);
-    let raw_elapsed_samples = if delta_ns == 0 {
-        0u128
-    } else {
-        (delta_ns as u128) * runtime.config.sample_rate_hz as u128
-            / runtime.config.tick_rate as u128
-    };
-    // Subtract the calibrated RX pipeline delay, scaled from its 4×-chip basis
-    // to the derived RX rate, so a received sample is labeled with the absolute
-    // sample number at which it was transmitted.
-    let scaled_delay = scaled_rx_sample_delay(runtime.config.rx_sample_delay, oversample);
-    let elapsed_samples = raw_elapsed_samples.saturating_sub(scaled_delay as u128) as u64;
+    let (elapsed_samples, sample_fraction) = rx_sample_position(
+        delta_ns,
+        runtime.config.rx_delay_ns,
+        runtime.config.sample_rate_hz,
+        runtime.config.tick_rate,
+    );
     let timestamp_absolute_sample_start = runtime
         .absolute_sample_origin
         .saturating_add(elapsed_samples);
     if msg.absolute_sample_start_override.is_none()
         && let Some(expected) = runtime.expected_absolute_sample_start
-        && expected != timestamp_absolute_sample_start
     {
-        debug!(
-            "rx: normalized hardware timestamp raw_abs_start={} expected_abs_start={} delta_samples={}",
-            timestamp_absolute_sample_start,
-            expected,
-            timestamp_absolute_sample_start as i128 - expected as i128,
-        );
+        let skew_samples = timestamp_absolute_sample_start as i64 - expected as i64;
+        if (skew_samples - runtime.timestamp_skew_samples).abs()
+            >= RX_TIMESTAMP_SKEW_LOG_STEP_SAMPLES
+        {
+            log::warn!(
+                "rx: hardware timestamps are {:+} samples from the delivered sample count (was {:+}), receive timing has shifted by {:+} samples",
+                skew_samples,
+                runtime.timestamp_skew_samples,
+                skew_samples - runtime.timestamp_skew_samples,
+            );
+            runtime.timestamp_skew_samples = skew_samples;
+        }
+    }
+    if msg.absolute_sample_start_override.is_none()
+        && runtime.expected_absolute_sample_start.is_none()
+    {
+        runtime.label_offset_millichips =
+            (sample_fraction * MILLICHIPS_PER_CHIP as f64 / oversample as f64).round() as i64;
+        if let Some(power_control) = runtime.config.power_control.as_ref() {
+            power_control.set_rx_label_offset_millichips(runtime.label_offset_millichips);
+        }
     }
     let absolute_sample_start = msg.absolute_sample_start_override.unwrap_or_else(|| {
         continuous_rx_absolute_sample_start(
@@ -2576,7 +2608,7 @@ fn process_rx_message(
             log_access_preamble_event(&blk, runtime.config.chip_rate_hz);
         }
         if blk.tags.get("access_event") == Some(&1) {
-            if let Some(event) = build_access_event(
+            if let Some(mut event) = build_access_event(
                 &blk,
                 runtime.config.chip_rate_hz,
                 runtime.last_hardware_time_ns,
@@ -2585,6 +2617,10 @@ fn process_rx_message(
                 runtime.config.overhead_mcc,
                 runtime.config.overhead_imsi_11_12,
             ) {
+                if let Some(delay_chips) = event.access_signal.arrival_delay_chips.as_mut() {
+                    *delay_chips +=
+                        runtime.label_offset_millichips as f32 / MILLICHIPS_PER_CHIP as f32;
+                }
                 if log::log_enabled!(log::Level::Debug) {
                     let now = chrono::Utc::now();
                     let air_age_us = event.receive_time.and_then(|t| {
@@ -3976,6 +4012,7 @@ fn run_traffic_rx_thread(
     let mut latency_recomputed_chips_max: u64 = 0;
     let mut latency_measurement_count: u64 = 0;
     let power_control_log_periodic = power_control_verbose_enabled_for_walsh(walsh_code);
+    let mut traffic_delay_window = super::traffic_delay::TrafficDelayWindow::default();
     let mut power_control_counters = PowerControlRxCounterWindow {
         log_periodic: power_control_log_periodic,
         metric_is_pilot_sinr: is_rc3,
@@ -4122,6 +4159,30 @@ fn run_traffic_rx_thread(
                         } else {
                             false
                         };
+                    // Without an RC3 pilot the timing taps are measured as noise.
+                    if (!is_rc3 || rc3_pilot_measurement_valid)
+                        && let (Some(abs_pcg), Some(delay_millichips), Some(power_control)) = (
+                            measured_abs_pcg,
+                            out_blk.tags.get(TRACKED_DELAY_TAG),
+                            power_control.as_ref(),
+                        )
+                        && let Some(one_way_delay_ns) = traffic_delay_window.record(
+                            abs_pcg,
+                            *delay_millichips + power_control.rx_label_offset_millichips(),
+                        )
+                    {
+                        power_control.record_traffic_delay(
+                            walsh_code,
+                            super::traffic_delay::TrafficDelayMeasurement {
+                                timestamp_ms: std::time::SystemTime::now()
+                                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis()
+                                    as u64,
+                                one_way_delay_ns,
+                            },
+                        );
+                    }
                     if is_rc3 {
                         rc3_power_metric_buckets.set_gated(rc3_pilot_availability.pilot_is_gated());
                     }
@@ -6037,7 +6098,7 @@ mod tests {
         extract_addressing_fields, extract_imsi_from_class_fields,
         hrpd_reverse_traffic_pilot_metric_at_offset, reconcile_traffic_stream_continuity,
         reconcile_traffic_stream_continuity_with_max_insert, reverse_frame_content_from_rate_bps,
-        run_sub_chain_timed, rx_target_batch_samples, scaled_rx_sample_delay,
+        run_sub_chain_timed, rx_sample_position, rx_target_batch_samples,
     };
 
     #[test]
@@ -6199,11 +6260,20 @@ mod tests {
     }
 
     #[test]
-    fn scaled_rx_sample_delay_scales_from_4x_basis() {
-        assert_eq!(scaled_rx_sample_delay(100, 4), 100);
-        assert_eq!(scaled_rx_sample_delay(100, 8), 200);
-        assert_eq!(scaled_rx_sample_delay(100, 16), 400);
-        assert_eq!(scaled_rx_sample_delay(-40, 8), -80);
+    fn a_received_sample_is_placed_by_its_timestamp_less_the_loop_delay() {
+        const TICK_RATE: u64 = 39_321_600;
+        const RATE: usize = 4_915_200;
+        // One second of ticks less 14,030 ns, which is 68.96 samples.
+        let (samples, fraction) = rx_sample_position(TICK_RATE, 14_030, RATE, TICK_RATE);
+        assert_eq!(samples, 4_915_200 - 69);
+        assert!((fraction - 0.0397).abs() < 1e-3, "{fraction}");
+
+        // A timestamp three ticks into a sample keeps 3/8 of a sample.
+        let (samples, fraction) = rx_sample_position(8 * 100 + 3, 0, RATE, TICK_RATE);
+        assert_eq!(samples, 100);
+        assert!((fraction - 0.375).abs() < 1e-9, "{fraction}");
+
+        assert_eq!(rx_sample_position(10, 14_030, RATE, TICK_RATE), (0, 0.0));
     }
 
     #[test]

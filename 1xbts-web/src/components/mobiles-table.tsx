@@ -8,7 +8,8 @@ import { cellLabel, peerIdForCell } from "@/lib/cell";
 import { AccessBadge } from "@/components/access-activity";
 import { type AdmissionVerdict, accessClass, reasonLabel } from "@/lib/admission";
 import { RxPowerCell, SignalCell } from "@/components/signal-quality";
-import type { AccessSignal } from "@/lib/proto/bsc/v1/service";
+import { DistanceCell } from "@/components/cell-distance";
+import type { AccessDelay, AccessSignal, TrafficDelay } from "@/lib/proto/bsc/v1/service";
 import type { CellEntry } from "@/lib/use-bts-list";
 import { evdoLinkState, type EvdoSummary } from "@/lib/evdo";
 
@@ -26,8 +27,9 @@ export interface MobileInfo {
   imsiMS1?: number;
   imsiMS2?: number;
   pgslot?: number;
-  slotCycleIndex: number;
   accessSignal?: AccessSignal;
+  accessDelay?: AccessDelay;
+  trafficDelay?: TrafficDelay;
   lastHeardMs?: number;
   phoneNumber?: string;
   subscriberDisplayName?: string;
@@ -80,8 +82,8 @@ export function MobilesTable({
             <th>Traffic</th>
             <th>Signal</th>
             <th>RX Power</th>
+            <th>Distance</th>
             <th>Last Heard</th>
-            <th>SCI</th>
             <th></th>
           </tr>
         </thead>
@@ -234,10 +236,12 @@ export function MobilesTable({
                 <td>
                   <RxPowerCell signal={ms.accessSignal} />
                 </td>
+                <td>
+                  <DistanceCell mobile={ms} />
+                </td>
                 <td className="text-muted font-mono">
                   {ms.lastHeardMs ? formatTime(ms.lastHeardMs) : "-"}
                 </td>
-                <td className="text-muted">{ms.slotCycleIndex}</td>
                 <td className="text-right">
                   <Link
                     href={`/mobiles/${id}`}

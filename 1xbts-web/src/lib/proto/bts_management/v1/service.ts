@@ -397,7 +397,20 @@ export interface ReversePowerControlRequest {
 export interface ReversePowerControlEntry {
   /** Forward traffic-channel Walsh code the state belongs to. */
   walshCode: number;
-  power: TrafficChannelPower | undefined;
+  power:
+    | TrafficChannelPower
+    | undefined;
+  /**
+   * One-way delay between the cell and the mobile from the reverse traffic
+   * receiver's timing, averaged over one second. Negative when the mobile
+   * transmits ahead of the cell's timing. Absent until the receiver has
+   * reported a full second.
+   */
+  oneWayDelayNs?:
+    | number
+    | undefined;
+  /** Milliseconds since the Unix epoch when one_way_delay_ns was completed. */
+  oneWayDelayMeasuredAtMs?: number | undefined;
 }
 
 /** Collection of reverse power-control snapshots for active traffic channels. */
@@ -2106,7 +2119,7 @@ export const ReversePowerControlRequest: MessageFns<ReversePowerControlRequest> 
 };
 
 function createBaseReversePowerControlEntry(): ReversePowerControlEntry {
-  return { walshCode: 0, power: undefined };
+  return { walshCode: 0, power: undefined, oneWayDelayNs: undefined, oneWayDelayMeasuredAtMs: undefined };
 }
 
 export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
@@ -2116,6 +2129,12 @@ export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
     }
     if (message.power !== undefined) {
       TrafficChannelPower.encode(message.power, writer.uint32(18).fork()).join();
+    }
+    if (message.oneWayDelayNs !== undefined) {
+      writer.uint32(29).float(message.oneWayDelayNs);
+    }
+    if (message.oneWayDelayMeasuredAtMs !== undefined) {
+      writer.uint32(32).uint64(message.oneWayDelayMeasuredAtMs);
     }
     return writer;
   },
@@ -2143,6 +2162,22 @@ export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
           message.power = TrafficChannelPower.decode(reader, reader.uint32());
           continue;
         }
+        case 3: {
+          if (tag !== 29) {
+            break;
+          }
+
+          message.oneWayDelayNs = reader.float();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.oneWayDelayMeasuredAtMs = longToNumber(reader.uint64());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2160,6 +2195,16 @@ export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
         ? globalThis.Number(object.walsh_code)
         : 0,
       power: isSet(object.power) ? TrafficChannelPower.fromJSON(object.power) : undefined,
+      oneWayDelayNs: isSet(object.oneWayDelayNs)
+        ? globalThis.Number(object.oneWayDelayNs)
+        : isSet(object.one_way_delay_ns)
+        ? globalThis.Number(object.one_way_delay_ns)
+        : undefined,
+      oneWayDelayMeasuredAtMs: isSet(object.oneWayDelayMeasuredAtMs)
+        ? globalThis.Number(object.oneWayDelayMeasuredAtMs)
+        : isSet(object.one_way_delay_measured_at_ms)
+        ? globalThis.Number(object.one_way_delay_measured_at_ms)
+        : undefined,
     };
   },
 
@@ -2170,6 +2215,12 @@ export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
     }
     if (message.power !== undefined) {
       obj.power = TrafficChannelPower.toJSON(message.power);
+    }
+    if (message.oneWayDelayNs !== undefined) {
+      obj.oneWayDelayNs = message.oneWayDelayNs;
+    }
+    if (message.oneWayDelayMeasuredAtMs !== undefined) {
+      obj.oneWayDelayMeasuredAtMs = Math.round(message.oneWayDelayMeasuredAtMs);
     }
     return obj;
   },
@@ -2183,6 +2234,8 @@ export const ReversePowerControlEntry: MessageFns<ReversePowerControlEntry> = {
     message.power = (object.power !== undefined && object.power !== null)
       ? TrafficChannelPower.fromPartial(object.power)
       : undefined;
+    message.oneWayDelayNs = object.oneWayDelayNs ?? undefined;
+    message.oneWayDelayMeasuredAtMs = object.oneWayDelayMeasuredAtMs ?? undefined;
     return message;
   },
 };

@@ -1083,6 +1083,31 @@ message MobileInfo {
   repeated SoftHandoffEvent soft_handoff_history = 33;
   // The cells the mobile was heard on. Oldest first.
   repeated CellHistoryEvent cell_history = 36;
+  // Delay measured on the mobile's most recent access message.
+  optional AccessDelay access_delay = 37;
+  // Delay from the reverse traffic receiver. Present while the serving cell
+  // reports one for the mobile's traffic channel.
+  optional TrafficDelay traffic_delay = 38;
+}
+
+// One-way delay between a cell and a mobile on a traffic channel, averaged
+// over one second.
+message TrafficDelay {
+  CellId cell = 1;
+  // Negative when the mobile transmits ahead of the cell's timing.
+  float one_way_delay_ns = 2;
+  uint64 measured_at_ms = 3;
+}
+
+// One-way delay between a cell and a mobile, measured on an access message.
+message AccessDelay {
+  // The cell that received the access message.
+  CellId cell = 1;
+  // One-way delay in units of 100 ns (A.S0003-A §7.24). One unit is 30 m.
+  uint32 one_way_delay_100ns = 2;
+  // Access message the delay was measured on, e.g. "Registration Message".
+  string message = 3;
+  uint64 measured_at_ms = 4;
 }
 
 enum CellHistoryKind {

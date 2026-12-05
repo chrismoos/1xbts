@@ -25,6 +25,18 @@ const TARGET_CELL: AccessCellId = AccessCellId {
     sector: 1,
 };
 
+fn access_delay(
+    cell: AccessCellId,
+    one_way_delay_100ns: u16,
+) -> super::mobiles::AccessDelayReading {
+    super::mobiles::AccessDelayReading {
+        cell,
+        one_way_delay_100ns,
+        message: "Registration Message".to_string(),
+        measured_at_ms: 0,
+    }
+}
+
 #[derive(Default)]
 struct MockBearer {
     sent: Mutex<Vec<BearerFrame>>,
@@ -378,7 +390,7 @@ async fn a_reported_neighbor_pilot_adds_its_cell_and_directs_the_mobile() {
 #[tokio::test]
 async fn a_new_leg_starts_from_the_serving_delay_the_bts_measured() {
     let mut cells = TwoCells::new().await;
-    cells.bsc.mobiles[0].access_one_way_delay = Some((cells.cell, 100));
+    cells.bsc.mobiles[0].access_delay = Some(access_delay(cells.cell, 100));
     cells.report_pilots(cells.report(true, true, 10)).await;
     let requests = cells.target.leg_requests.lock().clone();
     assert_eq!(requests[0].serving_delay_100ns, 100);
@@ -394,7 +406,7 @@ async fn a_new_leg_starts_from_the_serving_delay_the_bts_measured() {
 #[tokio::test]
 async fn an_access_delay_from_another_cell_is_not_used() {
     let mut cells = TwoCells::new().await;
-    cells.bsc.mobiles[0].access_one_way_delay = Some((TARGET_CELL, 100));
+    cells.bsc.mobiles[0].access_delay = Some(access_delay(TARGET_CELL, 100));
     cells.report_pilots(cells.report(true, true, 10)).await;
     let requests = cells.target.leg_requests.lock().clone();
     assert_eq!(requests[0].serving_delay_100ns, 0);

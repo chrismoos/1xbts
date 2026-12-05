@@ -666,9 +666,10 @@ impl Bsc {
             eligible,
             primary_pn: params.pilot_offset as u16,
             primary_delay_100ns: tc.handoff.primary_delay_100ns.unwrap_or_else(|| {
-                ms.access_one_way_delay
-                    .filter(|(access_cell, _)| *access_cell == cell)
-                    .map_or(0, |(_, delay)| delay)
+                ms.access_delay
+                    .as_ref()
+                    .filter(|reading| reading.cell == cell)
+                    .map_or(0, |reading| reading.one_way_delay_100ns)
             }),
             legs: tc.handoff.legs.clone(),
             pending: tc.handoff.pending.is_some(),

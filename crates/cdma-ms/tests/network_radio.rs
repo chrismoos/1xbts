@@ -698,7 +698,8 @@ fn tcp_transport_delivers_whole_tx_blocks() {
 }
 
 #[test]
-fn silent_client_has_transmit_disabled_by_server() {
+fn a_client_that_sends_nothing_keeps_transmit_enabled_until_it_leaves() {
+    const QUIET: Duration = Duration::from_millis(800);
     let state = Arc::new(Mutex::new(FakeState::default()));
     let (_server, control_addr) = start_server(state.clone());
 
@@ -709,15 +710,20 @@ fn silent_client_has_transmit_disabled_by_server() {
     radio
         .set_tx_sample_rate(TX_RATE_HZ as f64)
         .expect("set tx sample rate");
-    let (mut tx, _rx) = radio.split().expect("split");
+    let (mut tx, rx) = radio.split().expect("split");
     tx.enable_transmit(true).expect("enable tx");
     assert_eq!(state.lock().transmit_enabled, Some((true, None)));
 
+    std::thread::sleep(QUIET);
+    assert_eq!(state.lock().transmit_enabled, Some((true, None)));
+
+    drop(tx);
+    drop(rx);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while state.lock().transmit_enabled != Some((false, None)) {
+    while !matches!(state.lock().transmit_enabled, Some((false, _))) {
         assert!(
             Instant::now() < deadline,
-            "server never disabled TX for a silent client"
+            "server never disabled TX after the client left"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -774,55 +780,5 @@ fn get_hardware_time_tracks_server_clock() {
         let now = tx.get_hardware_time().expect("time");
         assert!(now >= last);
         last = now;
-    }
-}
-
-#[test]
-fn mobile_inherits_server_tx_delay_and_preserves_explicit_overrides() {
-    use cdma_bts::bts::config::RadioConfig;
-    use cdma_ms::radio::{Radio as MobileRadio, TxCalibration};
-    use cdma_ms::sdr_radio::SdrRadio;
-
-    const FALLBACK_DELAY: i64 = -12;
-    for (server_delay, client_delay, expected_delay) in [
-        (Some(TX_SAMPLE_DELAY), None, TX_SAMPLE_DELAY),
-        (Some(TX_SAMPLE_DELAY), Some(0), 0),
-        (Some(0), None, 0),
-        (None, None, FALLBACK_DELAY),
-    ] {
-        let state = Arc::new(Mutex::new(FakeState::default()));
-        let (_server, control_addr) = start_server_with_calibration(
-            state,
-            RadioCalibration {
-                rx_to_tx_delay_ns: server_delay.map(cdma_common::radio::tx_delay_samples_to_ns),
-                ..Default::default()
-            },
-        );
-        let config: RadioConfig = serde_json::from_value(serde_json::json!({
-            "kind": "network",
-            "addr": control_addr.to_string(),
-            "tx_sample_delay": client_delay,
-        }))
-        .unwrap();
-        let radio = SdrRadio::open(
-            &config,
-            881_520_000.0,
-            836_520_000.0,
-            RX_RATE_HZ,
-            TxCalibration {
-                tx_reference_dbm: 0.0,
-                estimated_full_scale_dbm: None,
-                tx_delay_samples: FALLBACK_DELAY,
-                power_control: false,
-                peak_limit: 1.0,
-                relative_access_power: false,
-                access_initial_backoff_db: 0.0,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            radio.tx_calibration().unwrap().tx_delay_samples,
-            expected_delay
-        );
     }
 }

@@ -3,6 +3,15 @@
 import { useState } from "react";
 import { Card, Stat } from "@/components/card";
 import { SignalQuality, type AccessSignal } from "@/lib/proto/bsc/v1/service";
+import {
+  currentDelay,
+  distance,
+  formatDistance,
+  formatOneWayDelay,
+  formatUncertainty,
+  type DelayReading,
+  type DelaySources,
+} from "@/lib/cell-distance";
 
 const TIERS: Record<number, { bars: number; label: string; bar: string; text: string }> = {
   [SignalQuality.SIGNAL_QUALITY_POOR]: { bars: 1, label: "Poor", bar: "bg-accent-red", text: "text-accent-red" },
@@ -21,16 +30,21 @@ function formatDb(value: number | undefined, unit: string): string {
   return value != null ? `${value.toFixed(1)} ${unit}` : "-";
 }
 
-function formatMessage(name: string): string {
+export function formatMessage(name: string): string {
   return name.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/ Message$/, "");
 }
 
-function formatAge(measuredAtMs: number): string {
+export function formatAge(measuredAtMs: number): string {
   const seconds = Math.max(0, Math.round((Date.now() - measuredAtMs) / 1000));
-  if (seconds < 60) return `${seconds} s ago`;
+  if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  return `${Math.round(minutes / 60)} h ago`;
+  if (minutes < 60) return `${minutes}m ago`;
+  return `${Math.round(minutes / 60)}h ago`;
+}
+
+export function formatDelaySource(reading: DelayReading): string {
+  const source = reading.message == null ? "Traffic channel" : formatMessage(reading.message);
+  return `${source}, ${formatAge(reading.measuredAtMs)}`;
 }
 
 const TIER_BY_BARS = Object.fromEntries(Object.values(TIERS).map((t) => [t.bars, t]));
@@ -348,11 +362,48 @@ function LegendItem({ swatch, label }: { swatch: string; label: string }) {
   );
 }
 
-export function RxPowerCard({ signal }: { signal?: AccessSignal }) {
+function DelayStats({ delays }: { delays: DelaySources }) {
+  const reading = currentDelay(delays);
+  if (!reading) return null;
+  const { meters, uncertaintyM } = distance(reading);
+  return (
+    <>
+      <Stat
+        label="Distance to cell"
+        value={
+          <>
+            {formatDistance(meters)}{" "}
+            <span className="text-muted">{formatUncertainty(uncertaintyM)}</span>
+          </>
+        }
+        title={formatDelaySource(reading)}
+        mono
+      />
+      <Stat
+        label="One-way delay"
+        value={formatOneWayDelay(reading)}
+        title={formatDelaySource(reading)}
+        mono
+      />
+    </>
+  );
+}
+
+export function ReverseLinkCard({
+  signal,
+  delays,
+}: {
+  signal?: AccessSignal;
+  delays: DelaySources;
+}) {
   if (!signal || signal.signalPowerDbfs == null) {
     return (
-      <Card title="RX Power">
-        <span className="text-dimmed text-sm">No access probe measured yet.</span>
+      <Card title="Reverse Link">
+        {currentDelay(delays) ? (
+          <DelayStats delays={delays} />
+        ) : (
+          <span className="text-dimmed text-sm">No access probe measured yet.</span>
+        )}
       </Card>
     );
   }
@@ -362,7 +413,7 @@ export function RxPowerCard({ signal }: { signal?: AccessSignal }) {
       ? `${(signal.bandLevelDbfs - signal.noiseFloorDbfs).toFixed(1)} dB`
       : "-";
   return (
-    <Card title="RX Power">
+    <Card title="Reverse Link">
       <div className="flex items-baseline gap-2.5">
         <span
           className="font-mono text-2xl font-semibold text-primary"
@@ -401,6 +452,7 @@ export function RxPowerCard({ signal }: { signal?: AccessSignal }) {
         mono
       />
       <Stat label="Band above noise floor" value={aboveFloor} mono />
+      <DelayStats delays={delays} />
     </Card>
   );
 }

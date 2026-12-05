@@ -1,4 +1,6 @@
 # HEAD
+- Added estimated MS distance to the UI.
+- Removed the static sample delay from radio configuration, it is now calibrated automatically at startup.
 - Fixed mobile-originated SMS delivery after traffic-channel assignment.
 - MMS notification retries now reuse one SMS submission to prevent duplicate delivery.
 - Fixed SMS and MMS notification delivery through femtocells.

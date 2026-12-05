@@ -91,10 +91,12 @@ pub enum RadioConfig {
         /// power-control thresholds. Defaults to 0 dBFS.
         #[serde(default)]
         rx_power_adj: f32,
-        #[serde(default)]
-        rx_sample_delay: i64,
-        #[serde(default)]
-        tx_sample_delay: Option<i64>,
+        /// See [`RadioConfig::rx_to_tx_delay_ns`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rx_to_tx_delay_ns: Option<i64>,
+        /// See [`RadioConfig::calibrates_loop_delay`].
+        #[serde(default = "default_true")]
+        calibrate_loop_delay: bool,
     },
     Uhd {
         device: String,
@@ -133,10 +135,12 @@ pub enum RadioConfig {
         /// power-control thresholds. Defaults to 0 dBFS.
         #[serde(default)]
         rx_power_adj: f32,
-        #[serde(default)]
-        rx_sample_delay: i64,
-        #[serde(default)]
-        tx_sample_delay: Option<i64>,
+        /// See [`RadioConfig::rx_to_tx_delay_ns`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rx_to_tx_delay_ns: Option<i64>,
+        /// See [`RadioConfig::calibrates_loop_delay`].
+        #[serde(default = "default_true")]
+        calibrate_loop_delay: bool,
     },
     Lime {
         device: String,
@@ -155,10 +159,12 @@ pub enum RadioConfig {
         /// power-control thresholds. Defaults to 0 dBFS.
         #[serde(default)]
         rx_power_adj: f32,
-        #[serde(default)]
-        rx_sample_delay: i64,
-        #[serde(default)]
-        tx_sample_delay: Option<i64>,
+        /// See [`RadioConfig::rx_to_tx_delay_ns`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rx_to_tx_delay_ns: Option<i64>,
+        /// See [`RadioConfig::calibrates_loop_delay`].
+        #[serde(default = "default_true")]
+        calibrate_loop_delay: bool,
         #[serde(default)]
         oversample: Option<usize>,
         #[serde(default)]
@@ -196,10 +202,12 @@ pub enum RadioConfig {
         /// power-control thresholds. Defaults to 0 dBFS.
         #[serde(default)]
         rx_power_adj: f32,
-        #[serde(default)]
-        rx_sample_delay: i64,
-        #[serde(default)]
-        tx_sample_delay: Option<i64>,
+        /// See [`RadioConfig::rx_to_tx_delay_ns`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rx_to_tx_delay_ns: Option<i64>,
+        /// See [`RadioConfig::calibrates_loop_delay`].
+        #[serde(default = "default_true")]
+        calibrate_loop_delay: bool,
         #[serde(default)]
         tx_lo_offset_hz: Option<i64>,
         #[serde(default)]
@@ -229,10 +237,12 @@ pub enum RadioConfig {
         rx_gain_db: Option<f64>,
         #[serde(default)]
         rx_power_adj: f32,
-        #[serde(default)]
-        rx_sample_delay: i64,
-        #[serde(default)]
-        tx_sample_delay: Option<i64>,
+        /// See [`RadioConfig::rx_to_tx_delay_ns`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rx_to_tx_delay_ns: Option<i64>,
+        /// See [`RadioConfig::calibrates_loop_delay`].
+        #[serde(default = "default_true")]
+        calibrate_loop_delay: bool,
     },
 }
 
@@ -247,7 +257,7 @@ impl Default for RadioConfig {
 
 /// sdr-hal rejects unknown device fields, so a BTS-only radio field missing here fails
 /// `hardware_config` at startup.
-const BTS_ONLY_RADIO_FIELDS: [&str; 3] = ["rx_power_adj", "rx_sample_delay", "tx_sample_delay"];
+const BTS_ONLY_RADIO_FIELDS: [&str; 2] = ["rx_power_adj", "calibrate_loop_delay"];
 
 impl RadioConfig {
     pub fn hardware_config(&self) -> Result<sdr_hal::config::RadioConfig, Error> {
@@ -257,14 +267,9 @@ impl RadioConfig {
                 fields.remove(key);
             }
         }
-        if let Some(delay_samples) = self.tx_sample_delay() {
-            value["rx_to_tx_delay_ns"] =
-                serde_json::json!(cdma_common::radio::tx_delay_samples_to_ns(delay_samples));
-        }
-        Ok(sdr_hal::config::RadioConfig {
-            device: serde_json::from_value(value)?,
-            ..Default::default()
-        })
+        Ok(sdr_hal::config::RadioConfig::new(serde_json::from_value(
+            value,
+        )?))
     }
 
     pub fn has_rx(&self) -> bool {
@@ -315,50 +320,56 @@ impl RadioConfig {
         }
     }
 
-    /// Inherent RX pipeline delay in samples (0 when unconfigured or for
-    /// non-RX variants). Subtracted from the hardware-time → absolute-sample
-    /// mapping so the chip number assigned to each received sample matches
-    /// when it was actually transmitted on air.
-    pub fn rx_sample_delay(&self) -> i64 {
+    /// Configured correction from an RX timestamp to the TX timestamp that lines up
+    /// with it, in nanoseconds. It is the negated TX-to-RX loop delay of the radio.
+    /// A measured loop delay replaces it.
+    pub fn rx_to_tx_delay_ns(&self) -> Option<i64> {
         match self {
             Self::Soapy {
-                rx_sample_delay, ..
+                rx_to_tx_delay_ns, ..
             }
             | Self::Uhd {
-                rx_sample_delay, ..
+                rx_to_tx_delay_ns, ..
             }
             | Self::Lime {
-                rx_sample_delay, ..
+                rx_to_tx_delay_ns, ..
             }
             | Self::BladeRf {
-                rx_sample_delay, ..
+                rx_to_tx_delay_ns, ..
             }
             | Self::Network {
-                rx_sample_delay, ..
-            } => *rx_sample_delay,
-            _ => 0,
+                rx_to_tx_delay_ns, ..
+            } => *rx_to_tx_delay_ns,
+            _ => None,
         }
     }
 
-    /// Optional MS transmit timing correction at the 4× chip sample rate.
-    pub fn tx_sample_delay(&self) -> Option<i64> {
+    /// Whether the loop delay is measured when the radio starts. Defaults to
+    /// enabled. The radio transmits short chirps on its TX frequency and needs a
+    /// path from TX to RX.
+    pub fn calibrates_loop_delay(&self) -> bool {
         match self {
             Self::Soapy {
-                tx_sample_delay, ..
+                calibrate_loop_delay,
+                ..
             }
             | Self::Uhd {
-                tx_sample_delay, ..
+                calibrate_loop_delay,
+                ..
             }
             | Self::Lime {
-                tx_sample_delay, ..
+                calibrate_loop_delay,
+                ..
             }
             | Self::BladeRf {
-                tx_sample_delay, ..
+                calibrate_loop_delay,
+                ..
             }
             | Self::Network {
-                tx_sample_delay, ..
-            } => *tx_sample_delay,
-            _ => None,
+                calibrate_loop_delay,
+                ..
+            } => *calibrate_loop_delay,
+            _ => false,
         }
     }
 
@@ -1017,11 +1028,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_radio_settings_translate_and_retired_keys_are_ignored() {
+    fn radio_delay_settings_reach_the_hardware_config_and_retired_keys_are_ignored() {
         let radio: RadioConfig = serde_json::from_value(serde_json::json!({
             "kind": "network",
             "addr": "127.0.0.1:50710",
             "tick_rate": 39_321_600,
+            "rx_to_tx_delay_ns": -14_038,
+            "calibrate_loop_delay": true,
             "tx_sample_delay": -70,
             "rx_sample_delay": 17,
             "rx_batch_pcgs": 4,
@@ -1030,19 +1043,18 @@ mod tests {
         }))
         .unwrap();
         let hardware = serde_json::to_value(radio.hardware_config().unwrap()).unwrap();
-        assert_eq!(
-            hardware["rx_to_tx_delay_ns"],
-            cdma_common::radio::tx_delay_samples_to_ns(-70)
-        );
+        assert_eq!(hardware["rx_to_tx_delay_ns"], -14_038);
         assert_eq!(hardware["tick_rate"], 39_321_600);
-        for key in BTS_ONLY_RADIO_FIELDS
-            .iter()
-            .chain(&["rx_batch_pcgs", "traffic_rx_continuity"])
-        {
+        for key in BTS_ONLY_RADIO_FIELDS.iter().chain(&[
+            "rx_batch_pcgs",
+            "traffic_rx_continuity",
+            "tx_sample_delay",
+            "rx_sample_delay",
+        ]) {
             assert!(hardware.get(key).is_none());
         }
-        assert_eq!(radio.tx_sample_delay(), Some(-70));
-        assert_eq!(radio.rx_sample_delay(), 17);
+        assert_eq!(radio.rx_to_tx_delay_ns(), Some(-14_038));
+        assert!(radio.calibrates_loop_delay());
     }
 
     #[test]

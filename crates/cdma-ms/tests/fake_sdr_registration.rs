@@ -18,11 +18,10 @@ const FAKE_BTS_SHUTDOWN_BUDGET: Duration = Duration::from_secs(10);
 // Concurrent real-time BTS and mobile pairs starve each other on small CI runners.
 static FAKE_SDR_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn calibration(tx_delay_samples: i64) -> TxCalibration {
+fn calibration() -> TxCalibration {
     TxCalibration {
         tx_reference_dbm: 0.0,
         estimated_full_scale_dbm: None,
-        tx_delay_samples,
         power_control: false,
         peak_limit: 0.8,
         relative_access_power: false,
@@ -30,9 +29,8 @@ fn calibration(tx_delay_samples: i64) -> TxCalibration {
     }
 }
 
-async fn run_registration(group_delay_chips: i64, tx_delay_samples: i64, pilot_pn: u16) -> bool {
-    run_registration_with_calibration(group_delay_chips, pilot_pn, calibration(tx_delay_samples))
-        .await
+async fn run_registration(group_delay_chips: i64, pilot_pn: u16) -> bool {
+    run_registration_with_calibration(group_delay_chips, pilot_pn, calibration()).await
 }
 
 async fn run_registration_with_calibration(
@@ -41,8 +39,13 @@ async fn run_registration_with_calibration(
     calibration: TxCalibration,
 ) -> bool {
     let _serial = FAKE_SDR_SERIAL.lock().await;
-    let (radio, mut node) =
-        support::boot_fake_sdr_with_pilot_pn(4_000_000, group_delay_chips, calibration, pilot_pn);
+    let (radio, mut node) = support::boot_fake_sdr_with_pilot_pn(
+        4_000_000,
+        group_delay_chips,
+        true,
+        calibration,
+        pilot_pn,
+    );
 
     let esn: u32 = 0x4CDC_1D09;
     let ms = MobileStation::start(
@@ -77,7 +80,7 @@ async fn run_registration_with_calibration(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fake_sdr_registers_with_reduced_peak_and_relative_access_ramp() {
-    let mut calibration = calibration(0);
+    let mut calibration = calibration();
     calibration.peak_limit = 0.4;
     calibration.relative_access_power = true;
     calibration.access_initial_backoff_db = 12.0;
@@ -88,18 +91,17 @@ async fn fake_sdr_registers_with_reduced_peak_and_relative_access_ramp() {
 async fn fake_sdr_registers_with_no_group_delay() {
     let _ = env_logger::builder().is_test(true).try_init();
     assert!(
-        run_registration(0, 0, 0).await,
+        run_registration(0, 0).await,
         "MS should register over the fake SDR with the reverse placed by hardware time"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fake_sdr_registers_with_group_delay_cancelled_by_tx_delay() {
+async fn fake_sdr_registers_with_a_loop_delay_the_radio_reports() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let os = (support::SAMPLE_RATE_HZ / support::CHIP_RATE_HZ) as i64;
     assert!(
-        run_registration(1, -os, 0).await,
-        "a group delay cancelled by tx_delay should still register"
+        run_registration(1, 0).await,
+        "a loop delay the radio reports should be canceled"
     );
 }
 
@@ -107,7 +109,7 @@ async fn fake_sdr_registers_with_group_delay_cancelled_by_tx_delay() {
 async fn fake_sdr_registers_with_pilot_pn_510() {
     let _ = env_logger::builder().is_test(true).try_init();
     assert!(
-        run_registration(0, 0, 510).await,
+        run_registration(0, 510).await,
         "MS should register over the fake SDR at pilot PN 510"
     );
 }
@@ -118,7 +120,7 @@ async fn fake_sdr_delivers_mo_sms_over_hardware_time() {
     let _serial = FAKE_SDR_SERIAL.lock().await;
     let esn: u32 = 0x4CDC_1D09;
 
-    let (radio, mut node) = support::boot_fake_sdr(6_000_000, 0, calibration(0));
+    let (radio, mut node) = support::boot_fake_sdr(6_000_000, 0, calibration());
 
     let ms = MobileStation::start(
         Box::new(radio),

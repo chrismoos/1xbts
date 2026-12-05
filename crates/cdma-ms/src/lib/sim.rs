@@ -139,7 +139,7 @@ fn rx_settings(pilot_pn: u16) -> bts::RxSettings {
         traffic_rx_removals: None,
         overhead_mcc: 0x03ff,
         overhead_imsi_11_12: 0x7f,
-        rx_sample_delay: 0,
+        rx_delay_ns: 0,
         tx_rx_anchor: None,
         reverse_access_finger_pool_size: 1,
         global_finger_pool_size: 1,
@@ -835,9 +835,10 @@ struct FakeSdrShared {
     chip_rate: u64,
     oversample: u64,
     /// Extra one-way group delay applied to reverse samples, in chips. Models
-    /// the radio's receive-to-transmit latency plus cable/air delay the mobile
-    /// cannot observe, so a correct `tx_delay_samples` calibration cancels it.
+    /// the radio's loop delay, which the radio reports when `reports_loop_delay`
+    /// is set.
     group_delay_chips: i64,
+    reports_loop_delay: bool,
     on_channel: AtomicBool,
 }
 
@@ -957,6 +958,12 @@ impl RadioTx for FakeSdrTx {
     fn end_burst(&mut self) -> Result<(), RadioError> {
         Ok(())
     }
+    fn rx_to_tx_delay_ns(&self) -> Option<i64> {
+        const NANOS_PER_SECOND: i64 = 1_000_000_000;
+        self.shared.reports_loop_delay.then(|| {
+            -self.shared.group_delay_chips * NANOS_PER_SECOND / self.shared.chip_rate as i64
+        })
+    }
     fn tx_sample_rate_hz(&self) -> f64 {
         (self.shared.chip_rate * self.shared.oversample) as f64
     }
@@ -1060,12 +1067,13 @@ pub fn boot_fake_sdr(
     group_delay_chips: i64,
     calibration: TxCalibration,
 ) -> (SdrRadio, FakeSdrNode) {
-    boot_fake_sdr_with_pilot_pn(bts_blocks, group_delay_chips, calibration, PILOT_PN)
+    boot_fake_sdr_with_pilot_pn(bts_blocks, group_delay_chips, true, calibration, PILOT_PN)
 }
 
 pub fn boot_fake_sdr_with_pilot_pn(
     bts_blocks: usize,
     group_delay_chips: i64,
+    reports_loop_delay: bool,
     calibration: TxCalibration,
     pilot_pn: u16,
 ) -> (SdrRadio, FakeSdrNode) {
@@ -1089,6 +1097,7 @@ pub fn boot_fake_sdr_with_pilot_pn(
         chip_rate: CHIP_RATE_HZ as u64,
         oversample: (SAMPLE_RATE_HZ / CHIP_RATE_HZ) as u64,
         group_delay_chips,
+        reports_loop_delay,
         on_channel: AtomicBool::new(true),
     });
 

@@ -71,9 +71,6 @@ pub struct TxCalibration {
     pub tx_reference_dbm: f32,
     /// Approximate RF connector power for unit-RMS samples, for reporting only.
     pub estimated_full_scale_dbm: Option<f32>,
-    /// Samples added to the receive-timeline position of every burst, to
-    /// cancel the radio's own receive-to-transmit delay.
-    pub tx_delay_samples: i64,
     pub power_control: bool,
     /// Maximum complex sample magnitude sent to the SDR.
     pub peak_limit: f32,
@@ -84,6 +81,5 @@ pub struct TxCalibration {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TxTrim {
     pub tx_reference_dbm: Option<f32>,
-    pub tx_delay_samples: Option<i64>,
     pub power_control: Option<bool>,
 }

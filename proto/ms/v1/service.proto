@@ -243,15 +243,15 @@ message PrlVerdictResponse {
 }
 
 message TxCalibrationTrim {
+  reserved 2;
   optional double tx_reference_dbm = 1;
-  optional int64 tx_delay_samples = 2;
   optional bool power_control = 3;
 }
 
 message TxCalibrationState {
   bool supported = 1;
+  reserved 3;
   double tx_reference_dbm = 2;
-  int64 tx_delay_samples = 3;
   bool power_control = 4;
 }
 

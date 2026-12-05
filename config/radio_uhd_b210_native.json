@@ -13,7 +13,5 @@
   "rx_gain_db": 30.0,
   "rx_max_gain_db": 76.0,
   "rx_max_gain_reference_dbm": -65.0,
-  "rx_power_adj": 0.0,
-  "rx_sample_delay": 50,
-  "tx_sample_delay": -65
+  "rx_power_adj": 0.0
 }

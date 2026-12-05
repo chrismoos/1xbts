@@ -337,23 +337,15 @@ pub async fn run(args: ConsoleArgs) -> Result<(), Box<dyn std::error::Error + Se
                     [] => Some(TxCalibrationTrim::default()),
                     ["tx", v] => v.parse::<f64>().ok().map(|dbm| TxCalibrationTrim {
                         tx_reference_dbm: Some(dbm),
-                        tx_delay_samples: None,
-                        power_control: None,
-                    }),
-                    ["delay", v] => v.parse::<i64>().ok().map(|n| TxCalibrationTrim {
-                        tx_reference_dbm: None,
-                        tx_delay_samples: Some(n),
                         power_control: None,
                     }),
                     ["control", v] => match *v {
                         "on" => Some(TxCalibrationTrim {
                             tx_reference_dbm: None,
-                            tx_delay_samples: None,
                             power_control: Some(true),
                         }),
                         "off" => Some(TxCalibrationTrim {
                             tx_reference_dbm: None,
-                            tx_delay_samples: None,
                             power_control: Some(false),
                         }),
                         _ => None,
@@ -368,9 +360,8 @@ pub async fn run(args: ConsoleArgs) -> Result<(), Box<dyn std::error::Error + Se
                             let c = r.into_inner();
                             if c.supported {
                                 format!(
-                                    "tx calibration: reference {:.1} dBm, delay {} samples, power control {}",
+                                    "tx calibration: reference {:.1} dBm, power control {}",
                                     c.tx_reference_dbm,
-                                    c.tx_delay_samples,
                                     if c.power_control { "on" } else { "off" }
                                 )
                             } else {
@@ -378,7 +369,7 @@ pub async fn run(args: ConsoleArgs) -> Result<(), Box<dyn std::error::Error + Se
                             }
                         })
                         .map_err(|e| e.message().to_string()),
-                    None => Err("usage: power [tx <dbm> | delay <samples> | control on|off]".to_string()),
+                    None => Err("usage: power [tx <dbm> | control on|off]".to_string()),
                 }
             }
             "dump" => match (

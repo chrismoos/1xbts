@@ -300,6 +300,8 @@ pub struct SdrRadio {
     rx: Option<Box<dyn RadioRx>>,
     tx: Option<Box<dyn RadioTx>>,
     tick_rate: u64,
+    /// TX-to-RX loop delay of the radio in ticks.
+    rx_delay_ticks: i64,
     shared: Arc<Shared>,
     rx_commands: Option<Sender<RxCommand>>,
     tx_commands: Option<Sender<TxCommand>>,
@@ -311,6 +313,20 @@ pub struct SdrRadio {
     traffic_timeline: TrafficTimeline,
     transmit_carrier: TransmitCarrier,
     forward_discontinuity: bool,
+}
+
+const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+/// The loop delay the radio reports, in ticks. A radio that reports none has
+/// zero.
+fn rx_delay_ticks(tx: &dyn RadioTx, tick_rate: u64) -> i64 {
+    loop_delay_ticks(tx.rx_to_tx_delay_ns(), tick_rate)
+}
+
+fn loop_delay_ticks(rx_to_tx_delay_ns: Option<i64>, tick_rate: u64) -> i64 {
+    let delay_ns = i128::from(rx_to_tx_delay_ns.map_or(0, i64::saturating_neg));
+    let scaled = delay_ns * i128::from(tick_rate);
+    ((scaled + scaled.signum() * (NANOS_PER_SECOND / 2)) / NANOS_PER_SECOND) as i64
 }
 
 impl SdrRadio {
@@ -355,33 +371,27 @@ impl SdrRadio {
             calibration.tx_reference_dbm = reference_dbm;
             calibration.estimated_full_scale_dbm = Some(reference_dbm);
         }
-        calibration.tx_delay_samples = config
-            .tx_sample_delay()
-            .or_else(|| {
-                radio
-                    .rx_to_tx_delay_ns()
-                    .map(cdma_common::radio::tx_delay_ns_to_samples)
-            })
-            .unwrap_or(calibration.tx_delay_samples);
         let rx_reference_dbm = radio.rx_reference_dbm();
         radio.set_tx_bandwidth(TX_BANDWIDTH_HZ)?;
         radio.set_tx_sample_rate(sample_rate_hz)?;
         let tick_rate = radio.tick_rate();
         let (mut tx, rx) = radio.split()?;
+        // The radio measures its loop delay on the first TX tune.
         tx.set_tx_frequency_hz(reverse_hz)?;
+        let rx_delay_ticks = rx_delay_ticks(tx.as_ref(), tick_rate);
         let mut rx = rx.ok_or_else(|| Error::from("the radio provides no receiver"))?;
         rx.set_rx_frequency(forward_hz)?;
         let estimated_reference = calibration
             .estimated_full_scale_dbm
             .map_or_else(|| "unavailable".to_string(), |dbm| format!("{dbm:.1} dBm"));
         log::info!(
-            "sdr_radio: forward {:.3} MHz, reverse {:.3} MHz, tx power control {} reference {:.1} dBm, estimated full-scale {}, tx delay {} samples, peak {:.2}, relative access power {} initial backoff {:.1} dB",
+            "sdr_radio: forward {:.3} MHz, reverse {:.3} MHz, tx power control {} reference {:.1} dBm, estimated full-scale {}, radio loop delay {} ticks, peak {:.2}, relative access power {} initial backoff {:.1} dB",
             forward_hz / 1e6,
             reverse_hz / 1e6,
             calibration.power_control,
             calibration.tx_reference_dbm,
             estimated_reference,
-            calibration.tx_delay_samples,
+            rx_delay_ticks,
             calibration.peak_limit,
             calibration.relative_access_power,
             calibration.access_initial_backoff_db
@@ -394,6 +404,7 @@ impl SdrRadio {
             rx: Some(rx),
             tx: Some(tx),
             tick_rate,
+            rx_delay_ticks,
             shared: Arc::new(Shared::new()),
             rx_commands: None,
             tx_commands: None,
@@ -415,6 +426,7 @@ impl SdrRadio {
         sample_rate_hz: f64,
         calibration: TxCalibration,
     ) -> Self {
+        let rx_delay_ticks = rx_delay_ticks(tx.as_ref(), tick_rate);
         SdrRadio {
             sample_rate_hz,
             forward_hz: 0.0,
@@ -423,6 +435,7 @@ impl SdrRadio {
             rx: Some(rx),
             tx: Some(tx),
             tick_rate,
+            rx_delay_ticks,
             shared: Arc::new(Shared::new()),
             rx_commands: None,
             tx_commands: None,
@@ -904,11 +917,10 @@ impl Radio for SdrRadio {
             );
             return;
         };
-        let position = burst.stream_sample_start as i128
-            + self.calibration.tx_delay_samples as i128
-            - anchor_sample as i128;
-        let mut tick =
-            anchor_tick as i128 + (position as f64 * self.ticks_per_sample()).round() as i128;
+        let position = burst.stream_sample_start as i128 - anchor_sample as i128;
+        // RX timestamps lag TX by the loop delay.
+        let mut tick = anchor_tick as i128 - i128::from(self.rx_delay_ticks)
+            + (position as f64 * self.ticks_per_sample()).round() as i128;
         log::debug!(
             "sdr_radio: {} burst {} samples past the timing anchor",
             burst.label,
@@ -1023,16 +1035,12 @@ impl Radio for SdrRadio {
         if let Some(v) = trim.tx_reference_dbm {
             self.calibration.tx_reference_dbm = v;
         }
-        if let Some(v) = trim.tx_delay_samples {
-            self.calibration.tx_delay_samples = v;
-        }
         if let Some(v) = trim.power_control {
             self.calibration.power_control = v;
         }
         log::info!(
-            "sdr_radio: tx reference {:.1} dBm, tx delay {} samples, power control {}",
+            "sdr_radio: tx reference {:.1} dBm, power control {}",
             self.calibration.tx_reference_dbm,
-            self.calibration.tx_delay_samples,
             self.calibration.power_control
         );
         Ok(())
@@ -1276,7 +1284,6 @@ mod tests {
         TxCalibration {
             tx_reference_dbm: 0.0,
             estimated_full_scale_dbm: None,
-            tx_delay_samples: 0,
             power_control: false,
             peak_limit: 0.8,
             relative_access_power: false,
@@ -1417,6 +1424,14 @@ mod tests {
                 TxEvent::Enable(false)
             ]
         );
+    }
+
+    #[test]
+    fn the_reported_loop_delay_converts_to_ticks_the_rx_timeline_is_moved_back_by() {
+        assert_eq!(loop_delay_ticks(Some(-14_030), 39_321_600), 552);
+        assert_eq!(loop_delay_ticks(Some(-14_030), 1_000_000_000), 14_030);
+        assert_eq!(loop_delay_ticks(Some(0), 39_321_600), 0);
+        assert_eq!(loop_delay_ticks(None, 39_321_600), 0);
     }
 
     #[test]

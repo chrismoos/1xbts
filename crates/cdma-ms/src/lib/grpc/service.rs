@@ -440,7 +440,6 @@ impl MsService for MsServiceImpl {
         let req = request.into_inner();
         let trim = crate::radio::TxTrim {
             tx_reference_dbm: req.tx_reference_dbm.map(|v| v as f32),
-            tx_delay_samples: req.tx_delay_samples,
             power_control: req.power_control,
         };
         let cal = self
@@ -451,13 +450,11 @@ impl MsService for MsServiceImpl {
             Some(c) => TxCalibrationState {
                 supported: true,
                 tx_reference_dbm: c.tx_reference_dbm as f64,
-                tx_delay_samples: c.tx_delay_samples,
                 power_control: c.power_control,
             },
             None => TxCalibrationState {
                 supported: false,
                 tx_reference_dbm: 0.0,
-                tx_delay_samples: 0,
                 power_control: false,
             },
         }))

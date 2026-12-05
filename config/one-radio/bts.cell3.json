@@ -16,8 +16,7 @@
     "data_host": "127.0.0.1",
     "samples_per_packet": 2200,
     "transport": "udp",
-    "rx_enabled": true,
-    "rx_sample_delay": 50
+    "rx_enabled": true
   },
   "iq_capture_dir": "captures-cell3",
   "overhead": {

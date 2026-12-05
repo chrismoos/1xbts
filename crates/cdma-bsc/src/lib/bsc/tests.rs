@@ -9520,6 +9520,20 @@ async fn implicit_registration_waits_for_assignment_and_preserves_prior_status()
 }
 
 #[tokio::test]
+async fn first_access_message_records_access_delay_for_a_new_mobile() {
+    let mut bsc = test_bsc_with_max_slot_cycle_index(2);
+    let mut event = test_registration_event_with_esn(0x1234_5678, 0);
+    event.access_signal.serving_one_way_delay_100ns = Some(7);
+    super::access::AccessService.ensure_registered(&mut bsc, &event);
+    let reading = bsc.mobiles[0]
+        .access_delay
+        .as_ref()
+        .expect("access delay from the first access message");
+    assert_eq!(reading.cell, TEST_CELL);
+    assert_eq!(reading.one_way_delay_100ns, 7);
+}
+
+#[tokio::test]
 async fn traffic_activity_does_not_extend_common_channel_duplicate_lifetime() {
     let mut bsc = test_bsc_with_max_slot_cycle_index(2);
     let mut event = test_registration_event_with_esn(0x1234_5678, 0);

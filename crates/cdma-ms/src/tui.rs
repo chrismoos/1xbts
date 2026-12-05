@@ -10,8 +10,8 @@ use crossterm::style::{
     Color as CtColor, Print, ResetColor, SetBackgroundColor, SetForegroundColor,
 };
 use crossterm::terminal::{
-    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, ScrollUp, disable_raw_mode,
-    enable_raw_mode, size as terminal_size,
+    BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+    LeaveAlternateScreen, ScrollUp, disable_raw_mode, enable_raw_mode, size as terminal_size,
 };
 use crossterm::{ExecutableCommand, queue};
 use ratatui::Terminal;
@@ -365,7 +365,7 @@ pub async fn run(args: TuiArgs) -> Result<(), Error> {
     }
 
     setup_terminal(&stdio)?;
-    let mut panel: Option<Terminal<CrosstermBackend<std::fs::File>>> = None;
+    let mut panel: Option<Terminal<CrosstermBackend<io::BufWriter<std::fs::File>>>> = None;
     let mut current = Mode::Shell;
     let mut live = LiveState::default();
     let mut last_sig: Option<String> = None;
@@ -389,7 +389,10 @@ pub async fn run(args: TuiArgs) -> Result<(), Error> {
                     Mode::Stats | Mode::Logs => {
                         out.execute(EnterAlternateScreen)?;
                         panel = Some(Terminal::new(CrosstermBackend::new(
-                            stdio.stdout.try_clone()?,
+                            io::BufWriter::with_capacity(
+                                FRAME_BUFFER_BYTES,
+                                stdio.stdout.try_clone()?,
+                            ),
                         ))?);
                     }
                 }
@@ -401,7 +404,8 @@ pub async fn run(args: TuiArgs) -> Result<(), Error> {
                     let (term_w, term_h) = stdio.size();
                     let term_w = term_w.max(1);
                     let term_h = term_h.max(1);
-                    let mut out = stdio.stdout.try_clone()?;
+                    let mut out = Vec::new();
+                    queue!(out, BeginSynchronizedUpdate)?;
                     if app.clear_screen {
                         queue!(
                             out,
@@ -419,15 +423,21 @@ pub async fn run(args: TuiArgs) -> Result<(), Error> {
                         live = paint_shell(&mut out, &mut app, term_w, term_h, &live, &lines)?;
                         last_sig = Some(sig);
                     }
+                    queue!(out, EndSynchronizedUpdate)?;
+                    let mut terminal = &stdio.stdout;
+                    terminal.write_all(&out)?;
+                    terminal.flush()?;
                 }
-                Mode::Stats => {
+                Mode::Stats | Mode::Logs => {
                     if let Some(p) = panel.as_mut() {
-                        p.draw(|f| render_stats(f, &app))?;
-                    }
-                }
-                Mode::Logs => {
-                    if let Some(p) = panel.as_mut() {
-                        p.draw(|f| render_logs(f, &app))?;
+                        queue!(p.backend_mut(), BeginSynchronizedUpdate)?;
+                        if current == Mode::Stats {
+                            p.draw(|f| render_stats(f, &app))?;
+                        } else {
+                            p.draw(|f| render_logs(f, &app))?;
+                        }
+                        queue!(p.backend_mut(), EndSynchronizedUpdate)?;
+                        p.backend_mut().flush()?;
                     }
                 }
             }
@@ -542,16 +552,27 @@ fn paint_shell(
         });
     }
 
-    // Erase only when the live region moves to avoid flicker. Explicit scrolling avoids dependence on DECSTBM.
-    let scrolled: u16 = committed
+    let committed_total: u16 = committed
         .iter()
         .map(|line| committed_rows(line, term_w))
-        .sum::<u16>()
-        .min(top);
+        .sum();
+    let scrolled = committed_total.min(top);
+    // Committed rows past the top of the live region overwrite it.
+    let moved = prev.widths.len() != lines.len()
+        || prev.lines.len() != lines.len()
+        || prev.term_width != term_w
+        || prev.term_height != term_h
+        || prev.top != top
+        || committed_total > top;
+    // Without synchronized updates a terminal can show part of a frame. A scroll limited
+    // to the rows above the live region keeps the live rows from blanking mid-frame.
+    let scroll_region = scrolled > 0 && !moved;
+    if scroll_region {
+        queue!(out, Print(format!("\x1b[1;{top}r")))?;
+    }
     if scrolled > 0 {
         queue!(out, ScrollUp(scrolled))?;
     }
-    let moved = prev.term_width != term_w || prev.term_height != term_h || prev.top != top;
     if !prev.widths.is_empty() && moved {
         let erase_from = prev.top.min(term_h.saturating_sub(1));
         queue!(out, MoveTo(0, erase_from), Clear(ClearType::FromCursorDown))?;
@@ -563,10 +584,17 @@ fn paint_shell(
         emit_committed_line(out, line)?;
         row = row.saturating_add(committed_rows(line, term_w));
     }
+    if scroll_region {
+        queue!(out, Print(RESET_SCROLL_REGION))?;
+    }
 
     let bgs = [LINE, BG, BAR_BG, BAR_BG];
     let mut widths = Vec::with_capacity(lines.len());
     for (i, line) in lines.iter().enumerate() {
+        if !moved && prev.lines[i] == line_text[i] {
+            widths.push(prev.widths[i]);
+            continue;
+        }
         queue!(out, MoveTo(0, top + i as u16))?;
         widths.push(emit_bar_line(out, line, term_w, bgs[i])?);
     }
@@ -1512,6 +1540,9 @@ fn capture_stdio(log_tx: mpsc::UnboundedSender<Vec<u8>>) -> io::Result<StdioCapt
     Ok(stdio)
 }
 
+/// A frame written in pieces shows the terminal a half-drawn screen.
+const FRAME_BUFFER_BYTES: usize = 1 << 16;
+
 /// DECSTBM without parameters restores whole-screen scrolling.
 const RESET_SCROLL_REGION: &str = "\x1b[r";
 
@@ -1948,6 +1979,35 @@ mod tests {
             !buf.windows(3).any(|b| b == b"\x1b[J"),
             "a transcript flush wiped the live region, which makes the bars blink"
         );
+    }
+
+    #[test]
+    fn a_partly_drawn_commit_leaves_the_live_rows_intact() {
+        let (w, h) = (100u16, 24u16);
+        let mut app = sample_app();
+        let lines = shell_lines(&app, w);
+        let mut first = Vec::new();
+        let live = paint_shell(&mut first, &mut app, w, h, &LiveState::default(), &lines).unwrap();
+        let mut vt = Vt::new(w, h);
+        vt.feed(&first);
+        let live_rows = |vt: &Vt| vt.visible()[usize::from(live.top)..].to_vec();
+        let before = live_rows(&vt);
+
+        app.push(Line::from("  state idle -> system_access".to_string()));
+        let lines = shell_lines(&app, w);
+        let mut commit = Vec::new();
+        paint_shell(&mut commit, &mut app, w, h, &live, &lines).unwrap();
+        for end in 0..=commit.len() {
+            let mut partial = Vt::new(w, h);
+            partial.feed(&first);
+            partial.feed(&commit[..end]);
+            assert_eq!(
+                live_rows(&partial),
+                before,
+                "after {end} of {} bytes",
+                commit.len()
+            );
+        }
     }
 
     #[test]

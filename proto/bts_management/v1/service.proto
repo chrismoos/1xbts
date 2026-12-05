@@ -247,6 +247,13 @@ message ReversePowerControlEntry {
   // Forward traffic-channel Walsh code the state belongs to.
   uint32 walsh_code = 1;
   bsc.v1.TrafficChannelPower power = 2;
+  // One-way delay between the cell and the mobile from the reverse traffic
+  // receiver's timing, averaged over one second. Negative when the mobile
+  // transmits ahead of the cell's timing. Absent until the receiver has
+  // reported a full second.
+  optional float one_way_delay_ns = 3;
+  // Milliseconds since the Unix epoch when one_way_delay_ns was completed.
+  optional uint64 one_way_delay_measured_at_ms = 4;
 }
 
 // Collection of reverse power-control snapshots for active traffic channels.

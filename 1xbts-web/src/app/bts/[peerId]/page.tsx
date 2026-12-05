@@ -37,6 +37,7 @@ import { CellKind, type ReversePowerControlEntry } from "@/lib/proto/bts_managem
 import type { FemtoCellStatus } from "@/lib/proto/femto_management/v1/service";
 import { apiFetch } from "@/lib/api-client";
 import { ErrorNotice } from "@/components/error-notice";
+import { CellDistanceMap } from "@/components/cell-distance";
 
 type ServedMobile = MobileInfo;
 
@@ -441,6 +442,8 @@ export default function BtsDetailPage({
           </div>
         </>
       )}
+
+      {!isFemto && <CellDistanceMap cell={cell} mobiles={mobiles} />}
     </div>
   );
 }

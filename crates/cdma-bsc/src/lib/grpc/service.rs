@@ -278,10 +278,8 @@ impl BscServiceImpl {
 
     /// Reverse power-control state for every reachable cell, keyed by cell and
     /// traffic Walsh code. One request per cell replaces a lookup per mobile.
-    async fn reverse_power_by_cell_walsh(
-        &self,
-    ) -> HashMap<(AccessCellId, u8), proto::TrafficChannelPower> {
-        let mut by_cell_walsh = HashMap::new();
+    async fn reverse_power_by_cell_walsh(&self) -> BtsTrafficMeasurements {
+        let mut by_cell_walsh = BtsTrafficMeasurements::default();
         for entry in self.state.bts.entries() {
             let Some(mut client) = entry.oam() else {
                 continue;
@@ -304,8 +302,20 @@ impl BscServiceImpl {
                 let Ok(walsh) = u8::try_from(item.walsh_code) else {
                     continue;
                 };
+                if let (Some(one_way_delay_ns), Some(measured_at_ms)) =
+                    (item.one_way_delay_ns, item.one_way_delay_measured_at_ms)
+                {
+                    by_cell_walsh.delay.insert(
+                        (cell, walsh),
+                        proto::TrafficDelay {
+                            cell: Some(to_proto_cell_id(cell)),
+                            one_way_delay_ns,
+                            measured_at_ms,
+                        },
+                    );
+                }
                 if let Some(power) = item.power {
-                    by_cell_walsh.insert((cell, walsh), power);
+                    by_cell_walsh.power.insert((cell, walsh), power);
                 }
             }
         }
@@ -369,6 +379,13 @@ impl BscServiceImpl {
 /// The BTS measures the reverse link and owns those fields. The BSC drives
 /// the forward outer loop from PMRM reports. `power_history` stays empty
 /// because it accumulates per mobile rather than per traffic channel.
+/// What each cell measures on its traffic channels, by cell and Walsh code.
+#[derive(Default)]
+struct BtsTrafficMeasurements {
+    power: HashMap<(AccessCellId, u8), proto::TrafficChannelPower>,
+    delay: HashMap<(AccessCellId, u8), proto::TrafficDelay>,
+}
+
 fn merge_bsc_power_fields(
     mut power: proto::TrafficChannelPower,
     bsc: Option<&TrafficChannelPowerSnapshot>,
@@ -1695,9 +1712,13 @@ impl BscService for BscServiceImpl {
                     let traffic_power = m
                         .traffic_walsh_code
                         .zip(cell)
-                        .and_then(|(walsh, cell)| bts_power.get(&(cell, walsh)).cloned())
+                        .and_then(|(walsh, cell)| bts_power.power.get(&(cell, walsh)).cloned())
                         .map(|power| merge_bsc_power_fields(power, m.traffic_power.as_ref()))
                         .or_else(|| m.traffic_power.as_ref().map(to_proto_traffic_channel_power));
+                    let traffic_delay = m
+                        .traffic_walsh_code
+                        .zip(cell)
+                        .and_then(|(walsh, cell)| bts_power.delay.get(&(cell, walsh)).cloned());
                     proto::MobileInfo {
                         address: m.address,
                         page_address: m.page_address,
@@ -1735,6 +1756,13 @@ impl BscService for BscServiceImpl {
                             to_proto_access_signal(reading, m.access_rx_reference_dbm)
                         }),
                         recent_access_eb_nt_db: m.recent_access_eb_nt_db.clone(),
+                        traffic_delay,
+                        access_delay: m.access_delay.as_ref().map(|reading| proto::AccessDelay {
+                            cell: Some(to_proto_cell_id(reading.cell)),
+                            one_way_delay_100ns: u32::from(reading.one_way_delay_100ns),
+                            message: reading.message.clone(),
+                            measured_at_ms: reading.measured_at_ms,
+                        }),
                         soft_handoff_legs: m
                             .soft_handoff_legs
                             .iter()
@@ -1820,7 +1848,7 @@ impl BscService for BscServiceImpl {
             if let Some(walsh) = m.traffic_walsh_code {
                 let channel_cell = m.serving_cell.or(default_cell);
                 let traffic_power = channel_cell
-                    .and_then(|cell| bts_power.get(&(cell, walsh)).cloned())
+                    .and_then(|cell| bts_power.power.get(&(cell, walsh)).cloned())
                     .map(|power| merge_bsc_power_fields(power, m.traffic_power.as_ref()))
                     .or_else(|| m.traffic_power.as_ref().map(to_proto_traffic_channel_power));
                 channels.push(proto::Channel {
@@ -2252,10 +2280,10 @@ impl BtsManagementService for BscServiceImpl {
                     .ok()
                     .and_then(|walsh| self.bsc_power_snapshot(cell_id, walsh));
                 ReversePowerControlEntry {
-                    walsh_code: entry.walsh_code,
                     power: entry
                         .power
                         .map(|power| merge_bsc_power_fields(power, bsc_snapshot.as_ref())),
+                    ..entry
                 }
             })
             .collect();

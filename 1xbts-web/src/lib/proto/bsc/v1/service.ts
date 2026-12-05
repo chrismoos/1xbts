@@ -1695,6 +1695,41 @@ export interface MobileInfo {
   softHandoffHistory: SoftHandoffEvent[];
   /** The cells the mobile was heard on. Oldest first. */
   cellHistory: CellHistoryEvent[];
+  /** Delay measured on the mobile's most recent access message. */
+  accessDelay?:
+    | AccessDelay
+    | undefined;
+  /**
+   * Delay from the reverse traffic receiver. Present while the serving cell
+   * reports one for the mobile's traffic channel.
+   */
+  trafficDelay?: TrafficDelay | undefined;
+}
+
+/**
+ * One-way delay between a cell and a mobile on a traffic channel, averaged
+ * over one second.
+ */
+export interface TrafficDelay {
+  cell:
+    | CellId
+    | undefined;
+  /** Negative when the mobile transmits ahead of the cell's timing. */
+  oneWayDelayNs: number;
+  measuredAtMs: number;
+}
+
+/** One-way delay between a cell and a mobile, measured on an access message. */
+export interface AccessDelay {
+  /** The cell that received the access message. */
+  cell:
+    | CellId
+    | undefined;
+  /** One-way delay in units of 100 ns (A.S0003-A §7.24). One unit is 30 m. */
+  oneWayDelay100ns: number;
+  /** Access message the delay was measured on, e.g. "Registration Message". */
+  message: string;
+  measuredAtMs: number;
 }
 
 /** A pilot other than the serving one that the mobile reported at an access. */
@@ -16315,6 +16350,8 @@ function createBaseMobileInfo(): MobileInfo {
     softHandoffLegs: [],
     softHandoffHistory: [],
     cellHistory: [],
+    accessDelay: undefined,
+    trafficDelay: undefined,
   };
 }
 
@@ -16414,6 +16451,12 @@ export const MobileInfo: MessageFns<MobileInfo> = {
     }
     for (const v of message.cellHistory) {
       CellHistoryEvent.encode(v!, writer.uint32(290).fork()).join();
+    }
+    if (message.accessDelay !== undefined) {
+      AccessDelay.encode(message.accessDelay, writer.uint32(298).fork()).join();
+    }
+    if (message.trafficDelay !== undefined) {
+      TrafficDelay.encode(message.trafficDelay, writer.uint32(306).fork()).join();
     }
     return writer;
   },
@@ -16683,6 +16726,22 @@ export const MobileInfo: MessageFns<MobileInfo> = {
           message.cellHistory.push(CellHistoryEvent.decode(reader, reader.uint32()));
           continue;
         }
+        case 37: {
+          if (tag !== 298) {
+            break;
+          }
+
+          message.accessDelay = AccessDelay.decode(reader, reader.uint32());
+          continue;
+        }
+        case 38: {
+          if (tag !== 306) {
+            break;
+          }
+
+          message.trafficDelay = TrafficDelay.decode(reader, reader.uint32());
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -16825,6 +16884,16 @@ export const MobileInfo: MessageFns<MobileInfo> = {
         : globalThis.Array.isArray(object?.cell_history)
         ? object.cell_history.map((e: any) => CellHistoryEvent.fromJSON(e))
         : [],
+      accessDelay: isSet(object.accessDelay)
+        ? AccessDelay.fromJSON(object.accessDelay)
+        : isSet(object.access_delay)
+        ? AccessDelay.fromJSON(object.access_delay)
+        : undefined,
+      trafficDelay: isSet(object.trafficDelay)
+        ? TrafficDelay.fromJSON(object.trafficDelay)
+        : isSet(object.traffic_delay)
+        ? TrafficDelay.fromJSON(object.traffic_delay)
+        : undefined,
     };
   },
 
@@ -16923,6 +16992,12 @@ export const MobileInfo: MessageFns<MobileInfo> = {
     if (message.cellHistory?.length) {
       obj.cellHistory = message.cellHistory.map((e) => CellHistoryEvent.toJSON(e));
     }
+    if (message.accessDelay !== undefined) {
+      obj.accessDelay = AccessDelay.toJSON(message.accessDelay);
+    }
+    if (message.trafficDelay !== undefined) {
+      obj.trafficDelay = TrafficDelay.toJSON(message.trafficDelay);
+    }
     return obj;
   },
 
@@ -16972,6 +17047,228 @@ export const MobileInfo: MessageFns<MobileInfo> = {
     message.softHandoffLegs = object.softHandoffLegs?.map((e) => SoftHandoffLeg.fromPartial(e)) || [];
     message.softHandoffHistory = object.softHandoffHistory?.map((e) => SoftHandoffEvent.fromPartial(e)) || [];
     message.cellHistory = object.cellHistory?.map((e) => CellHistoryEvent.fromPartial(e)) || [];
+    message.accessDelay = (object.accessDelay !== undefined && object.accessDelay !== null)
+      ? AccessDelay.fromPartial(object.accessDelay)
+      : undefined;
+    message.trafficDelay = (object.trafficDelay !== undefined && object.trafficDelay !== null)
+      ? TrafficDelay.fromPartial(object.trafficDelay)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseTrafficDelay(): TrafficDelay {
+  return { cell: undefined, oneWayDelayNs: 0, measuredAtMs: 0 };
+}
+
+export const TrafficDelay: MessageFns<TrafficDelay> = {
+  encode(message: TrafficDelay, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(10).fork()).join();
+    }
+    if (message.oneWayDelayNs !== 0) {
+      writer.uint32(21).float(message.oneWayDelayNs);
+    }
+    if (message.measuredAtMs !== 0) {
+      writer.uint32(24).uint64(message.measuredAtMs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): TrafficDelay {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseTrafficDelay();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 2: {
+          if (tag !== 21) {
+            break;
+          }
+
+          message.oneWayDelayNs = reader.float();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.measuredAtMs = longToNumber(reader.uint64());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): TrafficDelay {
+    return {
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+      oneWayDelayNs: isSet(object.oneWayDelayNs)
+        ? globalThis.Number(object.oneWayDelayNs)
+        : isSet(object.one_way_delay_ns)
+        ? globalThis.Number(object.one_way_delay_ns)
+        : 0,
+      measuredAtMs: isSet(object.measuredAtMs)
+        ? globalThis.Number(object.measuredAtMs)
+        : isSet(object.measured_at_ms)
+        ? globalThis.Number(object.measured_at_ms)
+        : 0,
+    };
+  },
+
+  toJSON(message: TrafficDelay): unknown {
+    const obj: any = {};
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    if (message.oneWayDelayNs !== 0) {
+      obj.oneWayDelayNs = message.oneWayDelayNs;
+    }
+    if (message.measuredAtMs !== 0) {
+      obj.measuredAtMs = Math.round(message.measuredAtMs);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<TrafficDelay>): TrafficDelay {
+    return TrafficDelay.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<TrafficDelay>): TrafficDelay {
+    const message = createBaseTrafficDelay();
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    message.oneWayDelayNs = object.oneWayDelayNs ?? 0;
+    message.measuredAtMs = object.measuredAtMs ?? 0;
+    return message;
+  },
+};
+
+function createBaseAccessDelay(): AccessDelay {
+  return { cell: undefined, oneWayDelay100ns: 0, message: "", measuredAtMs: 0 };
+}
+
+export const AccessDelay: MessageFns<AccessDelay> = {
+  encode(message: AccessDelay, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.cell !== undefined) {
+      CellId.encode(message.cell, writer.uint32(10).fork()).join();
+    }
+    if (message.oneWayDelay100ns !== 0) {
+      writer.uint32(16).uint32(message.oneWayDelay100ns);
+    }
+    if (message.message !== "") {
+      writer.uint32(26).string(message.message);
+    }
+    if (message.measuredAtMs !== 0) {
+      writer.uint32(32).uint64(message.measuredAtMs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): AccessDelay {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseAccessDelay();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.cell = CellId.decode(reader, reader.uint32());
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.oneWayDelay100ns = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.message = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.measuredAtMs = longToNumber(reader.uint64());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): AccessDelay {
+    return {
+      cell: isSet(object.cell) ? CellId.fromJSON(object.cell) : undefined,
+      oneWayDelay100ns: isSet(object.oneWayDelay100ns)
+        ? globalThis.Number(object.oneWayDelay100ns)
+        : isSet(object.one_way_delay_100ns)
+        ? globalThis.Number(object.one_way_delay_100ns)
+        : 0,
+      message: isSet(object.message) ? globalThis.String(object.message) : "",
+      measuredAtMs: isSet(object.measuredAtMs)
+        ? globalThis.Number(object.measuredAtMs)
+        : isSet(object.measured_at_ms)
+        ? globalThis.Number(object.measured_at_ms)
+        : 0,
+    };
+  },
+
+  toJSON(message: AccessDelay): unknown {
+    const obj: any = {};
+    if (message.cell !== undefined) {
+      obj.cell = CellId.toJSON(message.cell);
+    }
+    if (message.oneWayDelay100ns !== 0) {
+      obj.oneWayDelay100ns = Math.round(message.oneWayDelay100ns);
+    }
+    if (message.message !== "") {
+      obj.message = message.message;
+    }
+    if (message.measuredAtMs !== 0) {
+      obj.measuredAtMs = Math.round(message.measuredAtMs);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<AccessDelay>): AccessDelay {
+    return AccessDelay.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<AccessDelay>): AccessDelay {
+    const message = createBaseAccessDelay();
+    message.cell = (object.cell !== undefined && object.cell !== null) ? CellId.fromPartial(object.cell) : undefined;
+    message.oneWayDelay100ns = object.oneWayDelay100ns ?? 0;
+    message.message = object.message ?? "";
+    message.measuredAtMs = object.measuredAtMs ?? 0;
     return message;
   },
 };

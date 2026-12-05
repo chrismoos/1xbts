@@ -637,12 +637,17 @@ impl BtsManagementService for BtsManagementServiceImpl {
                 .power_control
                 .snapshots()
                 .iter()
-                .map(|snapshot| ReversePowerControlEntry {
-                    walsh_code: u32::from(snapshot.walsh_code),
-                    power: Some(to_proto_bts_reverse_power(
-                        snapshot,
-                        self.state.rx_reference_dbm,
-                    )),
+                .map(|snapshot| {
+                    let delay = self.state.power_control.traffic_delay(snapshot.walsh_code);
+                    ReversePowerControlEntry {
+                        walsh_code: u32::from(snapshot.walsh_code),
+                        power: Some(to_proto_bts_reverse_power(
+                            snapshot,
+                            self.state.rx_reference_dbm,
+                        )),
+                        one_way_delay_ns: delay.map(|delay| delay.one_way_delay_ns),
+                        one_way_delay_measured_at_ms: delay.map(|delay| delay.timestamp_ms),
+                    }
                 })
                 .collect(),
         }))

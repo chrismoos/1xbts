@@ -8181,7 +8181,7 @@ async fn test_e2e_rc1_reverse_preamble_triggers_crc_valid_bs_ack_order() -> Resu
                 traffic_rx_removals: None,
                 overhead_mcc: 0x03ff,
                 overhead_imsi_11_12: 0x7f,
-                rx_sample_delay: 0,
+                rx_delay_ns: 0,
                 tx_rx_anchor: None,
                 reverse_access_finger_pool_size: 1,
                 global_finger_pool_size: 1,
