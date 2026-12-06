@@ -38,9 +38,10 @@ mod values;
 pub use server::AcsServer;
 use split::split_request;
 use values::{
-    administrative_states, cwmp_timezone_value, cwmp_values_match, gps_degrees_minutes_to_decimal,
-    gps_distance_meters, gps_latlon_to_iana, gps_longitude_to_timezone, is_sensitive_parameter,
-    leaf_name,
+    REDACTED_LOG_VALUE, administrative_states, cwmp_timezone_value, cwmp_values_match,
+    gps_degrees_minutes_to_decimal, gps_distance_meters, gps_latlon_to_iana,
+    gps_longitude_to_timezone, is_sensitive_log_parameter, is_sensitive_parameter, leaf_name,
+    log_parameter_value,
 };
 
 const SESSION_COOKIE: &str = "1xbts-acs-session";
@@ -128,11 +129,7 @@ fn log_outgoing(feid: Option<&str>, action: &AcsAction) {
                 log::info!(
                     "ACS: [{feid}] -> SetParameterValues {} = {}",
                     parameter.name,
-                    if is_sensitive_parameter(&parameter.name) {
-                        "<redacted>"
-                    } else {
-                        &parameter.value
-                    }
+                    log_parameter_value(&parameter.name, &parameter.value)
                 );
             }
         }
@@ -273,7 +270,7 @@ impl AcsSession {
         let name = gps_latlon_to_iana(&latitude_reading, &longitude_reading);
         if name.is_none() {
             log::warn!(
-                "ACS: [{}] GPS {latitude_reading},{longitude_reading} did not resolve to a timezone",
+                "ACS: [{}] GPS position did not resolve to a timezone",
                 self.feid_tag()
             );
         }
@@ -1148,7 +1145,10 @@ impl AcsSession {
                     .filter(|parameter| !is_sensitive_parameter(&parameter.name))
                     .map(|parameter| {
                         let leaf = parameter.name.rsplit('.').next().unwrap_or(&parameter.name);
-                        format!("{leaf}={}", parameter.value)
+                        format!(
+                            "{leaf}={}",
+                            log_parameter_value(&parameter.name, &parameter.value)
+                        )
                     })
                     .collect::<Vec<_>>();
                 if !changed.is_empty() {
@@ -1463,11 +1463,7 @@ impl AcsSession {
                     .iter()
                     .map(|p| {
                         let leaf = p.name.rsplit('.').next().unwrap_or(&p.name);
-                        if is_sensitive_parameter(&p.name) {
-                            format!("{leaf}=[REDACTED]")
-                        } else {
-                            format!("{leaf}={}", p.value)
-                        }
+                        format!("{leaf}={}", log_parameter_value(&p.name, &p.value))
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -1497,7 +1493,10 @@ impl AcsSession {
                         "ACS: [{}] element {} = {}; applying bracketed config",
                         self.feid_tag(),
                         settle_param.as_deref().map(leaf_name).unwrap_or("status"),
-                        current.as_deref().unwrap_or("?")
+                        log_parameter_value(
+                            settle_param.as_deref().unwrap_or("status"),
+                            current.as_deref().unwrap_or("?"),
+                        )
                     );
                     self.send_bracket_config(stages, idx)
                 } else if polls > 0 {
@@ -1532,13 +1531,27 @@ impl AcsSession {
                 self.finish_or_read(discovery_query, status_query)
             }
             (phase, CwmpMessage::Fault(fault)) => {
+                let fault_string = if fault
+                    .parameter_faults
+                    .iter()
+                    .any(|parameter| is_sensitive_log_parameter(&parameter.parameter_name))
+                    || stages.get(self.stage).is_some_and(|stage| {
+                        stage
+                            .params
+                            .iter()
+                            .any(|parameter| is_sensitive_log_parameter(&parameter.name))
+                    }) {
+                    REDACTED_LOG_VALUE
+                } else {
+                    &fault.fault_string
+                };
                 for parameter in &fault.parameter_faults {
                     log::warn!(
                         "ACS: [{}] parameter fault {}: {} {}",
                         self.feid_tag(),
                         parameter.parameter_name,
                         parameter.fault_code,
-                        parameter.fault_string
+                        log_parameter_value(&parameter.parameter_name, &parameter.fault_string)
                     );
                 }
                 // A fault mid-bracket must still bring the element back up, not leave it admin-down.
@@ -1551,7 +1564,7 @@ impl AcsSession {
                                 "ACS: [{}] fault {} {} during bracketed stage; restoring admin up",
                                 self.feid_tag(),
                                 fault.fault_code,
-                                fault.fault_string
+                                fault_string
                             );
                             self.send_bracket_up(stages, idx, BracketStep::EndAfterRestore)
                         }
@@ -1566,7 +1579,7 @@ impl AcsSession {
                         "ACS: [{}] configuration read fault {} {}; applying provisioning stages",
                         self.feid_tag(),
                         fault.fault_code,
-                        fault.fault_string
+                        fault_string
                     );
                     self.derive_values(stages, &[]);
                     self.pending_parameters = self
@@ -1590,7 +1603,7 @@ impl AcsSession {
                         "ACS: [{}] AddObject fault {} {}; continuing with parameter provisioning",
                         self.feid_tag(),
                         fault.fault_code,
-                        fault.fault_string
+                        fault_string
                     );
                     self.continue_after_object(objects, stages, discovery_query, status_query)
                 } else if phase == AcsPhase::ObjectDeletionSent {
@@ -1598,7 +1611,7 @@ impl AcsSession {
                         "ACS: [{}] DeleteObject fault {} {}; attempting full object configuration",
                         self.feid_tag(),
                         fault.fault_code,
-                        fault.fault_string
+                        fault_string
                     );
                     self.send_next_stage(stages, self.stage + 1, discovery_query, status_query)
                 } else if matches!(
@@ -1619,7 +1632,7 @@ impl AcsSession {
                         self.feid_tag(),
                         self.stage,
                         fault.fault_code,
-                        fault.fault_string
+                        fault_string
                     );
                     self.recovering_unlock = true;
                     self.send_stage(stages, unlock)
@@ -1629,7 +1642,7 @@ impl AcsSession {
                         "ACS: [{}] CPE Fault in phase {phase:?}: {} {} -> EndSession",
                         self.feid_tag(),
                         fault.fault_code,
-                        fault.fault_string
+                        fault_string
                     );
                     self.phase = AcsPhase::Done;
                     AcsAction::EndSession
@@ -1652,6 +1665,9 @@ impl Default for AcsSession {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod logging_tests;
 
 #[cfg(test)]
 mod tests {

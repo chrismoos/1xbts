@@ -4,6 +4,8 @@ use chrono::{DateTime, NaiveDate};
 use std::sync::OnceLock;
 use tzf_rs::DefaultFinder;
 
+pub(super) const REDACTED_LOG_VALUE: &str = "<redacted>";
+
 pub(super) fn leaf_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
@@ -157,9 +159,61 @@ pub(super) fn is_sensitive_parameter(name: &str) -> bool {
     leaf.contains("password") || leaf.ends_with("securitykey") || leaf.ends_with("psk")
 }
 
+pub(super) fn is_sensitive_log_parameter(name: &str) -> bool {
+    let leaf = leaf_name(name).to_ascii_lowercase();
+    is_sensitive_parameter(name)
+        || leaf.contains("latitude")
+        || leaf.contains("longitude")
+        || matches!(leaf.as_str(), "lat" | "lon" | "lng")
+}
+
+pub(super) fn log_parameter_value<'a>(name: &str, value: &'a str) -> &'a str {
+    if is_sensitive_log_parameter(name) {
+        REDACTED_LOG_VALUE
+    } else {
+        value
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_redaction_handles_coordinate_names_and_preserves_operating_status() {
+        for name in [
+            "Vendor.GPSLatitude",
+            "Vendor.GPSLongitude",
+            "Vendor.aGPSReferenceLatitude",
+            "Vendor.aGPSReferenceLongitude",
+            "Device.Location.lAtItUdE",
+            "Device.Location.LONGITUDE",
+            "Device.Location.lat",
+            "Device.Location.lng",
+            "Device.Location.lon",
+            "Device.Password",
+            "Device.SecurityKey",
+            "Device.PSK",
+        ] {
+            assert_eq!(
+                log_parameter_value(name, "private value"),
+                REDACTED_LOG_VALUE,
+                "{name}"
+            );
+        }
+        for name in [
+            "Vendor.GPSGotFix",
+            "Vendor.TimingGood",
+            "Vendor.ChangedLocationDistance",
+            "Device.Radio.OperationalState",
+        ] {
+            assert_eq!(
+                log_parameter_value(name, "operating status"),
+                "operating status",
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn gps_longitude_maps_to_rough_local_time_zone() {
