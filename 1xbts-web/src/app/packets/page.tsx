@@ -1,5 +1,7 @@
 "use client";
 
+import { mobileHref } from "@/lib/mobile-identity";
+
 import { useLive } from "@/lib/live";
 import Link from "next/link";
 import { useMemo } from "react";
@@ -112,7 +114,7 @@ function SubscriberCell({ session, mobile }: { session: PacketSessionInfo; mobil
   return (
     <div>
       {mobile && name ? (
-        <Link href={`/mobiles/${encodeURIComponent(mobile.address)}`} className="font-semibold text-primary hover:underline">
+        <Link href={mobileHref(mobile)} className="font-semibold text-primary hover:underline">
           {name}
         </Link>
       ) : (

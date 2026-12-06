@@ -1,5 +1,7 @@
 "use client";
 
+import { baseStationHref } from "@/lib/base-station-identity";
+
 import Link from "next/link";
 import { Card } from "@/components/card";
 import { cellLabel } from "@/lib/cell";
@@ -67,7 +69,7 @@ export default function BaseStationsPage() {
                     className="border-border-subtle">
                     <td className="font-mono text-primary">
                       <Link
-                        href={`/base-stations/${encodeURIComponent(node.managementEndpoint)}`}
+                        href={baseStationHref(node)}
                         className="text-accent-green hover:underline"
                       >
                         {node.nodeId || node.managementEndpoint}

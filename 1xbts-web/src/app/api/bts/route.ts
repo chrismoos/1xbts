@@ -5,14 +5,11 @@ import {
   waitForManagementReady,
 } from "@/lib/grpc/client";
 import type { BtsSummary } from "@/lib/proto/bts_management/v1/service";
-import { apiError } from "@/lib/api-error";
+import { apiError, badRequest } from "@/lib/api-error";
 
 export const dynamic = "force-dynamic";
 
-// Each returned cell carries the base station it belongs to, so the UI can
-// address it unambiguously (a cell/sector token is only unique within one base
-// station).
-type TaggedCell = BtsSummary & { baseStation: string };
+type TaggedCell = BtsSummary & { baseStation: string; baseStationId: string };
 
 export async function GET(request: Request) {
   const abort = new AbortController();
@@ -23,29 +20,26 @@ export async function GET(request: Request) {
     const net = getNetworkManagementClient();
     const baseStation = selectorFromUrl(request.url).baseStation;
 
-    // A request naming a base station lists just its cells. Otherwise list
-    // every base station's cells so the whole network's cells are addressable.
-    const targets = baseStation
-      ? [baseStation]
-      : (await getMscManagementClient().listBaseStations({}, { signal: abort.signal })).nodes.map(
-          (node) => node.managementEndpoint,
-        );
+    const { nodes } = await getMscManagementClient().listBaseStations({}, { signal: abort.signal });
+    const targets = baseStation ? nodes.filter((node) => node.nodeId === baseStation || node.managementEndpoint === baseStation) : nodes;
+    if (baseStation && targets.length !== 1) return badRequest("Choose a configured base station.", "baseStation");
+    const unavailableBaseStations: string[] = [];
 
     const bts: TaggedCell[] = [];
     for (const target of targets) {
       try {
         const result = await net.listBts(
-          { selector: { baseStation: target } },
+          { selector: { baseStation: target.managementEndpoint } },
           { signal: abort.signal },
         );
         for (const cell of result.bts) {
-          bts.push({ ...cell, baseStation: target });
+          bts.push({ ...cell, baseStation: target.managementEndpoint, baseStationId: target.nodeId });
         }
       } catch {
-        // Skip a base station that is offline.
+        unavailableBaseStations.push(target.nodeId || "Unenrolled base station");
       }
     }
-    return Response.json({ bts });
+    return Response.json({ bts, unavailableBaseStations });
   } catch (err) {
     return apiError(err, "load BTS status");
   } finally {

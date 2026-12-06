@@ -1,3 +1,5 @@
+import { baseStationHref } from "@/lib/base-station-identity";
+import { matchingMobileIdentity, mobileHref } from "@/lib/mobile-identity";
 import Link from "next/link";
 import type { ReactNode } from "react";
 import type { BaseStationSummary } from "@/lib/proto/msc_management/v1/service";
@@ -16,10 +18,10 @@ export function BaseStationLink({
   );
   return (
     <Link
-      href={node ? `/base-stations/${encodeURIComponent(node.managementEndpoint)}` : "/base-stations"}
+      href={baseStationHref(node)}
       className="hover:text-accent-green hover:underline transition-colors"
     >
-      {baseStation}
+      {node?.nodeId || "Base station"}
     </Link>
   );
 }
@@ -33,16 +35,9 @@ export function MobileIdentityLink({
   mobiles: MobileDirectoryEntry[];
   children: ReactNode;
 }) {
-  const matches = mobiles.filter((candidate) =>
-    identity.meid && candidate.meid
-      ? identity.meid.toUpperCase() === candidate.meid.toUpperCase()
-      : identity.esn != null && candidate.esn != null
-        ? identity.esn === candidate.esn && (!identity.imsi || candidate.imsi === identity.imsi)
-        : !!identity.imsi && candidate.imsi === identity.imsi,
-  );
-  const mobile = matches.length === 1 ? matches[0] : undefined;
+  const mobile = matchingMobileIdentity(identity, mobiles);
   const href = mobile
-    ? `/mobiles/${encodeURIComponent(mobile.address)}`
+    ? mobileHref(mobile)
     : identity.subscriberId
       ? `/subscribers/${encodeURIComponent(identity.subscriberId)}`
       : undefined;

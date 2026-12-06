@@ -1,5 +1,7 @@
 "use client";
 
+import { mobileDisplayName, mobileHref } from "@/lib/mobile-identity";
+
 import { useState } from "react";
 import Link from "next/link";
 import { Card } from "@/components/card";
@@ -14,7 +16,6 @@ import {
   type DelaySources,
   type Distance,
 } from "@/lib/cell-distance";
-import { formatEsn } from "@/lib/format";
 import type { CellId } from "@/lib/proto/bsc/v1/service";
 
 export function DistanceCell({ mobile }: { mobile: DelaySources }) {
@@ -39,34 +40,24 @@ export interface DistanceMapMobile extends DelaySources {
   esn?: number;
 }
 
-function mobileLabel(mobile: DistanceMapMobile): string {
-  if (mobile.phoneNumber) return mobile.phoneNumber;
-  if (mobile.imsi) return `IMSI ${mobile.imsi}`;
-  if (mobile.esn != null) return `ESN ${formatEsn(mobile.esn)}`;
-  return mobile.address;
-}
-
 const MAP_SIZE = 320;
 const MAP_CENTER = MAP_SIZE / 2;
 const MAP_RADIUS = 140;
 const MAP_RING_COUNT = 3;
 const MAP_MIN_OUTER_M = 60;
 const MAP_DOT_RADIUS = 5;
-// Keeps a dot at the cell clear of the cell marker.
+
 const MAP_MIN_DOT_OFFSET = 14;
 const MAP_CELL_MARKER = 8;
 const MAP_LABEL_OFFSET = 9;
 const RING_STEP_MANTISSAS = [1, 2, 5, 10];
 const FULL_TURN_RAD = 2 * Math.PI;
-// Keeps the first dot of a ring off the ring labels at the top, and the dots
-// of neighboring rings off the same spoke.
+
 const FIRST_DOT_ANGLE_RAD = Math.PI / 4;
 const RING_STAGGER_RAD = Math.PI / 6;
 const BAND_OPACITY = 0.12;
 const BAND_HOVER_OPACITY = 0.3;
 
-// Ring spacing of 1, 2 or 5 times a power of ten that fits `outerM` in
-// `MAP_RING_COUNT` rings.
 function ringStepM(outerM: number): number {
   const raw = outerM / MAP_RING_COUNT;
   const magnitude = 10 ** Math.floor(Math.log10(raw));
@@ -200,7 +191,7 @@ export function CellDistanceMap({
             return (
               <Link
                 key={mobile.address}
-                href={`/mobiles/${encodeURIComponent(mobile.address)}`}
+                href={mobileHref(mobile)}
                 onMouseEnter={() => setHovered(mobile.address)}
                 onMouseLeave={() => setHovered(null)}
                 onFocus={() => setHovered(mobile.address)}
@@ -219,7 +210,7 @@ export function CellDistanceMap({
                   textAnchor={labelOnRight ? "start" : "end"}
                   className="fill-secondary font-mono text-[10px]"
                 >
-                  {mobileLabel(mobile)}
+                  {mobileDisplayName(mobile)}
                 </text>
               </Link>
             );
@@ -244,10 +235,10 @@ export function CellDistanceMap({
                 >
                   <td>
                     <Link
-                      href={`/mobiles/${encodeURIComponent(mobile.address)}`}
+                      href={mobileHref(mobile)}
                       className="font-mono text-secondary hover:text-accent-green hover:underline"
                     >
-                      {mobileLabel(mobile)}
+                      {mobileDisplayName(mobile)}
                     </Link>
                   </td>
                   <td>

@@ -28,7 +28,6 @@ import type {
   AccessServiceResponse,
   ForwardAuthenticationChallenge,
   ForwardSsdUpdate,
-  PagingAddress,
   PagingChannelAssignment,
   PagingEvent,
   PagingOrder,
@@ -116,7 +115,6 @@ const ORDER_PARAMETER_UPDATE = 0b000101;
 const ORDER_LONG_CODE_TRANSITION = 0b010111;
 const PARAMETER_UPDATE_REQUEST_NUMBER_MASK = 0b0000_1111;
 
-/** Meaning of an authentication or privacy order's ORDQ, or null for other orders. */
 function authenticationOrderMeaning(order: number, ordq: number, reverse: boolean): string | null {
   switch (order) {
     case ORDER_SSD_UPDATE_RESULT:
@@ -322,16 +320,6 @@ function maybeLink(href: string | null, content: ReactNode): ReactNode {
       {content}
     </Link>
   );
-}
-
-export function formatPagingAddress(addr?: PagingAddress): string {
-  if (!addr) return "broadcast";
-  if (addr.esn != null) return `ESN:${formatHex(addr.esn, 8)}`;
-  if (addr.imsiClass0) {
-    return `IMSI_CLASS0:s1=${addr.imsiClass0.imsiMS1},s2=${addr.imsiClass0.imsiMS2}`;
-  }
-  if (addr.imsiS) return `IMSI_S:s1=${addr.imsiS.imsiMS1},s2=${addr.imsiS.imsiMS2}`;
-  return "unknown";
 }
 
 export function formatAccessSummary(event: AccessEvent): string {
@@ -1126,8 +1114,8 @@ export function AccessDetail({ event, verdict }: { event: AccessEvent; verdict?:
     event.authChallengeResponse;
   const kind = verdict ? verdictKind(verdict) : null;
   const raw = [
-    event.address && `Address: ${event.address}`,
-    event.resolvedAddress && `Resolved address: ${event.resolvedAddress}`,
+    event.address && `Radio address: ${event.address}`,
+    event.resolvedAddress && `Resolved radio address: ${event.resolvedAddress}`,
     event.l3Summary && `L3: ${event.l3Summary}`,
     event.rdschMsgTypeName && `R-DSCH type: ${event.rdschMsgTypeName}`,
     event.rdschSummary && `R-DSCH: ${event.rdschSummary}`,
@@ -1316,7 +1304,7 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
         <Field label="SDU_BITS" value={h?.sduLengthBits} />
       </DetailSection>
 
-      {event.address && <div>Address: {event.address}</div>}
+      {event.address && <details className="text-xs text-muted"><summary className="cursor-pointer">Radio address</summary><p className="break-all font-mono">{event.address}</p></details>}
       {event.order && <ForwardOrderDetail order={event.order} />}
       {event.authChallenge && <ForwardAuthChallengeDetail message={event.authChallenge} />}
       {event.ssdUpdate && <ForwardSsdUpdateDetail message={event.ssdUpdate} />}
@@ -1374,8 +1362,6 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
     </div>
   );
 }
-
-// ----- HRPD detail components ---------------------------------------------
 
 function formatUati(uati: number): string {
   return uatiHex(uati);

@@ -1,9 +1,15 @@
 "use client";
 
+import { cellDetailHref, cellEntryForCell } from "@/lib/cell-identity";
+
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
+
 import { CallButton } from "@/components/call-button";
 import { VoicePrivacyIndicator } from "@/components/voice-privacy-indicator";
 import { useEffect, useLayoutEffect, useState, useCallback, useRef, use, useMemo, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
+import { MobileUnavailable } from "@/components/mobile-unavailable";
+import { mobileDisplayName, mobileLookup, mobileMatches } from "@/lib/mobile-identity";
 import { useRouter } from "next/navigation";
 import { Card, Stat } from "@/components/card";
 import { useAuthenticationVerdicts } from "@/components/authentication-activity";
@@ -46,7 +52,7 @@ import { HrpdAdmissionCard } from "@/components/hrpd-admission";
 import { GetSessionResponse, type Session as EvdoSession } from "@/lib/proto/an/v1/service";
 import { type LogEntry, makeLogEntryId, makeSortKey, sortLogEntries, formatTime } from "@/lib/message-log";
 import { a1TimestampUs, type A1LogEvent } from "@/lib/a1-event";
-import { cellHref, cellLabel, cellToken, peerIdForCell } from "@/lib/cell";
+import { cellHref, cellLabel, cellToken } from "@/lib/cell";
 import { useBtsList } from "@/lib/use-bts-list";
 import { formatEsn, formatMeid } from "@/lib/format";
 import { isSyntheticPacketMobileAddress } from "@/lib/mobile-directory";
@@ -85,6 +91,8 @@ import { ErrorNotice, ResultNotice, type ActionResult } from "@/components/error
 
 interface MobileInfo {
   address: string;
+  baseStation: string;
+  baseStations: string[];
   pageAddress: string;
   state: string;
   mobPRev: number;
@@ -143,8 +151,6 @@ interface MobileInfo {
 
 type TrafficPower = NonNullable<MobileInfo["trafficPower"]>;
 
-// Reverse power control of one cell of a call, kept for a short time after
-// the cell leaves so the change stays visible.
 interface LegTrack {
   leg: SoftHandoffLegInfo;
   color: string;
@@ -154,8 +160,6 @@ interface LegTrack {
   lastSeenMs: number;
 }
 
-// The cells of a mobile's call. The BSC lists them only during soft handoff,
-// so a call on one cell is given its serving cell as the only one.
 function callLegs(ms: MobileInfo | null | undefined): SoftHandoffLegInfo[] {
   const legs = ms?.softHandoffLegs ?? [];
   if (legs.length > 0 || !ms?.servingCell || ms.trafficWalshCode == null) return legs;
@@ -296,23 +300,11 @@ function isActivePcg(
   return db >= gatedCutoff;
 }
 
-function formatMobileTitle(mobile: MobileInfo): string {
-  if (mobile.phoneNumber) return mobile.phoneNumber;
-  if (mobile.esn != null) return `ESN ${formatEsn(mobile.esn)}`;
-  if (mobile.meid) return `MEID ${formatMeid(mobile.meid)}`;
-  if (mobile.imsi) return `IMSI ${mobile.imsi}`;
-  return mobile.address;
-}
-
 function defaultSubscriberName(mobile: MobileInfo): string {
   if (mobile.esn != null) return `Mobile ${formatEsn(mobile.esn)}`;
   if (mobile.meid) return `Mobile MEID ${formatMeid(mobile.meid)}`;
   if (mobile.imsi) return `Mobile IMSI ${mobile.imsi}`;
   return "Mobile Station";
-}
-
-function subscriberTitle(subscriberId: string, displayName: string): string {
-  return displayName || `Subscriber ${subscriberId.slice(-4)}`;
 }
 
 function firstVisibleRow(container: HTMLElement | null): { id: string; top: number } | null {
@@ -403,8 +395,7 @@ function hrpdMatchesMobile(
   if (mobile.imsi && enriched.identity?.imsi === mobile.imsi) return true;
   if (mobile.esn != null && enriched.identity?.esn === mobile.esn) return true;
   if (mobile.meid && enriched.identity?.meid?.toLowerCase() === mobile.meid.toLowerCase()) return true;
-  // An event the event bus has not linked to an identity yet, such as one sent
-  // before the Hardware ID arrives, still names the session's UATI.
+
   if (mobile.evdo) {
     const sessionUatis = hrpdRelatedUatis({ uati: mobile.evdo.uati, colorCode: mobile.evdo.colorCode }).map(
       (uati) => uati & UATI_24_MASK,
@@ -417,8 +408,6 @@ function hrpdMatchesMobile(
   return false;
 }
 
-// An A1 message matches this mobile by the bus-resolved subscriber or its Mobile
-// Identity IEs — there's no air-interface address or Walsh code to fall back on.
 function a1MatchesMobile(event: A1LogEvent, mobile: MobileInfo): boolean {
   if (mobile.subscriberId && event.subscriber?.subscriberId === mobile.subscriberId) return true;
   const imsi = event.identity?.imsi || event.mobileIdentity?.imsi;
@@ -433,18 +422,19 @@ function a1MatchesMobile(event: A1LogEvent, mobile: MobileInfo): boolean {
 export default function MobileDetailPage({
   params,
 }: {
-  params: Promise<{ id: string }>;
+  params: Promise<{ id: string; value: string }>;
 }) {
-  const { id } = use(params);
-  const address = decodeURIComponent(id);
+  const { id, value } = use(params);
+  const lookup = useMemo(() => mobileLookup(id, value), [id, value]);
   const router = useRouter();
 
-  const liveMobiles = useLive<MobileInfo[]>("/api/mobiles");
+  const liveMobiles = useMobileDirectoryResource<MobileInfo>();
   const livePackets = useLive<{ sessions?: PacketSessionInfo[] }>("/api/packet-sessions");
-  const mobile = useMemo(
-    () => (Array.isArray(liveMobiles.data) ? liveMobiles.data.find((m) => m.address === address) ?? null : null),
-    [liveMobiles.data, address],
+  const matches = useMemo(
+    () => lookup && Array.isArray(liveMobiles.data) ? liveMobiles.data.filter((mobile) => mobileMatches(mobile, lookup)) : [],
+    [liveMobiles.data, lookup],
   );
+  const mobile = matches.length === 1 ? matches[0] : null;
   const authImsi = mobile?.imsi;
   const authImsis = useMemo(() => (authImsi ? [authImsi] : []), [authImsi]);
   const { events: verdicts } = useAuthenticationVerdicts(authImsis, mobile?.esn ?? undefined);
@@ -480,7 +470,6 @@ export default function MobileDetailPage({
   const [callPending, setCallPending] = useState(false);
   const [callResult, setCallResult] = useState<ActionResult | null>(null);
 
-  // SMS form
   const [showCreateSubscriber, setShowCreateSubscriber] = useState(false);
   const [createPhoneNumber, setCreatePhoneNumber] = useState("");
   const [createDisplayName, setCreateDisplayName] = useState("");
@@ -502,13 +491,11 @@ export default function MobileDetailPage({
   const mobileRef = useRef<MobileInfo | null>(null);
   const [, setLegTick] = useState(0);
 
-  // Update chart history from a mobile snapshot (called at 500ms intervals).
   const updateChartHistory = useCallback((ms: MobileInfo) => {
     const callChanged = ms.trafficWalshCode == null || prevWalshRef.current == null;
     const walshChanged = ms.trafficWalshCode !== prevWalshRef.current;
     prevWalshRef.current = ms.trafficWalshCode;
-    // A call that moves to another cell changes its Walsh code and keeps its
-    // history.
+
     if (walshChanged && callChanged) {
       const h = powerHistoryRef.current;
       h.timestamps.length = 0;
@@ -588,8 +575,6 @@ export default function MobileDetailPage({
 
   const callUp = mobile?.trafficWalshCode != null;
 
-  // The BSC reports power control for the main cell only, so each other cell
-  // in the call is asked for its own reading.
   useEffect(() => {
     if (!callUp) {
       legTracksRef.current = {};
@@ -601,8 +586,7 @@ export default function MobileDetailPage({
       const legs = callLegs(ms);
       const tracks = legTracksRef.current;
       const now = Date.now();
-      // A cell that left stays on the chart for a while, and the cells still
-      // in the call keep their lines going beside it.
+
       const lingering = Object.keys(tracks).some((key) => !legs.some((leg) => legKey(leg) === key));
       if (legs.length > 1 || lingering) {
         await Promise.all(
@@ -620,7 +604,7 @@ export default function MobileDetailPage({
                 );
                 power = data.entries?.find((entry) => entry.walshCode === leg.walshCode)?.power;
               } catch {
-                // A cell that does not answer shows no reading.
+
               }
             }
             if (cancelled) return;
@@ -631,8 +615,7 @@ export default function MobileDetailPage({
               track = tracks[key] = {
                 leg,
                 color: LEG_SERIES_COLORS.find((color) => !used.has(color)) ?? LEG_SERIES_COLORS[0],
-                // The main cell's line continues the one drawn before the
-                // call entered soft handoff.
+
                 timestamps: leg.primary ? [...main.timestamps] : [],
                 measured: leg.primary ? [...main.measured] : [],
                 lastSeenMs: now,
@@ -918,8 +901,7 @@ export default function MobileDetailPage({
 
   const applyPowerOverride = useCallback(async (payload: { targetDb?: number; clear?: boolean }) => {
     if (mobile?.trafficWalshCode == null) return;
-    // A mobile not bound to a cell (unregistered, or synthesized from an HRPD
-    // session) leaves the cell unnamed, so the BSC resolves it as an unaddressed request.
+    // The BSC resolves an unscoped request only when one cell is available.
     const cell = cellToken(mobile.servingCell);
 
     setPowerOverridePending(true);
@@ -1052,22 +1034,11 @@ export default function MobileDetailPage({
   }
 
   if (!mobile) {
-    return (
-      <div className="page-container space-y-4">
-        <Link
-          href="/mobiles"
-          className="text-sm text-muted hover:text-secondary"
-        >
-          &larr; Back to Mobiles
-        </Link>
-        <div className="rounded-lg border border-accent-amber/20 bg-accent-amber-bg p-4 text-accent-amber text-sm">
-          Mobile station &quot;{address}&quot; not found.
-        </div>
-      </div>
-    );
+    return <MobileUnavailable lookup={lookup} matches={matches} error={liveMobiles.errorBody ?? liveMobiles.error}
+      unavailableBaseStations={liveMobiles.unavailableBaseStations} onRetry={refreshMobile} />;
   }
 
-  const servingPeerId = peerIdForCell(cells, mobile.servingCell);
+  const servingCellEntry = cellEntryForCell(cells, mobile.servingCell, mobile.baseStation);
   const handoffLegs = mobile.softHandoffLegs ?? [];
   const lastAccessPilot = [...(mobile.cellHistory ?? [])].reverse().find((event) => event.pilotEcIoDb != null);
   const observedEsnHex = mobile.esn != null ? formatEsn(mobile.esn) : null;
@@ -1085,13 +1056,13 @@ export default function MobileDetailPage({
     trafficPower?.reverseRadioConfig,
   );
   const isRc3 = trafficPower?.reverseRadioConfig === 3;
-  // Inner-loop metric: pilot SINR (RC3) or Eb/Nt (RC1/RC2). Falls back to frame snapshot.
+
   const pilotArr = trafficPower?.lastPcgPilotEcNtDb ?? [];
   const innerLoopPcgDb =
     pilotArr.length > 0
       ? pilotArr
       : trafficPower?.lastPcgSnrDb ?? [];
-  // Per-frame data Eb/Nt snapshot (always from decoded frame).
+
   const frameEbNtDb = trafficPower?.lastPcgSnrDb ?? [];
   const metricLabel = isRc3 ? "Pilot SINR" : "Eb/Nt";
   const reverseTargetDb =
@@ -1146,9 +1117,7 @@ export default function MobileDetailPage({
     return false;
   });
 
-  const pageTitle = mobile.subscriberId
-    ? subscriberTitle(mobile.subscriberId, subscriberName)
-    : formatMobileTitle(mobile);
+  const pageTitle = subscriberName || mobileDisplayName(mobile);
   const onCall = mobile.trafficWalshCode != null;
   const evdo = mobile.evdo;
   const evdoLink = evdo ? evdoLinkState(evdo.connected, evdo.packetPhase) : undefined;
@@ -1156,8 +1125,7 @@ export default function MobileDetailPage({
     ? packetSessions.find((session) => session.sessionId === evdo.packetSessionId)
     : undefined;
   const evdoSnrDb = evdo?.connected ? evdoSamples.at(-1)?.snrDb : undefined;
-  // The PDSN does not record which air interface an A11 session serves, so the
-  // EV-DO link decides it.
+
   const isEvdoPacket = (session: PacketSessionInfo) =>
     session.accessTechnology === "HRPD" || session.sessionId === evdo?.packetSessionId;
   const packetChannel = (session: PacketSessionInfo) =>
@@ -1187,8 +1155,7 @@ export default function MobileDetailPage({
     ? (recentMedianDb(powerHistoryRef.current.measured) ?? measuredReverseDb(trafficPower))
     : undefined;
   const reverseBars = reverseQualityBars(trafficPower?.reverseRadioConfig, reverseMeasuredDb);
-  // Cells still in the call first, the main one leading, then cells that left
-  // a moment ago.
+
   const currentLegs = callLegs(mobile);
   const legTracks = Object.values(legTracksRef.current).sort(
     (a, b) =>
@@ -1214,7 +1181,7 @@ export default function MobileDetailPage({
       while (sample + 1 < track.timestamps.length && track.timestamps[sample + 1] <= timestamp) {
         sample += 1;
       }
-      // A line ends where its cell left the call.
+
       const ended = departedLegKeys.has(legKey(track.leg)) && timestamp > track.lastSeenMs;
       return sample >= 0 && !ended ? track.measured[sample] : NaN;
     });
@@ -1572,7 +1539,6 @@ export default function MobileDetailPage({
             </Card>
           )}
 
-
           {evdo && evdoLink && (
             <Card
               title="EV-DO"
@@ -1639,9 +1605,9 @@ export default function MobileDetailPage({
             />
             <div className="flex justify-between py-0.5">
               <span className="text-muted text-sm">Serving cell</span>
-              {servingPeerId ? (
+              {servingCellEntry ? (
                 <Link
-                  href={`/bts/${encodeURIComponent(servingPeerId)}`}
+                  href={cellDetailHref(servingCellEntry)}
                   className="text-sm font-mono text-accent-green hover:text-accent-green transition-colors"
                 >
                   {cellLabel(mobile.servingCell)}
@@ -1793,7 +1759,7 @@ export default function MobileDetailPage({
           legs={handoffLegs}
           history={mobile.softHandoffHistory ?? []}
           live={onCall}
-          cells={cells}
+          cells={cells.filter((entry) => entry.baseStation === mobile.baseStation)}
           pilotEcIoDb={trafficPower?.forwardPilotEcIoDb}
           cellHistory={mobile.cellHistory ?? []}
           servingCell={mobile.servingCell}
@@ -1819,7 +1785,7 @@ export default function MobileDetailPage({
                     <CellPowerBoxes
                       legs={legTracks.map((track) => track.leg)}
                       departed={departedLegKeys}
-                      cells={cells}
+                      cells={cells.filter((entry) => entry.baseStation === mobile.baseStation)}
                       metricLabel={metricLabel}
                       readings={cellReadings}
                     />

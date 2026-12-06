@@ -1,5 +1,7 @@
 "use client";
 
+import { mobileDisplayName } from "@/lib/mobile-identity";
+import { mobileForEvent, useMobileDirectory } from "@/lib/mobile-directory";
 import { useCallback, useState } from "react";
 import { Card } from "@/components/card";
 import { shouldHideAccessEvent } from "@/components/message-detail";
@@ -17,6 +19,7 @@ export default function AccessPage() {
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const { cells } = useBtsList();
+  const mobiles = useMobileDirectory();
 
   useEventStream(
     "access",
@@ -63,7 +66,7 @@ export default function AccessPage() {
                 subject={
                   entry.kind === "rx" ? (
                     <span className="font-mono text-xs text-muted">
-                      {entry.event.resolvedAddress || entry.event.address || "unknown"}
+                      {mobileDisplayName(mobileForEvent(entry.event, mobiles) ?? entry.event)}
                     </span>
                   ) : null
                 }

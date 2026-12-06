@@ -1,5 +1,7 @@
 "use client";
 
+import { cellDetailHref } from "@/lib/cell-identity";
+
 import Link from "next/link";
 import { Card } from "@/components/card";
 import { attachStateBadgeClass, attachStateLabel } from "@/lib/cell";
@@ -57,7 +59,7 @@ export default function BtsPage() {
                       key={`${summary.baseStation}-${summary.peerId}`}>
                       <td className="text-primary">
                         <Link
-                          href={`/bts/${encodeURIComponent(summary.peerId)}?baseStation=${encodeURIComponent(summary.baseStation)}`}
+                          href={cellDetailHref(summary)}
                           className="hover:text-accent-green transition-colors"
                         >
                           {summary.cell ? (
@@ -124,7 +126,7 @@ export default function BtsPage() {
                       </td>
                       <td className="text-right">
                         <Link
-                          href={`/bts/${encodeURIComponent(summary.peerId)}?baseStation=${encodeURIComponent(summary.baseStation)}`}
+                          href={cellDetailHref(summary)}
                           className="text-xs text-accent-green hover:text-accent-green transition-colors"
                         >
                           View &rarr;

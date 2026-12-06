@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useState, type ReactNode } from "react";
 import { Card } from "@/components/card";
-import { cellLabel, peerIdForCell } from "@/lib/cell";
+import { cellDetailHref, cellEntryForCell } from "@/lib/cell-identity";
+import { cellLabel } from "@/lib/cell";
 import type { BtsSummary } from "@/lib/proto/bts_management/v1/service";
 import {
   CellHistoryKind,
@@ -81,7 +82,7 @@ const SECONDS_PER_HOUR = 3600;
 const METERS_PER_KM = 1000;
 const CLOCK_TICK_MS = 1000;
 const RECENT_CELL_CHANGE_MS = SECONDS_PER_HOUR * MS_PER_SECOND;
-// Ec/Io range the strength bars span, in dB.
+
 const PILOT_BAR_FLOOR_DB = -20;
 
 const ONE_WAY_DELAY_UNIT_S = 1e-7;
@@ -102,11 +103,11 @@ export function CellLink({
   capitalize?: boolean;
 }) {
   const text = `${capitalize ? "Cell" : "cell"} ${cellLabel(cell)}`;
-  const peerId = peerIdForCell(cells, cell);
-  if (!peerId) return <>{text}</>;
+  const entry = cellEntryForCell(cells, cell);
+  if (!entry) return <>{text}</>;
   return (
     <Link
-      href={`/bts/${encodeURIComponent(peerId)}`}
+      href={cellDetailHref(entry)}
       className="text-accent-indigo-text hover:underline"
     >
       {text}
@@ -537,7 +538,7 @@ export function CellsTab({
   history: SoftHandoffEvent[];
   live: boolean;
   cells: BtsSummary[];
-  // Pilot strengths the phone last reported, in the order of `legs`.
+
   pilotEcIoDb?: number[];
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -750,7 +751,7 @@ export function CellPowerBoxes({
   readings,
 }: {
   legs: SoftHandoffLegInfo[];
-  // Keys of the cells that left the call a moment ago.
+
   departed: Set<string>;
   cells: BtsSummary[];
   metricLabel: string;

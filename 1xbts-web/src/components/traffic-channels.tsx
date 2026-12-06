@@ -1,5 +1,8 @@
 "use client";
 
+import { useMobileDirectory } from "@/lib/mobile-directory";
+import { mobileDisplayName, mobileHref, type MobileIdentityFields } from "@/lib/mobile-identity";
+
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { Card } from "@/components/card";
@@ -18,7 +21,7 @@ import { liveSocket } from "@/lib/live";
 import { apiFetch } from "@/lib/api-client";
 import { ErrorNotice } from "@/components/error-notice";
 
-export interface ChannelMobile {
+export interface ChannelMobile extends MobileIdentityFields {
   address: string;
   state: string;
   phoneNumber?: string;
@@ -138,12 +141,16 @@ export function TrafficChannelsCard({
   action?: ReactNode;
   footer?: ReactNode;
 }) {
-  const calls = useMemo(() => mergeCalls(channels), [channels]);
+  const mobiles = useMobileDirectory();
+  const calls = useMemo(() => mergeCalls(channels).map((call) => {
+    const matches = call.mobile ? mobiles.filter((mobile) => mobile.address === call.mobile?.address) : [];
+    return matches.length === 1 ? { ...call, mobile: { ...call.mobile!, ...matches[0] } } : call;
+  }), [channels, mobiles]);
   const [mutationError, setMutationError] = useState<unknown>(null);
   const [powerDrafts, setPowerDrafts] = useState<Record<string, string>>({});
   const [mutatingKey, setMutatingKey] = useState<string | null>(null);
   const [openCalls, setOpenCalls] = useState<Set<string>>(new Set());
-  // The channel list reports no reverse history for RC1 and RC2.
+
   const historyRef = useRef<Map<string, PowerSample[]>>(new Map());
 
   useEffect(() => {
@@ -168,9 +175,7 @@ export function TrafficChannelsCard({
     }
   }, [calls]);
 
-  // A channel is addressed by (cell, walsh): every cell hands out the same
-  // codes from its own pool. A row without a cell goes out unaddressed, which
-  // the BSC resolves only while one cell is enrolled.
+  // Walsh codes are reused across cells. An unscoped channel request is valid only when one cell is enrolled.
   const applyPowerOverride = useCallback(
     async (call: Call, payload: { targetDb?: number; clear?: boolean }) => {
       setMutatingKey(call.key);
@@ -348,11 +353,11 @@ function CallRows({
         <td>
           {call.mobile ? (
             <Link
-              href={`/mobiles/${encodeURIComponent(call.mobile.address)}`}
+              href={mobileHref(call.mobile)}
               onClick={(e) => e.stopPropagation()}
               className="text-accent-green hover:text-accent-green transition-colors"
             >
-              {subscriberName || call.mobile.phoneNumber || call.mobile.address}
+              {subscriberName || mobileDisplayName(call.mobile)}
             </Link>
           ) : (
             <span className="text-dimmed">-</span>

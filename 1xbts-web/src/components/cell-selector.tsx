@@ -1,5 +1,7 @@
 "use client";
 
+import { cellDetailHref } from "@/lib/cell-identity";
+
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
@@ -8,13 +10,9 @@ import {
   cellOptionValue,
   cellToken,
   parseCellOption,
-  shortBaseStation,
 } from "@/lib/cell";
 import { useBtsList } from "@/lib/use-bts-list";
 
-// Cell picker for the pages that render one cell at a time. Spans every base
-// station and threads the base station alongside the cell so the selection is
-// unambiguous. Renders nothing when a single cell is enrolled.
 export function CellSelector({ selected }: { selected?: string | null }) {
   const { cells } = useBtsList();
   const router = useRouter();
@@ -54,7 +52,7 @@ export function CellSelector({ selected }: { selected?: string | null }) {
         {!value && <option value="">Select a cell</option>}
         {withCell.map((cell) => {
           const token = cellToken(cell.cell) ?? "";
-          const prefix = multiBs ? `${shortBaseStation(cell.baseStation)} ` : "";
+          const prefix = multiBs ? `${cell.baseStationId || "Base station"} ` : "";
           return (
             <option
               key={cellOptionValue(token, cell.baseStation)}
@@ -67,7 +65,7 @@ export function CellSelector({ selected }: { selected?: string | null }) {
       </select>
       {current?.peerId && (
         <Link
-          href={`/bts/${encodeURIComponent(current.peerId)}?baseStation=${encodeURIComponent(current.baseStation)}`}
+          href={cellDetailHref(current)}
           className="text-xs text-accent-green hover:text-accent-green transition-colors"
         >
           Cell detail &rarr;

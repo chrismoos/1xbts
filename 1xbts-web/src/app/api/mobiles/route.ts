@@ -94,7 +94,12 @@ export async function GET() {
       // Missing current state must not fall back to an older activity event.
     }
     console.log(`[mobiles] ok (${mobiles.length} mobiles)`);
-    return Response.json(mobiles);
+    return Response.json({
+      mobiles,
+      unavailableBaseStations: results.flatMap((result, index) =>
+        result.status === "rejected" ? [stations.nodes[index].nodeId || "Unenrolled base station"] : [],
+      ),
+    });
   } catch (error) {
     return apiError(error, "load mobiles");
   } finally {
@@ -196,7 +201,7 @@ async function listAnSessions(signal: AbortSignal): Promise<Session[]> {
         );
         sessions.push(...(result.sessions ?? []));
       } catch {
-        // Skip an EV-DO cell whose AN is not answering.
+
       }
     }
   } catch (error) {

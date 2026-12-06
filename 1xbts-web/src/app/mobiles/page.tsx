@@ -1,7 +1,8 @@
 "use client";
 
-import { useLive } from "@/lib/live";
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
 
+import Link from "next/link";
 import { Card } from "@/components/card";
 import { useBtsList } from "@/lib/use-bts-list";
 import { useAdmissionVerdicts } from "@/components/access-activity";
@@ -12,14 +13,13 @@ import { ErrorNotice } from "@/components/error-notice";
 const NO_MOBILES: MobileInfo[] = [];
 
 export default function MobilesPage() {
-  const live = useLive<MobileInfo[]>("/api/mobiles");
+  const live = useMobileDirectoryResource<MobileInfo>();
   const mobiles = Array.isArray(live.data) ? live.data : NO_MOBILES;
   const { loading } = live;
   const error = live.errorBody ?? live.error;
   const { cells } = useBtsList();
   const { policy } = useAdmissionVerdicts({}, 1);
   const closed = policy?.accessMode === "closed";
-
 
   return (
     <div className="page-container space-y-6">
@@ -36,6 +36,9 @@ export default function MobilesPage() {
         )}
       </div>
 
+      {live.unavailableBaseStations.length > 0 && (
+        <p role="status" className="text-sm text-accent-amber">The mobile list is incomplete. Some base stations could not be reached. <Link href="/base-stations" className="underline">Check base stations</Link>.</p>
+      )}
       <Card title={`Registered Mobiles (${mobiles.length})`}>
         {loading ? (
           <p className="text-dimmed text-sm">Loading...</p>
@@ -43,7 +46,7 @@ export default function MobilesPage() {
           <ErrorNotice error={error} />
         ) : mobiles.length === 0 ? (
           <p className="text-dimmed text-sm">
-            No mobile stations registered.
+            {live.unavailableBaseStations.length > 0 ? "No mobile stations could be loaded from the available base stations." : "No mobile stations registered."}
           </p>
         ) : (
           <MobilesTable mobiles={mobiles} cells={cells} closed={closed} />

@@ -1,5 +1,7 @@
 "use client";
 
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
+
 import { Suspense, useMemo } from "react";
 import { useSearchParams } from "next/navigation";
 import { Card } from "@/components/card";
@@ -15,7 +17,6 @@ import { useLive } from "@/lib/live";
 import { useBtsList, usePinnedDefaultCell } from "@/lib/use-bts-list";
 import { ErrorNotice } from "@/components/error-notice";
 
-
 interface CellWalshCapacity {
   cell?: CellId;
   totalWalshCodes: number;
@@ -28,7 +29,6 @@ interface ChannelListResponse {
   error?: string;
 }
 
-
 function typeColor(type: string): string {
   switch (type) {
     case "pilot": return "bg-badge-blue-bg text-badge-blue-text";
@@ -39,8 +39,6 @@ function typeColor(type: string): string {
     default: return "bg-surface-raised text-muted";
   }
 }
-
-
 
 function overheadName(ch: Channel): string {
   if (ch.walshCode != null) return `W${ch.walshCode}`;
@@ -58,7 +56,6 @@ function overheadDetail(ch: Channel): string {
     .join(" · ");
 }
 
-
 export default function ChannelsPage() {
   return (
     <Suspense fallback={null}>
@@ -72,8 +69,7 @@ function ChannelsView() {
   const requested = params.get("cell");
   const requestedBs = params.get("baseStation") ?? "";
   const { cells } = useBtsList();
-  // Channels belong to a cell, so the page shows one cell at a time. Resolve
-  // the active cell (requested or the pinned default) and its base station.
+
   const pinnedDefault = usePinnedDefaultCell(cells);
   const activeToken = requested ?? pinnedDefault;
   const activeCell =
@@ -88,7 +84,7 @@ function ChannelsView() {
     : "/api/channels";
   const { data, error: errorText, errorBody, loading } = useLive<ChannelListResponse>(channelsKey);
   const error = errorBody ?? errorText;
-  const liveMobiles = useLive<MobileInfo[]>("/api/mobiles").data;
+  const liveMobiles = useMobileDirectoryResource<MobileInfo>().data;
   const subscriberNames = useMemo(() => {
     const names = new Map<string, string>();
     for (const m of Array.isArray(liveMobiles) ? liveMobiles : []) {
@@ -97,9 +93,6 @@ function ChannelsView() {
     return names;
   }, [liveMobiles]);
 
-
-  // A row the BSC could not attribute to a cell stays visible under whichever
-  // cell is selected.
   const cell = activeToken;
   const channels = (data?.channels ?? []).filter(
     (c) => cell == null || !c.cell || cellToken(c.cell) === cell,
@@ -161,7 +154,6 @@ function ChannelsView() {
               ].join(" · ")}
             />
           </div>
-
 
           <TrafficChannelsCard
             channels={channels}

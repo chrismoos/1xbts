@@ -1,5 +1,7 @@
 "use client";
 
+import { mobileHref } from "@/lib/mobile-identity";
+
 import { useState, useCallback } from "react";
 import Link from "next/link";
 import { Card } from "@/components/card";
@@ -43,11 +45,8 @@ import {
 
 const REPLAY_EVENTS: EventStreamOptions = { replay: true };
 
-/** MSC authentication verdicts kept for matching against access rows. */
 const MAX_VERDICTS = 500;
 
-// The matched mobile for a message-log entry, as a fixed-width linkable badge.
-// A single-letter kind prefix (P/I/E) precedes the value, with the long form in the tooltip.
 function MobileCell({
   event,
   mobiles,
@@ -67,9 +66,9 @@ function MobileCell({
   const label = mobileLabel(ms);
   return (
     <Link
-      href={`/mobiles/${encodeURIComponent(ms.address)}`}
+      href={mobileHref(ms)}
       className="font-mono text-xs w-48 shrink-0 flex items-center gap-1.5 text-accent-blue/90 hover:text-accent-blue hover:underline"
-      title={`${label.full} ${label.value} — ${ms.address}`}
+      title={`${label.full} ${label.value}`}
       onClick={(e) => e.stopPropagation()}
     >
       <span className="text-dimmed w-3 text-center">{label.kind}</span>
@@ -123,9 +122,9 @@ function HrpdMobileCell({
   const label = mobileLabel(ms);
   return (
     <Link
-      href={`/mobiles/${encodeURIComponent(ms.address)}`}
+      href={mobileHref(ms)}
       className="font-mono text-xs w-48 shrink-0 flex items-center gap-1.5 text-accent-blue/90 hover:text-accent-blue hover:underline"
-      title={`${label.full} ${label.value} — ${ms.address}`}
+      title={`${label.full} ${label.value}`}
       onClick={(e) => e.stopPropagation()}
     >
       <span className="text-dimmed w-3 text-center">{label.kind}</span>
@@ -134,8 +133,6 @@ function HrpdMobileCell({
   );
 }
 
-// A1 isn't an air-interface event, so match on the bus-resolved identity and
-// the message's Mobile Identity IEs rather than the access-event matcher.
 function A1MobileCell({
   event,
   mobiles,
@@ -154,8 +151,7 @@ function A1MobileCell({
     return false;
   });
   if (!ms) {
-    // No directory entry yet — show the message's own identity (often the only
-    // clue on a first registration).
+
     const fallback = imsi || (esn ? `0x${esn.toString(16).toUpperCase()}` : meid);
     return (
       <span className="font-mono text-xs w-48 shrink-0 text-dimmed flex items-center gap-1.5">
@@ -167,9 +163,9 @@ function A1MobileCell({
   const label = mobileLabel(ms);
   return (
     <Link
-      href={`/mobiles/${encodeURIComponent(ms.address)}`}
+      href={mobileHref(ms)}
       className="font-mono text-xs w-48 shrink-0 flex items-center gap-1.5 text-accent-blue/90 hover:text-accent-blue hover:underline"
-      title={`${label.full} ${label.value} — ${ms.address}`}
+      title={`${label.full} ${label.value}`}
       onClick={(e) => e.stopPropagation()}
     >
       <span className="text-dimmed w-3 text-center">{label.kind}</span>
@@ -177,8 +173,6 @@ function A1MobileCell({
     </Link>
   );
 }
-
-// ─── Component ──────────────────────────────────────────────────
 
 const MAX_ENTRIES = 500;
 type MessageFilter = "all" | "1x-tx" | "1x-rx" | "evdo-tx" | "evdo-rx" | "a1";
@@ -212,7 +206,6 @@ export default function MessagesPage() {
   }, []), REPLAY_EVENTS);
   const { cells } = useBtsList();
 
-
   const addEntry = useCallback((entry: LogEntry) => {
     setEntries((prev) => {
       const existingIndex = prev.findIndex((candidate) => candidate.identity === entry.identity);
@@ -225,7 +218,6 @@ export default function MessagesPage() {
     });
   }, []);
 
-  // Shared SSE via BroadcastChannel (only one tab holds the connection)
   useEventStream("paging", useCallback((data: string) => {
     const event: PagingEvent = JSON.parse(data);
     if (!("error" in event)) {
@@ -276,8 +268,6 @@ export default function MessagesPage() {
     }
   }, [addEntry]), REPLAY_EVENTS);
 
-  // HRPD/EV-DO events arrive from the aggregated event bus. They carry no
-  // wire timestamp, so stamp them with receive time.
   useEventStream("hrpd-session", useCallback((data: string) => {
     const event = HrpdSessionEvent.fromJSON(JSON.parse(data));
     const ts = hrpdTimestampUs(event);
@@ -314,8 +304,6 @@ export default function MessagesPage() {
       identity, sortKey: identity, event, seenCount: 1,
     });
   }, [addEntry]), REPLAY_EVENTS);
-
-
 
   useEventStream("a1", useCallback((data: string) => {
     const event: A1LogEvent = JSON.parse(data);

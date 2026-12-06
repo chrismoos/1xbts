@@ -1,10 +1,9 @@
 import type { EvdoSummary } from "@/lib/evdo";
 import { useLive } from "@/lib/live";
+import { genuineEsn, matchingMobileIdentity } from "./mobile-identity";
 
 import type { AccessEvent, PagingEvent, TrafficEvent } from "@/lib/proto/bsc/v1/service";
 
-/// Subset of the BSC's MobileInfo gRPC payload the message log needs to
-/// resolve "which mobile sent / received this event" and render a link.
 export interface MobileDirectoryEntry {
   address: string;
   state?: string;
@@ -32,68 +31,38 @@ export interface PacketSessionDirectoryFields {
 }
 
 export function useMobileDirectory(): MobileDirectoryEntry[] {
-  const { data } = useLive<MobileDirectoryEntry[]>("/api/mobiles");
+  const { data } = useMobileDirectoryResource<MobileDirectoryEntry>();
   return Array.isArray(data) ? data : EMPTY_DIRECTORY;
+}
+
+export function useMobileDirectoryResource<T>() {
+  const live = useLive<{ mobiles: T[]; unavailableBaseStations: string[] }>("/api/mobiles");
+  return { ...live, data: live.data?.mobiles, unavailableBaseStations: live.data?.unavailableBaseStations ?? [] };
 }
 
 const EMPTY_DIRECTORY: MobileDirectoryEntry[] = [];
 
-/// Best-effort match of a Paging/Traffic/Access event to a known mobile.
-/// Returns undefined when no entry in the directory is recognisably the
-/// counterpart (e.g. event arrived before the mobile registered, or the
-/// mobile has since been evicted).
 export function mobileForEvent(
   event: AccessEvent | PagingEvent | TrafficEvent,
   mobiles: MobileDirectoryEntry[],
 ): MobileDirectoryEntry | undefined {
-  if (mobiles.length === 0) return undefined;
-
-  // AccessEvent (RX from mobile) carries the richest identification.
-  if ("subscriberId" in event && event.subscriberId) {
-    const m = mobiles.find((m) => m.subscriberId === event.subscriberId);
-    if (m) return m;
-  }
-  if ("resolvedAddress" in event && event.resolvedAddress) {
-    const m = mobiles.find((m) => m.address === event.resolvedAddress);
-    if (m) return m;
-  }
-  if ("address" in event && typeof event.address === "string" && event.address) {
-    const m = mobiles.find((m) => m.address === event.address);
-    if (m) return m;
-  }
-  if ("esn" in event && typeof event.esn === "number") {
-    const esn = event.esn;
-    const m = mobiles.find((m) => m.esn === esn);
-    if (m) return m;
-  }
-  if ("meid" in event && typeof event.meid === "string" && event.meid) {
-    const meid = event.meid;
-    const m = mobiles.find((m) => m.meid === meid);
-    if (m) return m;
-  }
-
-  // PagingEvent uses header.resolvedAddress / header.address.{esn,imsiS,...}
   const header = "header" in event ? event.header : undefined;
-  if (header?.resolvedAddress) {
-    const m = mobiles.find((m) => m.address === header.resolvedAddress);
-    if (m) return m;
+  const meid = "meid" in event ? event.meid : undefined;
+  const esn = ("esn" in event ? event.esn : undefined) ?? header?.address?.esn;
+  if (meid || genuineEsn(esn)) return matchingMobileIdentity({ meid, esn }, mobiles);
+  const address = ("resolvedAddress" in event ? event.resolvedAddress : undefined)
+    || header?.resolvedAddress || ("address" in event && typeof event.address === "string" ? event.address : undefined);
+  if (address) {
+    const matches = mobiles.filter((mobile) => mobile.address === address);
+    if (matches.length > 0) return matches.length === 1 ? matches[0] : undefined;
   }
-  if (header?.address?.esn != null) {
-    const esn = header.address.esn;
-    const m = mobiles.find((m) => m.esn === esn);
-    if (m) return m;
+  if ("subscriberId" in event && event.subscriberId) {
+    return matchingMobileIdentity({ subscriberId: event.subscriberId }, mobiles);
   }
-
-  // TrafficEvent (and some access/paging events) carries a walsh code.
-  const walsh =
-    ("trafficWalshCode" in event ? event.trafficWalshCode : undefined) ??
-    ("walshCode" in event ? event.walshCode : undefined);
-  if (typeof walsh === "number") {
-    const m = mobiles.find((m) => m.trafficWalshCode === walsh);
-    if (m) return m;
-  }
-
-  return undefined;
+  const walsh = ("trafficWalshCode" in event ? event.trafficWalshCode : undefined)
+    ?? ("walshCode" in event ? event.walshCode : undefined);
+  const matches = walsh == null ? [] : mobiles.filter((mobile) => mobile.trafficWalshCode === walsh);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function isSyntheticPacketMobileAddress(address?: string): boolean {
@@ -109,70 +78,44 @@ export function mobileForPacketSession(
   session: PacketSessionDirectoryFields,
   mobiles: MobileDirectoryEntry[],
 ): MobileDirectoryEntry | undefined {
-  if (mobiles.length === 0) return undefined;
-
-  if (session.subscriberId) {
-    const m = mobiles.find((mobile) => mobile.subscriberId === session.subscriberId);
-    if (m) return m;
-  }
-  const subscriberImsi = session.subscriberImsi || session.imsi;
-  if (subscriberImsi) {
-    const m = mobiles.find((mobile) => mobile.imsi === subscriberImsi);
-    if (m) return m;
-  }
-  if (session.esn != null && session.esn !== 0) {
-    const m = mobiles.find((mobile) => mobile.esn === session.esn);
-    if (m) return m;
-  }
-  if (session.meid) {
-    const m = mobiles.find((mobile) => mobile.meid === session.meid);
-    if (m) return m;
+  if (session.meid || genuineEsn(session.esn) || session.subscriberId || session.subscriberImsi || session.imsi) {
+    return matchingMobileIdentity({ ...session, imsi: session.subscriberImsi || session.imsi }, mobiles);
   }
   if (session.mobileAddress && !isSyntheticPacketMobileAddress(session.mobileAddress)) {
-    const m = mobiles.find((mobile) => mobile.address === session.mobileAddress);
-    if (m) return m;
+    const matches = mobiles.filter((mobile) => mobile.address === session.mobileAddress);
+    return matches.length === 1 ? matches[0] : undefined;
   }
   if (session.accessTechnology !== "HRPD" && session.trafficWalshCode != null) {
-    const m = mobiles.find((mobile) => mobile.trafficWalshCode === session.trafficWalshCode);
-    if (m) return m;
+    const matches = mobiles.filter((mobile) => mobile.trafficWalshCode === session.trafficWalshCode);
+    return matches.length === 1 ? matches[0] : undefined;
   }
-
   return undefined;
 }
 
-/// Identifier kind used to render the message-log MS column. The single
-/// letters keep the column tight; the cell renders a tooltip with the full
-/// "phone / IMSI / ESN" name.
 export type MobileLabelKind = "P" | "I" | "E" | "M" | "?";
 
 export interface MobileLabel {
   kind: MobileLabelKind;
   value: string;
-  /// Long-form name for tooltip rendering ("phone", "IMSI", "ESN").
   full: string;
 }
 
-/// Annotated label for a mobile, in priority order:
-///   * `P` — HLR-resolved subscriber phone number
-///   * `I` — IMSI known but no subscriber
-///   * `E` — ESN-only mobile
-///   * `?` — raw address as last resort
 export function mobileLabel(mobile: MobileDirectoryEntry): MobileLabel {
   if (mobile.phoneNumber) {
     return { kind: "P", value: mobile.phoneNumber, full: "phone" };
   }
-  if (mobile.imsi) {
-    return { kind: "I", value: mobile.imsi, full: "IMSI" };
+  if (mobile.meid) {
+    return { kind: "M", value: mobile.meid.toUpperCase(), full: "MEID" };
   }
-  if (mobile.esn != null) {
+  if (genuineEsn(mobile.esn)) {
     return {
       kind: "E",
       value: `0x${(mobile.esn >>> 0).toString(16).toUpperCase().padStart(8, "0")}`,
       full: "ESN",
     };
   }
-  if (mobile.meid) {
-    return { kind: "M", value: mobile.meid.toUpperCase(), full: "MEID" };
+  if (mobile.imsi) {
+    return { kind: "I", value: mobile.imsi, full: "IMSI" };
   }
-  return { kind: "?", value: mobile.address, full: "address" };
+  return { kind: "?", value: "Unidentified handset", full: "handset" };
 }

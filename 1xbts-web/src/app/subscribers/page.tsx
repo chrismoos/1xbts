@@ -1,5 +1,9 @@
 "use client";
 
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
+
+import { mobileHref } from "@/lib/mobile-identity";
+
 import { liveSocket, useLive } from "@/lib/live";
 import { useEffect, useState } from "react";
 import Link from "next/link";
@@ -79,10 +83,9 @@ export default function SubscribersPage() {
   const [createError, setCreateError] = useState<unknown>(null);
   const listError = liveSubscribers.errorBody ?? liveSubscribers.error;
   const [showForm, setShowForm] = useState(false);
-  const liveMobiles = useLive<MobileInfo[]>("/api/mobiles").data;
+  const liveMobiles = useMobileDirectoryResource<MobileInfo>().data;
   const mobiles = Array.isArray(liveMobiles) ? liveMobiles : NO_MOBILES;
 
-  // Form state
   const [phoneNumber, setPhoneNumber] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [esnHex, setEsnHex] = useState("");
@@ -127,7 +130,6 @@ export default function SubscribersPage() {
       delete next.form;
       return next;
     });
-
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -203,7 +205,6 @@ export default function SubscribersPage() {
 
       liveSocket().refresh("/api/subscribers");
 
-      // Reset form
       setPhoneNumber("");
       setDisplayName("");
       setEsnHex("");
@@ -523,7 +524,7 @@ export default function SubscribersPage() {
                         if (!ms) return <span className="text-dimmed">-</span>;
                         return (
                           <Link
-                            href={`/mobiles/${encodeURIComponent(ms.address)}`}
+                            href={mobileHref(ms)}
                             className="text-accent-green hover:text-accent-green transition-colors"
                           >
                             {ms.state}

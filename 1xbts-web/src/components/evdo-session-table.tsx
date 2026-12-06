@@ -1,10 +1,14 @@
 "use client";
 
+import { cellDetailHref, cellEntryForCell } from "@/lib/cell-identity";
+
+import { mobileHref } from "@/lib/mobile-identity";
+
 import { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { EvdoChip, EvdoLinkChip, EvdoSnrBar, EvdoVerdictChip } from "@/components/evdo";
 import { reasonLabel } from "@/lib/admission";
-import { cellForColorCode, cellLabel, peerIdForCell } from "@/lib/cell";
+import { cellForColorCode, cellLabel } from "@/lib/cell";
 import {
   a10ForEvdo,
   drcRateLabel,
@@ -117,7 +121,7 @@ function SessionIdentity({ row, compact }: { row: EvdoSessionRow; compact?: bool
       ].filter((value): value is string => value != null);
   const heading =
     name && mobile ? (
-      <Link href={`/mobiles/${encodeURIComponent(mobile.address)}`} className="font-semibold text-primary hover:underline">
+      <Link href={mobileHref(mobile)} className="font-semibold text-primary hover:underline">
         {name}
       </Link>
     ) : identity.hardwareId ? (
@@ -192,7 +196,7 @@ function SessionRowView({
     );
   }
   const servingCell = cellForColorCode(cells, session.colorCode);
-  const servingPeerId = peerIdForCell(cells, servingCell);
+  const servingCellEntry = cellEntryForCell(cells, servingCell);
   return (
     <tr className="align-top">
       <td>
@@ -217,7 +221,7 @@ function SessionRowView({
       </td>
       <td>
         {isOneXMobile(mobile) ? (
-          <Link href={`/mobiles/${encodeURIComponent(mobile.address)}`}>
+          <Link href={mobileHref(mobile)}>
             <EvdoChip
               label={`1x · ${mobile.trafficWalshCode != null ? `W${mobile.trafficWalshCode}` : (mobile.state ?? "registered")}`}
               className="text-accent-blue bg-accent-blue-bg"
@@ -238,10 +242,10 @@ function SessionRowView({
         </Link>
         <div className="text-xs text-dimmed">
           color {session.colorCode}
-          {servingPeerId ? (
+          {servingCellEntry ? (
             <>
               {" · "}
-              <Link href={`/bts/${encodeURIComponent(servingPeerId)}`} className="text-accent-cyan hover:underline">
+              <Link href={cellDetailHref(servingCellEntry)} className="text-accent-cyan hover:underline">
                 {cellLabel(servingCell)}
               </Link>
             </>

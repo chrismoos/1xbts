@@ -1,5 +1,7 @@
 "use client";
 
+import { mobileHref } from "@/lib/mobile-identity";
+
 import Link from "next/link";
 import { use, useCallback, useEffect, useState } from "react";
 import { Card, Stat } from "@/components/card";
@@ -298,7 +300,7 @@ export default function PacketSessionDetailPage({
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-lg font-bold text-primary">
               {mobile && subscriberName ? (
-                <Link href={`/mobiles/${encodeURIComponent(mobile.address)}`} className="hover:underline">
+                <Link href={mobileHref(mobile)} className="hover:underline">
                   {subscriberName}
                 </Link>
               ) : (
@@ -367,7 +369,7 @@ export default function PacketSessionDetailPage({
             <span className="text-muted text-sm">Name</span>
             {mobile && subscriberName ? (
               <Link
-                href={`/mobiles/${encodeURIComponent(mobile.address)}`}
+                href={mobileHref(mobile)}
                 className="text-secondary text-sm hover:text-accent-cyan"
               >
                 {subscriberName}

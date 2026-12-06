@@ -1,5 +1,7 @@
 "use client";
 
+import { cellDetailHref } from "@/lib/cell-identity";
+
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -12,19 +14,23 @@ import { ErrorNotice } from "@/components/error-notice";
 
 export default function BaseStationDetailPage() {
   const raw = useParams().id;
-  const id = decodeURIComponent(Array.isArray(raw) ? raw[0] : (raw ?? ""));
-  const { nodes } = useBaseStations();
-  const node = nodes.find((candidate) => candidate.managementEndpoint === id);
+  const segment = Array.isArray(raw) ? raw[0] : (raw ?? "");
+  let id = segment;
+  try { id = decodeURIComponent(segment); } catch {}
+  const { nodes, error: nodesError, loading: nodesLoading } = useBaseStations();
+  const node = nodes.find((candidate) => candidate.nodeId === id);
 
+  const endpoint = node?.managementEndpoint;
   const [cells, setCells] = useState<BtsSummary[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (!endpoint) return;
     let cancelled = false;
     const load = () => {
       apiFetch<{ bts?: BtsSummary[] }>(
-        `/api/bts?baseStation=${encodeURIComponent(id)}`,
+        `/api/bts?baseStation=${encodeURIComponent(endpoint)}`,
         { cache: "no-store" },
         "load cells",
       )
@@ -47,11 +53,15 @@ export default function BaseStationDetailPage() {
       cancelled = true;
       clearInterval(interval);
     };
-  }, [id]);
+  }, [endpoint]);
 
   const inService = cells.filter(
     (summary) => summary.state === BtsAttachState.BTS_ATTACH_STATE_IN_SERVICE,
   ).length;
+
+  if (nodesLoading) return <div className="page-container text-sm text-muted">Loading base station…</div>;
+  if (nodesError) return <div className="page-container"><ErrorNotice error={nodesError} boxed /></div>;
+  if (!node) return <div className="page-container space-y-4"><p className="text-sm text-secondary">This base station is not configured.</p><Link href="/base-stations" className="text-sm text-accent-green">Back to base stations</Link></div>;
 
   return (
     <div className="page-container space-y-6">
@@ -59,7 +69,7 @@ export default function BaseStationDetailPage() {
         <Link href="/base-stations" className="text-xs text-accent-green hover:underline">
           &larr; Base Stations
         </Link>
-        <h1 className="text-lg font-bold font-mono">{node?.nodeId || id}</h1>
+        <h1 className="text-lg font-bold font-mono">{node?.nodeId || "Base station"}</h1>
         {cells.length > 0 && (
           <div className="flex gap-3 text-xs text-muted">
             <span>{cells.length} cells</span>
@@ -78,7 +88,7 @@ export default function BaseStationDetailPage() {
           </div>
           <div>
             <dt className="text-xs text-muted">Management</dt>
-            <dd className="font-mono text-xs text-secondary">{id}</dd>
+            <dd className="break-all font-mono text-xs text-secondary">{endpoint}</dd>
           </div>
           <div>
             <dt className="text-xs text-muted">A1</dt>
@@ -183,7 +193,7 @@ export default function BaseStationDetailPage() {
                     </td>
                     <td className="text-right">
                       <Link
-                        href={`/bts/${encodeURIComponent(summary.peerId)}?baseStation=${encodeURIComponent(id)}`}
+                        href={cellDetailHref({ ...summary, baseStationId: node.nodeId })}
                         className="text-xs text-accent-green hover:text-accent-green transition-colors"
                       >
                         View &rarr;

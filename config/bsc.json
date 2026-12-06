@@ -31,6 +31,7 @@
   },
   "bts_peers": [
     {
+      "id": "bts-1",
       "oam_endpoint": "http://127.0.0.1:17024",
       "abis_addr": "127.0.0.1:5604",
       "bearer_bind_addr": "127.0.0.1:17022",

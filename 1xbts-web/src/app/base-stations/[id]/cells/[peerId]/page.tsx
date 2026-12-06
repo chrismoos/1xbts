@@ -1,8 +1,12 @@
 "use client";
 
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
+
+import { mobileDisplayName, mobileHref } from "@/lib/mobile-identity";
+
 import { use, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { cellRouteMatches, decodeCellSegment } from "@/lib/cell-identity";
 import { Card, Stat } from "@/components/card";
 import { IqCaptureCard } from "@/components/iq-capture-card";
 import { TxBackoffDialog } from "@/components/tx-backoff-dialog";
@@ -47,27 +51,20 @@ function formatDb(value?: number): string {
   return value != null ? `${value.toFixed(1)} dB` : "-";
 }
 
-
 export default function BtsDetailPage({
   params,
 }: {
-  params: Promise<{ peerId: string }>;
+  params: Promise<{ peerId: string; id: string }>;
 }) {
-  const { peerId: rawPeerId } = use(params);
-  const peerId = decodeURIComponent(rawPeerId);
-  const baseStation = useSearchParams().get("baseStation");
+  const { peerId: rawPeerId, id: rawNodeId } = use(params);
+  const peerId = decodeCellSegment(rawPeerId);
+  const nodeId = decodeCellSegment(rawNodeId);
+  const { cells, error: cellsError, loading: cellsLoading, unavailableBaseStations } = useBtsList();
+  const matches = useMemo(() => peerId && nodeId ? cellRouteMatches(cells, peerId, nodeId) : [],
+    [cells, peerId, nodeId]);
+  const summary = matches.length === 1 ? matches[0] : undefined;
+  const baseStation = summary?.baseStation;
 
-  const { cells } = useBtsList();
-  const summary = useMemo(
-    () =>
-      cells.find(
-        (entry) =>
-          entry.peerId === peerId &&
-          (!baseStation || entry.baseStation === baseStation),
-      ),
-    [cells, peerId, baseStation],
-  );
-  // The broadcast identity is present only once the peer is in service.
   const cell = summary?.cell;
   const cellTok = useMemo(() => cellToken(cell), [cell]);
 
@@ -75,7 +72,7 @@ export default function BtsDetailPage({
   const closeBackoff = useCallback(() => setBackoffOpen(false), []);
   const [metrics, setMetrics] = useState<RadioMetrics | null>(null);
   const [powerControls, setPowerControls] = useState<ReversePowerControlEntry[]>([]);
-  const liveMobiles = useLive<ServedMobile[]>("/api/mobiles").data;
+  const liveMobiles = useMobileDirectoryResource<ServedMobile>().data;
   const mobiles = useMemo(() => (Array.isArray(liveMobiles) ? liveMobiles : []), [liveMobiles]);
   const { policy } = useAdmissionVerdicts({}, 1, true);
   const evdoScope =
@@ -95,7 +92,7 @@ export default function BtsDetailPage({
 
   useEffect(() => {
     if (!isFemto || !baseStation) return;
-    const query = new URLSearchParams({ baseStation, peerId });
+    const query = new URLSearchParams({ baseStation, peerId: summary?.peerId ?? "" });
     const load = () =>
       void apiFetch<typeof femtoStatus>(`/api/femtocells/status?${query}`, { cache: "no-store" }, "load the femtocell status")
         .then((status) => {
@@ -106,7 +103,7 @@ export default function BtsDetailPage({
     load();
     const interval = setInterval(load, 5000);
     return () => clearInterval(interval);
-  }, [isFemto, baseStation, peerId]);
+  }, [isFemto, baseStation, summary?.peerId]);
 
   const femtoAction = useCallback(async (action: "enable" | "disable" | "sync" | "reboot") => {
     if (!baseStation) return;
@@ -119,7 +116,7 @@ export default function BtsDetailPage({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ baseStation, peerId, action }),
+          body: JSON.stringify({ baseStation, peerId: summary?.peerId, action }),
         },
         action === "sync" ? "start a provisioning sync" : `${action} the femtocell`,
       );
@@ -129,18 +126,17 @@ export default function BtsDetailPage({
     } finally {
       setFemtoCommandPending(null);
     }
-  }, [baseStation, peerId]);
+  }, [baseStation, summary?.peerId]);
 
-  // The config includes live status such as the time source and GPS receiver.
   const liveConfig = useLive<BtsConfig>(
-    summary && !isFemto ? peerHref("/api/bts-config", peerId, baseStation) : null,
+    summary && !isFemto ? peerHref("/api/bts-config", summary.peerId, baseStation) : null,
   );
-  // A failed refresh keeps the last config on screen.
+
   const [lastConfig, setLastConfig] = useState<BtsConfig | null>(null);
   useEffect(() => {
     if (liveConfig.data) setLastConfig(liveConfig.data);
   }, [liveConfig.data]);
-  // The backoff the operator just applied, shown until the next refresh reports it.
+
   const [appliedBackoff, setAppliedBackoff] = useState<number | null>(null);
   const baseConfig = liveConfig.data ?? lastConfig;
   const config =
@@ -152,18 +148,18 @@ export default function BtsDetailPage({
 
   useEffect(() => {
     if (!summary || isFemto) return;
-    const es = new EventSource(peerHref("/api/radio-metrics", peerId, baseStation));
+    const es = new EventSource(peerHref("/api/radio-metrics", summary.peerId, baseStation));
     es.onmessage = (event) => {
       const data = JSON.parse(event.data);
       if (!data.error) setMetrics(data);
     };
     return () => es.close();
-  }, [peerId, baseStation, summary, isFemto]);
+  }, [baseStation, summary, isFemto]);
 
   const loadPowerControls = useCallback(async () => {
     if (!summary || isFemto) return;
     try {
-      const res = await fetch(peerHref("/api/bts/reverse-power-controls", peerId, baseStation), {
+      const res = await fetch(peerHref("/api/bts/reverse-power-controls", summary.peerId, baseStation), {
         cache: "no-store",
       });
       const data = await res.json();
@@ -172,7 +168,7 @@ export default function BtsDetailPage({
     } catch {
       setPowerControls([]);
     }
-  }, [peerId, baseStation, summary, isFemto]);
+  }, [baseStation, summary, isFemto]);
 
   useEffect(() => {
     void loadPowerControls();
@@ -181,8 +177,8 @@ export default function BtsDetailPage({
   }, [loadPowerControls]);
 
   const servedMobiles = useMemo(
-    () => mobiles.filter((mobile) => sameCell(mobile.servingCell, cell)),
-    [mobiles, cell],
+    () => mobiles.filter((mobile) => mobile.baseStations.includes(baseStation ?? "") && sameCell(mobile.servingCell, cell)),
+    [mobiles, cell, baseStation],
   );
 
   const mobileByWalsh = useMemo(() => {
@@ -236,6 +232,22 @@ export default function BtsDetailPage({
   const sessions = anSessions?.sessions;
   const rejected = servedMobiles.filter((mobile) => mobile.state === "RegistrationRejected").length;
   const calls = servedMobiles.filter((mobile) => mobile.trafficWalshCode != null).length;
+
+  if (!summary) {
+    return <div className="page-container space-y-4">
+      <Link href="/bts" className="text-sm text-accent-green hover:underline">&larr; Cells</Link>
+      <h1 className="text-lg font-bold">Cell</h1>
+      {cellsLoading ? <p className="text-sm text-muted">Loading cell…</p> : cellsError ? <ErrorNotice error={cellsError} boxed /> : (
+        <div className="space-y-3 text-sm text-secondary">
+          <p>{!peerId || nodeId === null ? "This cell identifier is invalid." : matches.length > 1
+            ? "This cell identifier is not unique. Check the base-station configuration."
+            : unavailableBaseStations.length > 0 ? "The cell list is incomplete. Some base stations could not be reached."
+            : "This cell is not configured. Open a cell from the cell list."}</p>
+
+        </div>
+      )}
+    </div>;
+  }
 
   return (
     <div className="page-container space-y-4">
@@ -486,10 +498,10 @@ function PowerControlRow({
       <td>
         {mobile ? (
           <Link
-            href={`/mobiles/${encodeURIComponent(mobile.address)}`}
+            href={mobileHref(mobile)}
             className="text-accent-green hover:text-accent-green transition-colors"
           >
-            {mobile.phoneNumber || mobile.subscriberDisplayName || mobile.address}
+            {mobileDisplayName(mobile)}
           </Link>
         ) : (
           <span className="text-dimmed">-</span>

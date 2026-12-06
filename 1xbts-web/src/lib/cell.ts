@@ -6,9 +6,12 @@ import {
 import type { CellId } from "@/lib/proto/bsc/v1/service";
 import type { BsSelector } from "@/lib/proto/mgmt/v1/service";
 
-// A cell picker option packs the cell token and its base station, since a
-// token is only unique within one base station.
+// Cell/sector numbers are unique only within one base station.
 const CELL_OPTION_SEP = "@@";
+
+export function shortBaseStation(endpoint: string): string {
+  return endpoint.replace(/^https?:\/\//, "");
+}
 
 export function cellOptionValue(token: string, baseStation: string): string {
   return `${token}${CELL_OPTION_SEP}${baseStation}`;
@@ -22,14 +25,6 @@ export function parseCellOption(value: string): {
   return { token, baseStation };
 }
 
-// Base station endpoint without its scheme, for compact picker labels.
-export function shortBaseStation(endpoint: string): string {
-  return endpoint.replace(/^https?:\/\//, "");
-}
-
-// A cell is addressed in URLs as "<cell>:<sector>" via the `cell` query
-// parameter on the BTS management API routes. The per-peer detail route is
-// keyed by peer id instead (see peerHref).
 export function cellToken(cell: CellId | null | undefined): string | null {
   if (!cell) return null;
   return `${cell.cell}:${cell.sector}`;
@@ -46,16 +41,11 @@ export function parseCellToken(
   return { cell, sector };
 }
 
-// Builds the CellRequest for an API route. An absent or unparsable `cell`
-// parameter leaves the cell unset, which the backend resolves to the single
-// enrolled cell.
 export function cellRequestFromUrl(url: string): { cell?: CellId } {
   const raw = new URL(url).searchParams.get("cell");
   return { cell: parseCellToken(raw) };
 }
 
-// A management CellRequest from a route's URL: a `peerId` query param, or a
-// `cell` param for the callers that still address by cell token.
 export function peerRequestFromUrl(url: string): {
   peerId?: string;
   cell?: CellId;
@@ -66,19 +56,15 @@ export function peerRequestFromUrl(url: string): {
   return { cell: parseCellToken(params.get("cell")) };
 }
 
-// Base-station selector from a route's URL. An absent `baseStation` param
-// yields an empty selector, which the MSC resolves to the sole base station.
+// The MSC resolves an empty selector only when one base station is configured.
 export function selectorFromUrl(url: string): BsSelector {
   return { baseStation: new URL(url).searchParams.get("baseStation") ?? "" };
 }
 
-// A base-station-scoped NetworkManagement request from a route's URL.
 export function bsRequestFromUrl(url: string): { selector: BsSelector } {
   return { selector: selectorFromUrl(url) };
 }
 
-// A cell-scoped NetworkManagement request from a route's URL, pairing the
-// base-station selector with the peer/cell CellRequest the BTS routes parse.
 export function cellScopedRequestFromUrl(url: string): {
   selector: BsSelector;
   request: CellRequest;
@@ -86,8 +72,6 @@ export function cellScopedRequestFromUrl(url: string): {
   return { selector: selectorFromUrl(url), request: peerRequestFromUrl(url) };
 }
 
-// Cell a page addresses when the URL names none. An in-service cell wins over
-// a merely enrolled one so the default lands on a cell that can answer.
 export function defaultCellToken(cells: BtsSummary[]): string | null {
   const inService = cells.find(
     (summary) => summary.state === BtsAttachState.BTS_ATTACH_STATE_IN_SERVICE,
@@ -121,7 +105,6 @@ export function cellHref(
   return `${path}?${params.toString()}`;
 }
 
-// Addresses a management API route by the peer's stable opaque id.
 export function peerHref(
   path: string,
   peerId: string | null | undefined,
@@ -133,26 +116,13 @@ export function peerHref(
   return `${path}?${params.toString()}`;
 }
 
-// Cell whose HRPD sector advertises `colorCode`. The color code is the top
-// byte of an access terminal's on-air identifier, so it maps an HRPD session
-// back to the cell that issued its UATI. The BSC keeps color codes distinct
-// across cells, so at most one matches.
 export function cellForColorCode(
   cells: BtsSummary[],
   colorCode: number | null | undefined,
 ): CellId | undefined {
   if (colorCode == null) return undefined;
-  return cells.find((cell) => cell.evdoColorCode === colorCode)?.cell;
-}
-
-// Peer id of the in-service cell matching `cell`, for linking to its detail
-// page.
-export function peerIdForCell(
-  cells: BtsSummary[],
-  cell: CellId | null | undefined,
-): string | undefined {
-  if (!cell) return undefined;
-  return cells.find((summary) => sameCell(summary.cell, cell))?.peerId;
+  const matches = cells.filter((cell) => cell.evdoColorCode === colorCode);
+  return matches.length === 1 ? matches[0].cell : undefined;
 }
 
 export function attachStateLabel(state: BtsAttachState): string {

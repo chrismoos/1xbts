@@ -1,4 +1,5 @@
 # HEAD
+- The UI now uses friendlier URLs for mobiles, base stations, and cells.
 - Added estimated MS distance to the UI.
 - Removed the static sample delay from radio configuration, it is now calibrated automatically at startup.
 - Fixed mobile-originated SMS delivery after traffic-channel assignment.

@@ -1,3 +1,4 @@
+import { cellDetailHref, type CellIdentity } from "./cell-identity";
 import {
   A1Direction,
   A1MessageType,
@@ -16,10 +17,9 @@ import {
 import type { CellId } from "@/lib/proto/events/v1/cell";
 import { serviceOptionName } from "@/lib/service-option";
 
-// SSE-compacted A1 message from `/api/events`: `sdu` is dropped for `sduHex` and IEs arrive pre-hexed, so the browser sees no base64 or Uint8Array.
 export interface A1LogEvent {
   voicePrivacy?: string;
-  // FEID for a femtocell, base-station id for a BSC. Empty when unknown.
+  // Femtocell FEID or BSC node ID, empty when unknown.
   peerId: string;
   direction: A1Direction;
   discriminator: A1MessageDiscriminator;
@@ -53,7 +53,7 @@ export interface A1LogInformationElement {
   iei: number;
   name: string;
   contentHex: string;
-  // Parsed convenience fields. `contentHex` above is always authoritative.
+
   mobileIdentity?: { form: A1MobileIdentityForm; imsi: string; esn: number; meid: string };
   serviceOption?: { serviceOption: number };
   registrationType?: { type: A1RegistrationType };
@@ -93,8 +93,7 @@ export function a1TimestampUs(event: A1LogEvent): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now() * 1000;
 }
 
-// A1 is a network-side interface, so UL/DL read relative to the MSC rather than
-// the TX/RX the air-interface lanes use.
+// A1 uplink and downlink are relative to the MSC.
 export function a1DirectionLabel(direction: A1Direction): string {
   switch (direction) {
     case A1Direction.A1_DIRECTION_UPLINK:
@@ -159,14 +158,12 @@ export function formatHexOctets(hex: string): string {
   return hex.replace(/(.{2})/g, "$1 ").trim();
 }
 
-// `peerId` is not assumed to be a femtocell FEID — A1 is spoken to a BSC too —
-// so lookups resolve against the live access-node list rather than building a
-// route from the identifier.
+// An A1 peer can identify an entire BSC, so it cannot always select a cell.
 export function a1NodeHref(
-  cells: { peerId?: string; baseStation?: string; cell?: { cell?: number; sector?: number } }[],
+  cells: CellIdentity[],
   match: { peerId?: string; cell?: { cell?: number; sector?: number } },
 ): string | null {
-  const entry = cells.find((candidate) => {
+  const matches = cells.filter((candidate) => {
     if (match.peerId) {
       return candidate.peerId === match.peerId;
     }
@@ -178,13 +175,8 @@ export function a1NodeHref(
     }
     return false;
   });
-  if (!entry?.peerId) {
-    return null;
-  }
-  const base = entry.baseStation
-    ? `?baseStation=${encodeURIComponent(entry.baseStation)}`
-    : "";
-  return `/bts/${encodeURIComponent(entry.peerId)}${base}`;
+  const href = matches.length === 1 ? cellDetailHref(matches[0]) : "/bts";
+  return href === "/bts" ? null : href;
 }
 
 export function a1DecodedIe(ie: A1LogInformationElement): string | null {
@@ -202,8 +194,7 @@ export function a1DecodedIe(ie: A1LogInformationElement): string | null {
     const name = serviceOptionName(so);
     return name ? `SO ${so} (${name})` : `SO ${so}`;
   }
-  // The generated `*ToJSON` helpers give the variant name. An unlisted wire
-  // value comes back as "UNRECOGNIZED", shown as the raw number.
+
   if (ie.registrationType) {
     return enumLabel(
       a1RegistrationTypeToJSON(ie.registrationType.type),

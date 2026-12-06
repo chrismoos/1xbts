@@ -1,5 +1,9 @@
 "use client";
 
+import { cellDetailHref } from "@/lib/cell-identity";
+
+import { useMobileDirectoryResource } from "@/lib/mobile-directory";
+
 import { useState, useCallback } from "react";
 import Link from "next/link";
 import { Card } from "@/components/card";
@@ -29,7 +33,7 @@ interface RadioMetrics {
   rx?: { rtRatio: number };
 }
 
-type NetworkCell = BtsSummary & { baseStation: string };
+type NetworkCell = BtsSummary & { baseStation: string; baseStationId: string };
 
 interface CoreStatus {
   components?: { msc: boolean; hlr: boolean; smsc: boolean };
@@ -126,7 +130,7 @@ export default function DashboardPage() {
   const networkCells = useLive<{ bts?: NetworkCell[] }>("/api/bts").data?.bts ?? NO_CELLS;
   const core = useLive<CoreStatus>("/api/core-status").data?.components;
   const [metricsByCell, setMetricsByCell] = useState<Record<string, RadioMetrics>>({});
-  const liveMobiles = useLive<MobileInfo[]>("/api/mobiles").data;
+  const liveMobiles = useMobileDirectoryResource<MobileInfo>().data;
   const mobiles = Array.isArray(liveMobiles) ? liveMobiles : NO_MOBILES;
   const channelData = useLive<ChannelsResponse>("/api/channels").data ?? null;
   const smsHistory =
@@ -143,8 +147,6 @@ export default function DashboardPage() {
     counts: [],
   });
 
-  // Stream live radio metrics, keyed by the cell that emitted them so the
-  // health rollup covers every cell rather than whichever reported last.
   useEventStream("radio-metrics", (data) => {
     const parsed = JSON.parse(data);
     if (parsed.error) return;
@@ -577,7 +579,7 @@ function NetworkCellRow({ cell, mobiles }: { cell: NetworkCell; mobiles: MobileI
       <div className="min-w-0">
         <div className="flex items-center gap-2">
           <Link
-            href={`/bts/${encodeURIComponent(cell.peerId || "")}?baseStation=${encodeURIComponent(cell.baseStation || "")}`}
+            href={cellDetailHref(cell)}
             className="text-sm text-secondary hover:text-accent-green truncate"
           >
             {cell.name || cellLabel(cell.cell)}

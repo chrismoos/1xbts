@@ -1,10 +1,14 @@
 "use client";
 
+import { cellDetailHref, cellEntryForCell } from "@/lib/cell-identity";
+
+import { mobileDisplayName, mobileHref } from "@/lib/mobile-identity";
+
 import Link from "next/link";
 import { esnManufacturer } from "@/lib/esn-manufacturer";
-import { formatEsn, formatMeid, formatTimeMs as formatTime } from "@/lib/format";
+import { formatMeid, formatTimeMs as formatTime } from "@/lib/format";
 import { radioConfigPairName } from "@/lib/radio-config";
-import { cellLabel, peerIdForCell } from "@/lib/cell";
+import { cellLabel } from "@/lib/cell";
 import { AccessBadge } from "@/components/access-activity";
 import { type AdmissionVerdict, accessClass, reasonLabel } from "@/lib/admission";
 import { RxPowerCell, SignalCell } from "@/components/signal-quality";
@@ -46,13 +50,6 @@ export interface MobileInfo {
   evdo?: EvdoSummary;
 }
 
-function formatMobileLabel(ms: MobileInfo): string {
-  const parts: string[] = [];
-  if (ms.esn != null) parts.push(`ESN ${formatEsn(ms.esn)}`);
-  if (ms.meid) parts.push(`MEID ${formatMeid(ms.meid)}`);
-  return parts.length > 0 ? parts.join(" / ") : ms.address;
-}
-
 function formatSubscriberId(subscriberId: string): string {
   if (subscriberId.length <= 20) return subscriberId;
   return `${subscriberId.slice(0, 8)}...${subscriberId.slice(-8)}`;
@@ -74,7 +71,7 @@ export function MobilesTable({
       <table className="data-table">
         <thead>
           <tr>
-            <th>Address</th>
+            <th>Handset</th>
             <th>Subscriber</th>
             <th>State</th>
             {closed && <th>Access</th>}
@@ -89,14 +86,14 @@ export function MobilesTable({
         </thead>
         <tbody>
           {mobiles.map((ms, i) => {
-            const id = encodeURIComponent(ms.address);
+            const href = mobileHref(ms);
             const isHrpd = ms.state.startsWith("EV-DO");
-            const servingPeerId = peerIdForCell(cells, ms.servingCell);
+            const servingCellEntry = cellEntryForCell(cells, ms.servingCell, ms.baseStation);
             return (
               <tr key={i}>
                 <td className="text-secondary font-mono">
-                  <Link href={`/mobiles/${id}`} className="hover:text-accent-green hover:underline">
-                    {formatMobileLabel(ms)}
+                  <Link href={href} className="hover:text-accent-green hover:underline">
+                    {mobileDisplayName(ms)}
                   </Link>
                   <div className="text-[11px] text-muted">
                     <div className="font-mono">
@@ -195,9 +192,9 @@ export function MobilesTable({
                 )}
                 {!hideCell && (
                   <td className="font-mono">
-                    {servingPeerId ? (
+                    {servingCellEntry ? (
                       <Link
-                        href={`/bts/${encodeURIComponent(servingPeerId)}`}
+                        href={cellDetailHref(servingCellEntry)}
                         className="text-secondary hover:text-accent-green transition-colors"
                       >
                         {cellLabel(ms.servingCell)}
@@ -244,7 +241,7 @@ export function MobilesTable({
                 </td>
                 <td className="text-right">
                   <Link
-                    href={`/mobiles/${id}`}
+                    href={href}
                     className="text-xs text-accent-green hover:text-accent-green transition-colors"
                   >
                     View &rarr;

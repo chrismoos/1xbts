@@ -1,5 +1,9 @@
 "use client";
 
+import { cellDetailHref, cellEntryForCell } from "@/lib/cell-identity";
+
+import { mobileDisplayName, mobileHref } from "@/lib/mobile-identity";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -8,7 +12,7 @@ import { EvdoChip, EvdoLinkChip, EvdoVerdictChip } from "@/components/evdo";
 import { HrpdAdmissionCard } from "@/components/hrpd-admission";
 import { EvdoEventTable } from "@/components/evdo-events";
 import { TimeSeriesChart } from "@/components/time-series-chart";
-import { cellForColorCode, cellLabel, peerIdForCell } from "@/lib/cell";
+import { cellForColorCode, cellLabel } from "@/lib/cell";
 import {
   a10ForEvdo,
   drcRateLabel,
@@ -106,8 +110,7 @@ export default function EvdoSessionPage() {
   const [samples, setSamples] = useState<DrcSample[]>([]);
   const mobiles = useMobileDirectory();
   const { cells } = useBtsList();
-  // Fingerprints of events seeded from history, consumed once if they also
-  // arrive live (avoids a duplicate row at the load→stream boundary).
+  // History and live event streams overlap, so each seeded fingerprint is consumed once.
   const dedupRef = useRef<Set<string>>(new Set());
 
   const liveSession = useLive<unknown>(`/api/an-sessions/${uatiParam}`);
@@ -154,7 +157,7 @@ export default function EvdoSessionPage() {
             }
           }
         }
-        // Records are oldest-first. The timeline renders newest-first.
+
         setTimeline(rows.reverse().slice(0, MAX_TIMELINE));
         setSamples(seeded.slice(-MAX_SAMPLES));
       })
@@ -238,7 +241,7 @@ export default function EvdoSessionPage() {
   );
 
   const servingCell = cellForColorCode(cells, session?.fullUati?.colorCode ?? session?.colorCode);
-  const servingPeerId = peerIdForCell(cells, servingCell);
+  const servingCellEntry = cellEntryForCell(cells, servingCell);
   const canonicalUati = formatHrpdFullUati(session?.fullUati);
   const link = session ? evdoLinkState(session.connected, packet?.phase) : undefined;
 
@@ -265,10 +268,10 @@ export default function EvdoSessionPage() {
           <div className="mt-1.5 font-mono text-xs text-muted">
             UATI {uatiHex(uatiNum)}
             {session && ` · color ${session.colorCode}`}
-            {servingPeerId && (
+            {servingCellEntry && (
               <>
                 {" · "}
-                <Link href={`/bts/${encodeURIComponent(servingPeerId)}`} className="text-accent-cyan hover:underline">
+                <Link href={cellDetailHref(servingCellEntry)} className="text-accent-cyan hover:underline">
                   {cellLabel(servingCell)}
                 </Link>
               </>
@@ -347,7 +350,7 @@ export default function EvdoSessionPage() {
                   <div className="mt-1.5 font-mono text-sm">W{identity.mobile.trafficWalshCode}</div>
                 )}
                 <Link
-                  href={`/mobiles/${encodeURIComponent(identity.mobile.address)}`}
+                  href={mobileHref(identity.mobile)}
                   className="text-xs text-accent-blue hover:underline"
                 >
                   Open mobile →
@@ -421,7 +424,7 @@ function SessionHeading({ identity, hasSession }: { identity?: EvdoIdentity; has
     <div>
       <h1 className={`text-2xl font-semibold ${name ? "" : identity?.hardwareId ? "text-accent-amber" : "text-muted"}`}>
         {mobile && name ? (
-          <Link href={`/mobiles/${encodeURIComponent(mobile.address)}`} className="hover:underline">
+          <Link href={mobileHref(mobile)} className="hover:underline">
             {title}
           </Link>
         ) : (
@@ -558,7 +561,7 @@ function IdentityTable({
   if (isOneXMobile(mobile)) {
     rows.push({
       name: "1x mobile",
-      value: mobile.address,
+      value: mobileDisplayName(mobile),
       source: "BSC registration",
       status: { label: `same ${identity.matchedBy.join(" and ")}`, ok: true },
     });
