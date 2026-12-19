@@ -18,10 +18,33 @@ pub struct CreateCallRequest {
     pub call_id: u64,
     /// Digit string or address identifying the caller, if known.
     pub calling_party: Option<String>,
+    pub calling_name: Option<String>,
     /// Digit string or address identifying the callee, if known.
     pub called_party: Option<String>,
     /// Service option used by the mobile leg.
     pub service_option: u16,
+    /// Withhold the caller identity from the called party.
+    pub caller_privacy: bool,
+    /// The subscriber that forwarded the call.
+    pub diversion: Option<Diversion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiversionReason {
+    Unknown,
+    Unconditional,
+    Busy,
+    NoAnswer,
+    DoNotDisturb,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diversion {
+    pub number: String,
+    pub reason: DiversionReason,
+    /// Forwarding hops including this one (RFC 5806 counter).
+    pub counter: u8,
 }
 
 /// Cause used when the MSC releases a media-gateway call.
@@ -84,6 +107,10 @@ pub enum MediaGatewayEvent {
         called_number: String,
         caller_number: String,
         caller_display: String,
+        /// The INVITE asked for identity privacy (RFC 3323).
+        caller_privacy: bool,
+        /// The INVITE was forwarded to this MSC (RFC 5806).
+        diversion: Option<Diversion>,
         offered_codecs: Vec<String>,
     },
     InboundCancel {
@@ -95,6 +122,15 @@ pub enum MediaGatewayEvent {
         payload: VocoderFrame,
         sequence: u64,
         service_option: u16,
+    },
+    /// The SIP peer held or resumed the call.
+    RemoteHold {
+        handle: CallHandle,
+        held: bool,
+    },
+    MessageWaiting {
+        mailbox: String,
+        new_messages: u32,
     },
 }
 
@@ -173,6 +209,19 @@ pub trait MediaGatewayClient: Send + Sync {
         _duration_samples: u16,
         _end: bool,
         _start_of_event: bool,
+    ) -> Result<(), MgwError> {
+        Ok(())
+    }
+
+    /// Holds or resumes the call leg toward its SIP peer.
+    async fn set_hold(&self, _handle: CallHandle, _hold: bool) -> Result<(), MgwError> {
+        Ok(())
+    }
+
+    async fn acknowledge_message_waiting(
+        &self,
+        _mailbox: &str,
+        _new_messages: u32,
     ) -> Result<(), MgwError> {
         Ok(())
     }

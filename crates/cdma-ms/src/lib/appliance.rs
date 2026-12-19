@@ -30,6 +30,9 @@ pub struct MsStatusSnapshot {
     pub call_state: String,
     pub voice_service_option: u16,
     pub caller_number: String,
+    pub caller_name: String,
+    pub messages_waiting: u32,
+    pub redirecting_number: String,
 }
 
 /// Only voice service options may enter the incoming-call state. SMS and data pages must not ring.
@@ -71,16 +74,25 @@ fn fold(s: &mut MsStatusSnapshot, ev: &MsEvent) {
             s.call_state = "incoming".to_string();
             s.voice_service_option = *service_option;
             s.caller_number.clear();
+            s.caller_name.clear();
+            s.redirecting_number.clear();
         }
         MsEvent::CallRinging {
-            caller_number,
+            caller,
             service_option,
         } if is_voice_service_option(*service_option) => {
             s.call_state = "ringing".to_string();
             s.voice_service_option = *service_option;
-            s.caller_number = caller_number.clone().unwrap_or_default();
+            s.caller_number = if caller.restricted {
+                "Restricted".to_string()
+            } else {
+                caller.number.clone().unwrap_or_default()
+            };
+            s.caller_name = caller.name.clone().unwrap_or_default();
+            s.redirecting_number = caller.redirecting_number.clone().unwrap_or_default();
         }
         MsEvent::CallAnswered => s.call_state = "connected".to_string(),
+        MsEvent::MessageWaiting { count } => s.messages_waiting = u32::from(*count),
         MsEvent::ServiceConnected { service_option }
             if is_voice_service_option(*service_option)
                 && !matches!(s.call_state.as_str(), "incoming" | "ringing") =>
@@ -92,6 +104,8 @@ fn fold(s: &mut MsStatusSnapshot, ev: &MsEvent) {
             s.call_state = "idle".to_string();
             s.voice_service_option = 0;
             s.caller_number.clear();
+            s.caller_name.clear();
+            s.redirecting_number.clear();
         }
         _ => {}
     }
@@ -203,6 +217,10 @@ impl MsAppliance {
         self.station.originate(service_option, digits);
     }
 
+    pub fn send_flash(&self, flash: crate::traffic::Flash) -> Result<(), String> {
+        self.station.send_flash(flash)
+    }
+
     pub fn send_dtmf_burst(&self, burst: crate::traffic::DtmfBurst) -> Result<(), String> {
         self.station.send_dtmf_burst(burst)
     }
@@ -244,7 +262,11 @@ mod tests {
         fold(
             &mut status,
             &MsEvent::CallRinging {
-                caller_number: Some("5551212".to_string()),
+                caller: crate::traffic::CallerId {
+                    number: Some("5551212".to_string()),
+                    name: Some("Ada".to_string()),
+                    ..Default::default()
+                },
                 service_option: cdma_voice::SERVICE_OPTION_EVRC_A,
             },
         );
@@ -256,6 +278,7 @@ mod tests {
         );
         assert_eq!(status.call_state, "ringing");
         assert_eq!(status.caller_number, "5551212");
+        assert_eq!(status.caller_name, "Ada");
 
         fold(&mut status, &MsEvent::CallAnswered);
         assert_eq!(status.call_state, "connected");

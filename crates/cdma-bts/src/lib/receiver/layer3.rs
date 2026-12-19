@@ -204,8 +204,8 @@ pub enum PageRecord {
         special_service: bool,
         service_option: Option<u16>,
     },
-    /// PAGE_CLASS = 3: Broadcast page
-    Broadcast { bc_addr: u16 },
+    /// PAGE_CLASS '11', PAGE_SUBCLASS '00': format 12 (C.S0004-E §3.1.2.2.1.1.2.1).
+    Broadcast { burst_type: u8, bc_addr: Vec<u8> },
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1165,12 +1165,27 @@ fn decode_general_page(
                 });
             }
             3 => {
-                // Class 3: Broadcast page
-                if bs.len() < 16 {
+                // PAGE_SUBCLASS(2) BURST_TYPE(6) ADDR_LEN(4) BC_ADDR(8 × ADDR_LEN).
+                if bs.len() < 12 {
                     break;
                 }
-                let bc_addr = read(bs, 16, "BC_ADDR")? as u16;
-                page_records.push(PageRecord::Broadcast { bc_addr });
+                let page_subclass = read(bs, 2, "PAGE_SUBCLASS")? as u8;
+                if page_subclass != 0 {
+                    break;
+                }
+                let burst_type = read(bs, 6, "BURST_TYPE")? as u8;
+                let addr_len = read(bs, 4, "ADDR_LEN")? as usize;
+                if bs.len() < addr_len * 8 {
+                    break;
+                }
+                let mut bc_addr = Vec::with_capacity(addr_len);
+                for _ in 0..addr_len {
+                    bc_addr.push(read(bs, 8, "BC_ADDR")? as u8);
+                }
+                page_records.push(PageRecord::Broadcast {
+                    burst_type,
+                    bc_addr,
+                });
             }
             _ => break,
         }
@@ -1500,9 +1515,12 @@ fn print_general_page(m: &GeneralPageMessage) {
                 debug!("        TMSI_CODE_ADDR: 0x{:08x}", tmsi_code_addr);
                 print_special_service(*special_service, *service_option);
             }
-            PageRecord::Broadcast { bc_addr } => {
-                debug!("    [{}] Class 3 (Broadcast)", i);
-                debug!("        BC_ADDR: 0x{:04x}", bc_addr);
+            PageRecord::Broadcast {
+                burst_type,
+                bc_addr,
+            } => {
+                debug!("    [{}] Class 3 (Broadcast) burst_type={}", i, burst_type);
+                debug!("        BC_ADDR: {:02X?}", bc_addr);
             }
         }
     }

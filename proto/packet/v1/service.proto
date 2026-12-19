@@ -134,7 +134,7 @@ message PacketSessionInfo {
   string nai = 38;
   // Source address of the authenticated A11 registration.
   optional string pcf_peer_ip = 39;
-  optional uint64 registration_id = 40;
+  optional uint64 registration_id = 40 [jstype = JS_STRING];
 }
 
 // One trace event emitted by PPP, RLP, IP transport, or capture code.

@@ -1,10 +1,13 @@
 pub mod handoff_messages;
+pub mod info_records;
 pub mod message_types;
 pub mod paging_messages;
 
 use crate::{bits::Bitstream, mac::ChannelType, time::CdmaSystemTime};
 use message_types::MessageId;
 use paging_messages::MsAddress;
+
+pub use info_records::InfoRecordList;
 
 /// Opaque service data unit type: a raw bitstream payload.
 pub type Sdu = Bitstream;

@@ -194,6 +194,20 @@ impl MscCallController {
         Ok(())
     }
 
+    /// Replaces or clears the media-gateway handle of a call session.
+    pub fn set_media_gateway_handle(
+        &mut self,
+        call_id: CallId,
+        handle: Option<CallHandle>,
+    ) -> Result<(), CallControlError> {
+        let session = self
+            .calls
+            .get_mut(&call_id)
+            .ok_or(CallControlError::UnknownCall(call_id))?;
+        session.media_gateway_handle = handle;
+        Ok(())
+    }
+
     /// Applies a BSC-originated A1 message to an existing MSC call session.
     pub fn apply_from_bsc(
         &mut self,

@@ -19,8 +19,8 @@ use tokio_stream::StreamExt;
 use cdma_ms::config::MsNodeConfig;
 use cdma_ms::grpc::proto::ms_service_client::MsServiceClient;
 use cdma_ms::grpc::proto::{
-    Diagnostics, MsState, MsStatus, OriginateRequest, PowerOnRequest, SendDtmfBurstRequest,
-    SendSmsRequest, VoicePcmFrame,
+    Diagnostics, FlashRequest, MsState, MsStatus, OriginateRequest, PowerOnRequest,
+    SendDtmfBurstRequest, SendSmsRequest, VoicePcmFrame,
 };
 use cdma_voice::{
     SERVICE_OPTION_BASIC_VOICE, SERVICE_OPTION_EVRC_A, SERVICE_OPTION_EVRC_B,
@@ -808,6 +808,23 @@ impl HandsetApp {
                 .await;
         });
     }
+    /// SEND during a call answers or swaps a waiting call.
+    fn flash(&mut self) {
+        let mut client = self.client.clone();
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            let message = match client
+                .flash(FlashRequest {
+                    digits: String::new(),
+                })
+                .await
+            {
+                Ok(_) => "Flash sent".to_string(),
+                Err(error) => format!("Flash failed: {}", error.message()),
+            };
+            shared.lock().unwrap().dtmf_result = Some(message);
+        });
+    }
     fn hang_up(&mut self) {
         self.calling = false;
         self.digits.clear();
@@ -1214,6 +1231,14 @@ impl HandsetApp {
                     .font(si(11.0))
                     .color(EL_DIM),
             );
+            if status.messages_waiting > 0 {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Voicemail · {}", status.messages_waiting))
+                        .font(sib(12.0))
+                        .color(EL_INK),
+                );
+            }
         });
         screen_footer(
             ui,
@@ -1299,11 +1324,19 @@ impl HandsetApp {
     }
 
     fn view_incoming(&self, ui: &mut egui::Ui, status: &MsStatus) {
-        let who = if status.caller_number.is_empty() {
+        let number = if status.caller_number.is_empty() {
             "Unknown".to_string()
         } else {
             status.caller_number.clone()
         };
+        let mut who = if status.caller_name.is_empty() {
+            number
+        } else {
+            format!("{}\n{number}", status.caller_name)
+        };
+        if !status.redirecting_number.is_empty() {
+            who.push_str(&format!("\nforwarded from {}", status.redirecting_number));
+        }
         ui.add_space(10.0);
         ui.vertical_centered(|ui| {
             ui.label(RichText::new("Incoming call").font(sib(15.0)).color(EL_INK));
@@ -1712,6 +1745,7 @@ impl HandsetApp {
             View::Compose => self.send_sms(),
             View::Messages => self.screen = Screen::Compose,
             View::Incoming => self.answer(),
+            View::InCall => self.flash(),
             _ => self.call(),
         }
     }

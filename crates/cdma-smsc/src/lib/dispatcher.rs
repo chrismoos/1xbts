@@ -14,6 +14,7 @@ const INTERCONNECT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Deferral {
+    Scheduled,
     NoMsc,
     Offline,
     UnknownDestination,
@@ -30,6 +31,7 @@ struct DeliveryAddress {
 }
 
 pub struct Dispatcher {
+    settings: crate::config::TextOptions,
     repo: Arc<dyn SmscRepository>,
     router: Router,
     deliveries: Arc<DeliveryHub>,
@@ -43,11 +45,20 @@ impl Dispatcher {
         deliveries: Arc<DeliveryHub>,
     ) -> Self {
         Self {
+            settings: Default::default(),
             repo,
             router,
             deliveries,
             interconnect: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: crate::config::TextOptions) -> Self {
+        self.settings = settings;
+        self
+    }
+    pub fn settings(&self) -> &crate::config::TextOptions {
+        &self.settings
     }
 
     pub fn with_interconnect(mut self, egress: Arc<dyn InterconnectEgress>) -> Self {
@@ -60,6 +71,28 @@ impl Dispatcher {
     }
 
     pub async fn dispatch(&self, submission: &SmsSubmission) -> Result<(), Deferral> {
+        if submission.metadata.store_only {
+            return Err(Deferral::Scheduled);
+        }
+        if submission
+            .metadata
+            .not_before
+            .is_some_and(|time| time > chrono::Utc::now())
+        {
+            return Err(Deferral::Scheduled);
+        }
+        if submission
+            .metadata
+            .expires_at
+            .is_some_and(|time| time <= chrono::Utc::now())
+        {
+            self.repo
+                .expire_due(chrono::Utc::now())
+                .await
+                .map_err(|error| Deferral::Storage(error.to_string()))?;
+            return Err(Deferral::Undeliverable("Message expired".into()));
+        }
+
         let Some(number) = submission.destination_number.as_deref() else {
             return self.try_deliver(submission).await;
         };
@@ -79,6 +112,23 @@ impl Dispatcher {
             submission.from_interconnect,
         ) {
             MoSmsRoute::Local { .. } => self.try_deliver(submission).await,
+            MoSmsRoute::Interconnect if matches!(submission.metadata.mt_message_type, 4..=6) => {
+                let reason = "acknowledgment not forwardable".to_string();
+                if let Some(attempt) = self
+                    .repo
+                    .claim_delivery(submission.sms_id, local)
+                    .await
+                    .map_err(|error| Deferral::Storage(error.to_string()))?
+                {
+                    self.finish(
+                        submission.sms_id,
+                        attempt.sms_delivery_attempt_id,
+                        DeliveryCompletion::Failed(Some(reason.clone())),
+                    )
+                    .await?;
+                }
+                Err(Deferral::Undeliverable(reason))
+            }
             MoSmsRoute::Interconnect => self.forward(submission).await,
             MoSmsRoute::Undeliverable(cause) => {
                 let reason = cause.reason().to_string();
@@ -86,7 +136,7 @@ impl Dispatcher {
                     .repo
                     .claim_delivery(submission.sms_id, local)
                     .await
-                    .map_err(Deferral::Storage)?
+                    .map_err(|error| Deferral::Storage(error.to_string()))?
                 {
                     self.finish(
                         submission.sms_id,
@@ -113,11 +163,12 @@ impl Dispatcher {
             .repo
             .claim_delivery(submission.sms_id, None)
             .await
-            .map_err(Deferral::Storage)?
+            .map_err(|error| Deferral::Storage(error.to_string()))?
         else {
             return Ok(());
         };
         let message = InterconnectSms {
+            priority: submission.metadata.options.priority,
             sms_id: submission.sms_id,
             source: submission.originating_number.clone(),
             destination: submission.destination_number.clone().unwrap_or_default(),
@@ -187,15 +238,81 @@ impl Dispatcher {
         subscriber_id: Option<Uuid>,
         serving_node: Option<String>,
     ) -> Result<(), Deferral> {
+        if submission.metadata.store_only {
+            return Err(Deferral::Scheduled);
+        }
+        if submission
+            .metadata
+            .not_before
+            .is_some_and(|time| time > chrono::Utc::now())
+        {
+            return Err(Deferral::Scheduled);
+        }
         let Some(attempt) = self
             .repo
             .claim_delivery(submission.sms_id, subscriber_id)
             .await
-            .map_err(Deferral::Storage)?
+            .map_err(|error| Deferral::Storage(error.to_string()))?
         else {
             return Ok(());
         };
+        let mut submission = self
+            .repo
+            .get_submission(submission.sms_id)
+            .await
+            .map_err(|error| Deferral::Storage(error.to_string()))?
+            .unwrap_or_else(|| submission.clone());
+        let built = match crate::mt_build::build_mt_segments(&submission, &self.settings) {
+            Ok(built) => built,
+            Err(error) => {
+                self.finish(
+                    submission.sms_id,
+                    attempt.sms_delivery_attempt_id,
+                    DeliveryCompletion::Failed(Some(error.to_string())),
+                )
+                .await?;
+                return Err(Deferral::Undeliverable(error.to_string()));
+            }
+        };
+        let encoding = built.encoding.map(|encoding| encoding.code());
+        let total = built.segments.len() as u32;
+        if submission.metadata.mt_encoding != encoding
+            || submission.metadata.mt_segments_total != Some(total)
+        {
+            submission.metadata.mt_segments_done = 0;
+        }
+        submission.metadata.mt_segments = built.segments.clone();
+        submission.metadata.mt_encoding = encoding;
+        submission.metadata.mt_segments_total = Some(total);
+        submission.metadata.degraded = built.degraded;
+        self.repo
+            .save_metadata(submission.sms_id, &submission.metadata)
+            .await
+            .map_err(|error| Deferral::Storage(error.to_string()))?;
+        let done = submission.metadata.mt_segments_done;
+        if done == total {
+            self.finish(
+                submission.sms_id,
+                attempt.sms_delivery_attempt_id,
+                DeliveryCompletion::Delivered,
+            )
+            .await?;
+            return Ok(());
+        }
         let command = DeliveryCommand {
+            segments: built
+                .segments
+                .into_iter()
+                .skip(done as usize)
+                .map(|segment| crate::proto::MtSegment {
+                    teleservice_id: u32::from(segment.teleservice_id),
+                    bearer_data: segment.bearer_data,
+                })
+                .collect(),
+            segments_done: done,
+            request_transport_ack: self.settings.request_transport_ack,
+            traffic_channel_min_segments: self.settings.traffic_channel_min_segments as u32,
+            transport_ack_timeout_secs: crate::config::TRANSPORT_ACK_TIMEOUT_SECS,
             sms_id: submission.sms_id.to_string(),
             attempt_id: attempt.sms_delivery_attempt_id.to_string(),
             target: Some(DeliveryTarget {
@@ -265,20 +382,45 @@ impl Dispatcher {
             .repo
             .finish_delivery(sms_id, attempt_id, outcome)
             .await
-            .map_err(Deferral::Storage)?
+            .map_err(|error| Deferral::Storage(error.to_string()))?
         {
             log::debug!("SMSC: ignored stale outcome for {sms_id}/{attempt_id}");
         }
         Ok(())
     }
 
+    pub async fn record_segment_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        segments: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
+        self.repo
+            .record_segment_progress(sms_id, attempt_id, segments)
+            .await
+    }
+
     pub async fn record_outcome(&self, sms_id: Uuid, attempt_id: Uuid, result: AttemptResult) {
+        self.record_outcome_progress(sms_id, attempt_id, result, 0)
+            .await;
+    }
+    pub async fn record_outcome_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        result: AttemptResult,
+        segments_delivered: u32,
+    ) {
         let outcome = match result {
             AttemptResult::Delivered => DeliveryCompletion::Delivered,
             AttemptResult::Failed(detail) => DeliveryCompletion::Failed(detail),
             AttemptResult::NotReachable(detail) => DeliveryCompletion::Retry(detail),
         };
-        if let Err(error) = self.finish(sms_id, attempt_id, outcome).await {
+        if let Err(error) = self
+            .repo
+            .finish_delivery_progress(sms_id, attempt_id, outcome, segments_delivered)
+            .await
+        {
             log::error!("SMSC: could not record outcome for {sms_id}/{attempt_id}: {error:?}");
         }
     }

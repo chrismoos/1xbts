@@ -604,7 +604,7 @@ async fn keyed_otapa_without_proof_waits_for_a_unique_challenge_that_must_pass()
                 subscriber_id,
                 imsi: AUTH_TEST_IMSI.to_string(),
                 audio_file: None,
-                caller_number: None,
+                caller: None,
                 service_option: SERVICE_OPTION_OTASP,
             },
         );
@@ -778,7 +778,7 @@ async fn mo_traffic_sms_retains_identity_after_assignment_until_clear() {
             let message = cdma_ios::AddsDeliverMessage {
                 adds_user_part: cdma_ios::AddsUserPart {
                     burst_type: cdma_common::consts::BURST_TYPE_SMS,
-                    data: cdma_common::sms::encode_mo_sms_submit("5912", "Hi", 2),
+                    data: cdma_common::sms::encode_mo_sms_submit("5912", "Hi", 2).unwrap(),
                 },
                 tag: None,
             };
@@ -896,7 +896,8 @@ async fn traffic_sms_rechecks_subscriber_status_in_every_authentication_mode() {
                             "5550000007",
                             "status regression",
                             1,
-                        ),
+                        )
+                        .unwrap(),
                     },
                     tag: None,
                 };
@@ -923,6 +924,56 @@ async fn traffic_sms_rechecks_subscriber_status_in_every_authentication_mode() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn multipart_text_reaches_smsc_and_oversized_legacy_delivery_fails_without_paging() {
+    let hlr = Arc::new(StubHlrRepo::default());
+    let repo =
+        cdma_smsc::repository::GrpcSmscRepository::connect_lazy("http://127.0.0.1:1").unwrap();
+    let mut sms = crate::sms::MscSmsCoordinator::new(Arc::new(repo), hlr, AccessMode::Open);
+    let recorder = Arc::new(SmsSubmissions::default());
+    sms.set_mo_submitter(recorder.clone());
+    let _sms_id = sms
+        .send_sms(crate::sms::SmsSendRequest {
+            message_idempotency_key: None,
+            originating_number: "1234".into(),
+            text: "a".repeat(256),
+            destination: crate::sms::SmsDestinationKey::PhoneNumber("5550000007".into()),
+            timeout_ms: 30_000,
+            teleservice_id: None,
+            raw_user_data: None,
+            serving_node: None,
+            options: None,
+        })
+        .await
+        .unwrap();
+
+    let (outcomes, mut results) = tokio::sync::mpsc::channel(1);
+    sms.set_outcome_reporter(outcomes);
+    let (client, endpoint) = cdma_bsc_a1_edge_compat::InProcessMscClient::pair(8);
+    let command = cdma_smsc::proto::DeliveryCommand {
+        sms_id: uuid::Uuid::new_v4().to_string(),
+        attempt_id: uuid::Uuid::new_v4().to_string(),
+        target: Some(cdma_smsc::proto::DeliveryTarget {
+            identity: Some(cdma_smsc::proto::delivery_target::Identity::Imsi(
+                AUTH_TEST_IMSI.into(),
+            )),
+            serving_node: Some(test_node().0),
+        }),
+        originating_number: "1234".into(),
+        text: "a".repeat(256),
+        ..Default::default()
+    };
+    sms.deliver_from_smsc(command, &endpoint).await;
+    let outcome = results.try_recv().unwrap();
+    assert_eq!(
+        outcome.result,
+        cdma_smsc::proto::delivery_outcome::Result::Failed as i32
+    );
+    assert!(outcome.detail.unwrap().contains("too long"));
+    assert!(sms.take_traffic_deliveries().is_empty());
+    assert!(client.inbound_rx.lock().await.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -986,6 +1037,7 @@ async fn mt_sms_rechecks_current_status_before_submission_and_delivery() {
                     text: "delivery status regression".into(),
                     teleservice_id: None,
                     raw_user_data: raw_user_data.clone(),
+                    ..Default::default()
                 };
                 sms.deliver_from_smsc(command, &endpoint).await;
                 if allowed {
@@ -1075,7 +1127,8 @@ async fn traffic_sms_preserves_meid_identity_from_an_existing_mt_call() {
                     "5550000007",
                     "MEID status regression",
                     1,
-                ),
+                )
+                .unwrap(),
             },
             tag: None,
         };
@@ -1251,4 +1304,34 @@ async fn network_data_calls_refuse_inactive_subscribers_before_paging() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn a_roamer_is_redirected_and_a_home_mobile_registers() {
+    let hlr = Arc::new(StubHlrRepo::default());
+    let mut runtime =
+        authenticating_runtime_with_hlr(crate::authentication::AuthenticationMode::Off, hlr);
+    runtime.config.redirect_roamers = crate::redirection::RedirectRoamersConfig {
+        enabled: true,
+        home_imsi_prefixes: vec![AUTH_TEST_IMSI[..6].to_string()],
+        return_if_fail: true,
+        target: cdma_common::lac::paging_messages::RedirectionTarget {
+            band_class: 1,
+            expected_sid: 0,
+            expected_nid: 65535,
+            channels: vec![75],
+        },
+    };
+    let (reply, _) = register(
+        &mut runtime,
+        registration(Some(AUTH_TEST_IMSI), Some(GENUINE_ESN)),
+    )
+    .await;
+    assert_eq!(reply, cdma_ios::MessageType::LocationUpdatingAccept);
+    let (reply, _) = register(
+        &mut runtime,
+        registration(Some("311480000000001"), Some(GENUINE_ESN)),
+    )
+    .await;
+    assert_eq!(reply, cdma_ios::MessageType::ServiceRedirection);
 }

@@ -1,4 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+mod delivery;
+#[cfg(test)]
+mod delivery_tests;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +23,7 @@ use crate::runtime::MscA1Endpoint;
 fn encode_delivery_payload(
     command: &cdma_smsc::proto::DeliveryCommand,
     message_id: u16,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, cdma_common::sms::SmsEncodeError> {
     use cdma_common::sms::{
         TELESERVICE_WMT, UserData, encode_sms_deliver, encode_sms_deliver_typed,
     };
@@ -33,7 +37,7 @@ fn encode_delivery_payload(
     }
     let user_data = match command.raw_user_data.as_deref() {
         Some(bytes) => UserData::Octet(bytes.to_vec()),
-        None => UserData::Ascii7(command.text.clone()),
+        None => UserData::text(&command.text),
     };
     encode_sms_deliver_typed(
         &command.originating_number,
@@ -46,9 +50,20 @@ fn encode_delivery_payload(
 use cdma_smsc::proto::delivery_outcome::Result as OutcomeResult;
 
 struct SmsCorrelation {
+    encoding: Option<u8>,
+    rejected_encoding: Option<u8>,
     sms_id: Uuid,
     attempt_id: Uuid,
     sent_at: Instant,
+    mobile_identity: MobileIdentity,
+    node: BaseStationId,
+    remaining: VecDeque<Vec<u8>>,
+    delivered: u32,
+    traffic_call: Option<crate::call_control::CallId>,
+    request_transport_ack: bool,
+    reply_seq: Option<u8>,
+    link_acked: bool,
+    transport_ack_timeout: Duration,
 }
 
 pub(crate) struct SmsTrafficDelivery {
@@ -57,14 +72,16 @@ pub(crate) struct SmsTrafficDelivery {
     pub mobile_identity: MobileIdentity,
     pub serving_node: BaseStationId,
     pub adds_page: Vec<u8>,
-    pub tag: u32,
+    remaining: VecDeque<Vec<u8>>,
+    request_transport_ack: bool,
+    transport_ack_timeout: Duration,
 }
 
 pub(crate) struct MscSmsCoordinator {
-    smsc: Arc<dyn SmscRepository>,
     hlr: Arc<dyn HlrRepository>,
     access_mode: crate::admission::AccessMode,
     next_tag: u32,
+    completed_sms_calls: Vec<crate::call_control::CallId>,
     pending: HashMap<u32, SmsCorrelation>,
     outcomes: Option<tokio::sync::mpsc::Sender<cdma_smsc::proto::DeliveryOutcome>>,
     mo_submitter: Option<Arc<dyn cdma_smsc::client::MoSubmitter>>,
@@ -90,6 +107,7 @@ impl std::fmt::Display for SmsDestinationKey {
 /// Inputs to a management-plane SMS send request.
 #[derive(Debug)]
 pub struct SmsSendRequest {
+    pub options: Option<Box<cdma_smsc::proto::BearerOptions>>,
     pub message_idempotency_key: Option<String>,
     pub originating_number: String,
     pub text: String,
@@ -109,15 +127,15 @@ pub struct SmsSendRequest {
 
 impl MscSmsCoordinator {
     pub(crate) fn new(
-        smsc: Arc<dyn SmscRepository>,
+        _smsc: Arc<dyn SmscRepository>,
         hlr: Arc<dyn HlrRepository>,
         access_mode: crate::admission::AccessMode,
     ) -> Self {
         Self {
-            smsc,
             hlr,
             access_mode,
             next_tag: 1,
+            completed_sms_calls: Vec::new(),
             pending: HashMap::new(),
             outcomes: None,
             mo_submitter: None,
@@ -166,6 +184,18 @@ impl MscSmsCoordinator {
         result: OutcomeResult,
         detail: Option<String>,
     ) {
+        self.report_progress(sms_id, attempt_id, result, detail, 0, None)
+            .await;
+    }
+    async fn report_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        result: OutcomeResult,
+        detail: Option<String>,
+        segments_delivered: u32,
+        rejected_encoding: Option<u8>,
+    ) {
         let Some(outcomes) = self.outcomes.as_ref() else {
             return;
         };
@@ -174,6 +204,8 @@ impl MscSmsCoordinator {
             attempt_id: attempt_id.to_string(),
             result: result as i32,
             detail,
+            segments_delivered,
+            rejected_encoding: rejected_encoding.map(u32::from),
         };
         if outcomes.send(outcome).await.is_err() {
             warn!("MSC SMS: could not report the outcome for {sms_id}");
@@ -247,167 +279,9 @@ impl MscSmsCoordinator {
                         })
                     })
                 }),
-            MobileIdentity::Meid(_) => return false,
+            MobileIdentity::Meid(_) | MobileIdentity::BroadcastAddress(_) => return false,
         };
         Self::mt_subscriber_admitted(resolved)
-    }
-
-    pub(crate) async fn deliver_from_smsc(
-        &mut self,
-        command: cdma_smsc::proto::DeliveryCommand,
-        a1: &dyn MscA1Endpoint,
-    ) {
-        let Ok(sms_id) = Uuid::parse_str(&command.sms_id) else {
-            warn!("MSC SMS: the SMSC asked to deliver {} ", command.sms_id);
-            return;
-        };
-        let Ok(attempt_id) = Uuid::parse_str(&command.attempt_id) else {
-            warn!("MSC SMS: delivery {sms_id} has no valid attempt ID");
-            return;
-        };
-        let Some(target) = command.target.as_ref() else {
-            self.report(
-                sms_id,
-                attempt_id,
-                OutcomeResult::Failed,
-                Some("no target".into()),
-            )
-            .await;
-            return;
-        };
-        let mobile_identity = match target.identity.as_ref() {
-            Some(cdma_smsc::proto::delivery_target::Identity::Imsi(imsi)) => {
-                MobileIdentity::Imsi(imsi.clone())
-            }
-            Some(cdma_smsc::proto::delivery_target::Identity::Esn(esn)) => {
-                match u32::try_from(*esn) {
-                    Ok(esn) => MobileIdentity::Esn(esn),
-                    Err(_) => {
-                        self.report(
-                            sms_id,
-                            attempt_id,
-                            OutcomeResult::Failed,
-                            Some("ESN too large".into()),
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            }
-            None => {
-                self.report(
-                    sms_id,
-                    attempt_id,
-                    OutcomeResult::Failed,
-                    Some("no identity".into()),
-                )
-                .await;
-                return;
-            }
-        };
-        let Some(node) = self
-            .delivery_node(&mobile_identity, target.serving_node.as_deref())
-            .filter(|node| a1.is_attached(node))
-        else {
-            self.report(
-                sms_id,
-                attempt_id,
-                OutcomeResult::NotReachable,
-                Some("no attached serving node".into()),
-            )
-            .await;
-            return;
-        };
-
-        if !self.delivery_admitted(&mobile_identity, &node).await {
-            warn!("MSC SMS: delivery {sms_id} refused by closed access policy");
-            self.report(
-                sms_id,
-                attempt_id,
-                OutcomeResult::Failed,
-                Some("recipient access denied".into()),
-            )
-            .await;
-            return;
-        }
-
-        let message_id = self.alloc_tag() as u16;
-        let tag_value = self.alloc_tag();
-        let payload = encode_delivery_payload(&command, message_id);
-        let adds_page = AddsPageMessage {
-            mobile_identity: mobile_identity.clone(),
-            adds_user_part: AddsUserPart {
-                burst_type: 0x03, // SMS
-                data: payload,
-            },
-            tag: Some(Tag(tag_value)),
-            slot_cycle_index: None,
-        };
-        let page_payload = match adds_page.encode() {
-            Ok(payload) => payload,
-            Err(e) => {
-                self.report(
-                    sms_id,
-                    attempt_id,
-                    OutcomeResult::Failed,
-                    Some(format!("payload too large for A1 ADDS Page: {e}")),
-                )
-                .await;
-                return;
-            }
-        };
-        if command.raw_user_data.is_none() || a1.supports_binary_sms_adds_page(&node) {
-            let encoded = cdma_ios::EncodedA1Message::from_message(&cdma_ios::Message::new(
-                cdma_ios::MessageType::AddsPage,
-                page_payload,
-            ));
-            if let Err(e) = a1.send_to_node(&node, encoded).await {
-                self.report(
-                    sms_id,
-                    attempt_id,
-                    OutcomeResult::NotReachable,
-                    Some(format!("send to {node} failed: {e}")),
-                )
-                .await;
-                return;
-            }
-            self.pending.insert(
-                tag_value,
-                SmsCorrelation {
-                    sms_id,
-                    attempt_id,
-                    sent_at: Instant::now(),
-                },
-            );
-            info!("MSC SMS: sent ADDS Page for sms_id={sms_id} tag={tag_value} on request");
-        } else {
-            self.traffic_deliveries.push(SmsTrafficDelivery {
-                sms_id,
-                attempt_id,
-                mobile_identity,
-                serving_node: node,
-                adds_page: page_payload,
-                tag: tag_value,
-            });
-            info!(
-                "MSC SMS: staged traffic-channel SMS delivery for sms_id={sms_id} tag={tag_value}"
-            );
-        }
-    }
-
-    pub(crate) fn take_traffic_deliveries(&mut self) -> Vec<SmsTrafficDelivery> {
-        std::mem::take(&mut self.traffic_deliveries)
-    }
-
-    pub(crate) fn begin_pending(&mut self, tag: u32, sms_id: Uuid, attempt_id: Uuid) {
-        self.pending.insert(
-            tag,
-            SmsCorrelation {
-                sms_id,
-                attempt_id,
-                sent_at: Instant::now(),
-            },
-        );
     }
 
     pub(crate) async fn send_sms(
@@ -434,6 +308,7 @@ impl MscSmsCoordinator {
             .with("feature", "smsc"));
         };
         let message = cdma_smsc::client::MtSubmission {
+            options: req.options.as_deref().cloned(),
             message_idempotency_key: req.message_idempotency_key.clone(),
             originating_number: req.originating_number.clone(),
             destination: match &req.destination {
@@ -459,87 +334,24 @@ impl MscSmsCoordinator {
         })
     }
 
-    pub(crate) async fn handle_adds_page_ack(&mut self, msg: &AddsPageAckMessage) {
-        let tag = match msg.tag {
-            Some(t) => t.0,
-            None => {
-                warn!("MSC SMS: ADDS Page Ack missing tag — cannot correlate");
-                return;
-            }
-        };
-        let correlation = match self.pending.remove(&tag) {
-            Some(c) => c,
-            None => {
-                warn!("MSC SMS: ADDS Page Ack tag={tag} unknown — dropped");
-                return;
-            }
-        };
-        let success = msg.cause.is_none();
-        let failure_reason = msg
-            .cause
-            .map(|c| format!("ADDS Page Ack cause=0x{:02X}", c.0));
-        let result = if success {
-            OutcomeResult::Delivered
-        } else {
-            OutcomeResult::NotReachable
-        };
-        self.report(
-            correlation.sms_id,
-            correlation.attempt_id,
-            result,
-            failure_reason,
-        )
-        .await;
-        info!(
-            "MSC SMS: ADDS Page Ack sms_id={} success={success} tag={tag}",
-            correlation.sms_id
-        );
-    }
-
-    /// Handles an incoming ADDS Deliver Ack from the BS (traffic-channel delivery result).
-    pub(crate) async fn handle_adds_deliver_ack(&mut self, msg: &AddsDeliverAckMessage) {
-        let tag = match msg.tag {
-            Some(t) => t.0,
-            None => {
-                warn!("MSC SMS: ADDS Deliver Ack missing tag — cannot correlate");
-                return;
-            }
-        };
-        let correlation = match self.pending.remove(&tag) {
-            Some(c) => c,
-            None => {
-                warn!("MSC SMS: ADDS Deliver Ack tag={tag} unknown — dropped");
-                return;
-            }
-        };
-        let success = msg.cause.is_none();
-        let failure_reason = msg
-            .cause
-            .map(|c| format!("ADDS Deliver Ack cause=0x{:02X}", c.0));
-        let result = if success {
-            OutcomeResult::Delivered
-        } else {
-            OutcomeResult::NotReachable
-        };
-        self.report(
-            correlation.sms_id,
-            correlation.attempt_id,
-            result,
-            failure_reason,
-        )
-        .await;
-        info!(
-            "MSC SMS: ADDS Deliver Ack sms_id={} success={success} tag={tag}",
-            correlation.sms_id
-        );
-    }
-
     /// Handles an ADDS Transfer from BS (MO SMS received on access channel).
     pub(crate) async fn handle_adds_transfer(
         &mut self,
         msg: &AddsTransferMessage,
         serving_node: &BaseStationId,
+        a1: &dyn MscA1Endpoint,
     ) {
+        if self
+            .handle_transport_ack(
+                &msg.mobile_identity_imsi,
+                serving_node,
+                &msg.adds_user_part,
+                a1,
+            )
+            .await
+        {
+            return;
+        }
         self.record_mo_sms(
             &msg.mobile_identity_imsi,
             msg.mobile_identity_esn.as_ref(),
@@ -557,7 +369,15 @@ impl MscSmsCoordinator {
         mobile_identity: &MobileIdentity,
         mobile_identity_esn: Option<&MobileIdentity>,
         mobile_identity_meid: Option<&MobileIdentity>,
+        serving_node: &BaseStationId,
+        a1: &dyn MscA1Endpoint,
     ) {
+        if self
+            .handle_transport_ack(mobile_identity, serving_node, &msg.adds_user_part, a1)
+            .await
+        {
+            return;
+        }
         self.record_mo_sms(
             mobile_identity,
             mobile_identity_esn,
@@ -568,38 +388,11 @@ impl MscSmsCoordinator {
         .await;
     }
 
-    pub(crate) async fn expire_pending(&mut self, timeout: Duration) {
-        let now = Instant::now();
-        let expired_tags: Vec<u32> = self
-            .pending
-            .iter()
-            .filter(|(_, c)| now.duration_since(c.sent_at) > timeout)
-            .map(|(k, _)| *k)
-            .collect();
-        for tag in expired_tags {
-            if let Some(c) = self.pending.remove(&tag) {
-                warn!(
-                    "MSC SMS: delivery tag={} expired after {}s for sms_id={}",
-                    tag,
-                    timeout.as_secs(),
-                    c.sms_id
-                );
-                self.report(
-                    c.sms_id,
-                    c.attempt_id,
-                    OutcomeResult::NotReachable,
-                    Some("delivery ack timeout".to_string()),
-                )
-                .await;
-            }
-        }
-    }
-
     // Internal helpers
 
     fn alloc_tag(&mut self) -> u32 {
         let tag = self.next_tag;
-        self.next_tag = self.next_tag.wrapping_add(1).max(1);
+        self.next_tag = (self.next_tag.wrapping_add(1) & 0x7fff_ffff).max(1);
         tag
     }
 
@@ -624,14 +417,21 @@ impl MscSmsCoordinator {
             return;
         };
 
+        if !matches!(decoded.message_type, 2 | 5 | 6) {
+            info!(
+                "MSC SMS: ignoring unsupported MO bearer message type {}",
+                decoded.message_type
+            );
+            return;
+        }
         let imsi = match mobile_identity_imsi {
             MobileIdentity::Imsi(imsi) => imsi.as_str(),
             MobileIdentity::Esn(_) => {
                 warn!("MSC SMS: ADDS Transfer with ESN-only identity, no IMSI");
                 return;
             }
-            MobileIdentity::Meid(_) => {
-                warn!("MSC SMS: ADDS Transfer with MEID-only identity, no IMSI");
+            MobileIdentity::Meid(_) | MobileIdentity::BroadcastAddress(_) => {
+                warn!("MSC SMS: ADDS Transfer without an IMSI identity");
                 return;
             }
         };
@@ -692,17 +492,61 @@ impl MscSmsCoordinator {
             return;
         }
 
+        self.submit_decoded_mo(
+            originating.phone_number,
+            Some(originating.subscriber_id),
+            decoded,
+        );
+    }
+
+    fn submit_decoded_mo(
+        &self,
+        originating_number: String,
+        originating_subscriber_id: Option<Uuid>,
+        decoded: cdma_common::sms::DecodedMoSms,
+    ) {
         let Some(submitter) = self.mo_submitter.as_ref() else {
             warn!("MSC SMS: no SMSC to hand the message to — dropped");
             return;
         };
+        let preserve_raw = !decoded
+            .msg_encoding
+            .is_some_and(|encoding| encoding.is_text())
+            || decoded
+                .header
+                .as_ref()
+                .is_some_and(|header| header.has_extended_content())
+            || matches!(
+                decoded.teleservice_id,
+                cdma_common::sms::TELESERVICE_WAP | cdma_common::sms::TELESERVICE_CATPT
+            );
         let message = cdma_smsc::client::MoSubmission {
-            originating_number: originating.phone_number.clone(),
+            originating_number: originating_number.clone(),
             destination_number: decoded.destination_number.clone(),
             text: decoded.text.clone(),
-            originating_subscriber_id: Some(originating.subscriber_id),
+            originating_subscriber_id,
             teleservice_id: Some(decoded.teleservice_id),
-            raw_user_data: None,
+            raw_user_data: preserve_raw.then(|| {
+                decoded
+                    .bearer
+                    .user_data
+                    .as_ref()
+                    .map(|data| data.chari.clone())
+                    .unwrap_or_default()
+            }),
+            raw_bearer_data: decoded.raw_bearer_data.clone(),
+            options: None,
+            encoding: decoded.msg_encoding.map(|encoding| encoding.code()),
+            concat: if preserve_raw {
+                None
+            } else {
+                decoded
+                    .header
+                    .as_ref()
+                    .and_then(|header| header.concat().ok().flatten())
+            },
+            header_ind: decoded.bearer.header_ind,
+            bearer_message_type: decoded.message_type,
             fingerprint: MoSmsFingerprint {
                 teleservice_id: decoded.teleservice_id,
                 message_type: decoded.message_type,
@@ -714,7 +558,7 @@ impl MscSmsCoordinator {
             match submitter.submit_mo(message).await {
                 Ok((sms_id, accepted)) => info!(
                     "MSC SMS: handed {} -> {} to the SMSC as {sms_id} (new={accepted})",
-                    originating.phone_number, decoded.destination_number
+                    originating_number, decoded.destination_number
                 ),
                 Err(e) => warn!("MSC SMS: the SMSC would not take the message: {e}"),
             }
@@ -726,21 +570,7 @@ impl MscSmsCoordinator {
         originating_number: &str,
         decoded: &cdma_common::sms::DecodedMoSms,
     ) {
-        let _ = self
-            .smsc
-            .create_or_get_recent_mo_submission(
-                originating_number,
-                &decoded.destination_number,
-                &decoded.text,
-                None,
-                None,
-                &MoSmsFingerprint {
-                    teleservice_id: decoded.teleservice_id,
-                    message_type: decoded.message_type,
-                    message_id: decoded.message_id,
-                },
-            )
-            .await;
+        self.submit_decoded_mo(originating_number.to_owned(), None, decoded.clone());
     }
 }
 
@@ -782,9 +612,152 @@ mod tests {
     use super::*;
     use cdma_hlr::model::MobileIdentityKey;
 
-    struct BinarySmsEndpoint {
-        supports_adds_page: bool,
-        sent: std::sync::Mutex<Vec<cdma_ios::EncodedA1Message>>,
+    struct CapturedMo(tokio::sync::mpsc::Sender<cdma_smsc::client::MoSubmission>);
+
+    #[async_trait::async_trait]
+    impl cdma_smsc::client::MoSubmitter for CapturedMo {
+        async fn submit_mo(
+            &self,
+            message: cdma_smsc::client::MoSubmission,
+        ) -> Result<(Uuid, bool), String> {
+            self.0
+                .send(message)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok((Uuid::new_v4(), true))
+        }
+
+        async fn submit_mt(&self, _: cdma_smsc::client::MtSubmission) -> Result<Uuid, String> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn mo_handoff_preserves_unicode_binary_and_extended_user_data() {
+        use cdma_common::sms::{
+            BearerData, EncodedUserData, MessageType, MsgEncoding, PointToPoint, SmsAddress,
+            TELESERVICE_WAP, TELESERVICE_WEMT, TELESERVICE_WMT, TransportMessage,
+            bearer::{Priority, ReplyOption},
+            text::encode_text_with_header,
+            udh::{HeaderElement, UserDataHeader},
+        };
+        let mut coordinator = MscSmsCoordinator::new(
+            Arc::new(
+                cdma_smsc::repository::GrpcSmscRepository::connect_lazy("http://127.0.0.1:1")
+                    .unwrap(),
+            ),
+            Arc::new(
+                cdma_hlr::repository::GrpcHlrRepository::connect_lazy("http://127.0.0.1:1")
+                    .unwrap(),
+            ),
+            crate::admission::AccessMode::Open,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        coordinator.set_mo_submitter(Arc::new(CapturedMo(sender)));
+        let text = "Zażółć 你好 😀";
+        let header = UserDataHeader {
+            elements: vec![HeaderElement {
+                identifier: cdma_common::sms::udh::IEI_PORTS_16BIT,
+                data: vec![0x0b, 0x84, 0x23, 0xf0],
+            }],
+        };
+        for (teleservice, data, raw) in [
+            (
+                TELESERVICE_WMT,
+                encode_text_with_header(MsgEncoding::Unicode, text, None).unwrap(),
+                false,
+            ),
+            (
+                TELESERVICE_WAP,
+                EncodedUserData::octets(&[0, 1, 0, 0x0b, 0x84, 0, 0, 0xff]).unwrap(),
+                true,
+            ),
+            (
+                TELESERVICE_WEMT,
+                encode_text_with_header(MsgEncoding::Unicode, text, Some(&header)).unwrap(),
+                true,
+            ),
+        ] {
+            let bearer = BearerData {
+                message_type: Some(MessageType::Submit),
+                message_id: 42,
+                header_ind: teleservice == TELESERVICE_WEMT,
+                user_data: Some(data.clone()),
+                priority: Some(Priority::Urgent),
+                reply_option: Some(ReplyOption {
+                    delivery_ack: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let bytes = TransportMessage::PointToPoint(PointToPoint {
+                teleservice_id: teleservice,
+                destination: Some(SmsAddress::new("1001").unwrap()),
+                bearer_data: Some(bearer.encode().unwrap()),
+                ..Default::default()
+            })
+            .encode()
+            .unwrap();
+            let decoded = cdma_common::sms::decode_mo_sms(&bytes).unwrap();
+            for subscriber in [None, Some(Uuid::new_v4())] {
+                coordinator.submit_decoded_mo("1000".into(), subscriber, decoded.clone());
+                let submitted = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(submitted.teleservice_id, Some(teleservice));
+                assert_eq!(submitted.originating_subscriber_id, subscriber);
+                assert_eq!(submitted.destination_number, "1001");
+                assert_eq!(submitted.raw_bearer_data, bearer.encode().unwrap());
+                assert_eq!(submitted.raw_user_data, raw.then(|| data.chari.clone()));
+                if !raw {
+                    assert_eq!(submitted.text, text);
+                }
+                assert!(submitted.concat.is_none());
+                assert_eq!(submitted.header_ind, bearer.header_ind);
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_encodes_unicode_for_default_and_explicit_teleservices() {
+        for teleservice_id in [
+            None,
+            Some(u32::from(cdma_common::sms::TELESERVICE_WMT)),
+            Some(0x1005),
+        ] {
+            let command = cdma_smsc::proto::DeliveryCommand {
+                originating_number: "1234".into(),
+                text: "café 你好 😀".into(),
+                teleservice_id,
+                ..Default::default()
+            };
+            let bytes = encode_delivery_payload(&command, 42).unwrap();
+            let decoded = cdma_common::sms::decode_mt_sms(&bytes).unwrap();
+            assert_eq!(decoded.text, command.text);
+            assert_eq!(decoded.message_id, 42);
+        }
+    }
+
+    #[test]
+    fn oversized_delivery_returns_an_encoding_error() {
+        for raw_user_data in [None, Some(vec![0; 256])] {
+            let command = cdma_smsc::proto::DeliveryCommand {
+                originating_number: "1234".into(),
+                text: "a".repeat(256),
+                raw_user_data,
+                ..Default::default()
+            };
+            assert!(matches!(
+                encode_delivery_payload(&command, 1),
+                Err(cdma_common::sms::SmsEncodeError::TooLong { .. })
+            ));
+        }
+    }
+
+    pub(super) struct BinarySmsEndpoint {
+        pub(super) supports_adds_page: bool,
+        pub(super) sent: std::sync::Mutex<Vec<cdma_ios::EncodedA1Message>>,
     }
 
     #[async_trait::async_trait]
@@ -861,8 +834,9 @@ mod tests {
                 text: String::new(),
                 teleservice_id: Some(u32::from(cdma_common::sms::TELESERVICE_WAP)),
                 raw_user_data: Some(vec![0, 1, 2, 3]),
+                ..Default::default()
             };
-            let expected_payload = encode_delivery_payload(&command, 1);
+            let expected_payload = encode_delivery_payload(&command, 1).unwrap();
             coordinator.deliver_from_smsc(command, &endpoint).await;
             let sent = endpoint.sent.lock().unwrap();
             let traffic = coordinator.take_traffic_deliveries();

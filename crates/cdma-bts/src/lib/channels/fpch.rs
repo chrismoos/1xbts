@@ -15,7 +15,10 @@ use crate::{
 
 use super::Channel;
 
+const FPCH_MAX_DATA_RATE_BPS: usize = 9600;
+
 pub struct Config<const EK: usize, const ER: usize> {
+    /// 9600 or 4800 bps.
     pub data_rate: usize,
     pub encoder: Encoder<EK, ER>,
     pub interleaver: BitReversalInterleaver,
@@ -119,10 +122,12 @@ impl<const EK: usize, const ER: usize> ForwardPagingChannel<EK, ER> {
             }
             source_bits.push(source_bit);
 
-            // Convolutional encode (rate 1/2) — no symbol repetition for 9600 bps
-            config.encoder.encode(bit).iter().for_each(|b| {
-                block.push(*b);
-            });
+            // At 4800 bps each code symbol is sent twice, so both rates fill
+            // 19 200 sps.
+            let repeat = FPCH_MAX_DATA_RATE_BPS / config.data_rate;
+            for symbol in config.encoder.encode(bit) {
+                block.extend(std::iter::repeat_n(symbol, repeat));
+            }
         }
 
         // Interleave
@@ -226,6 +231,80 @@ impl<const EK: usize, const ER: usize> Channel for ForwardPagingChannel<EK, ER> 
         let start = out.len();
         while out.len() - start < num_samples {
             out.extend(self.next(system_time));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lac::MessageControlStatusBlock;
+    use crate::lac::message_types::MessageId;
+    use crate::mac::types::ChannelType;
+    use crate::phy::coding::block_interleaver::SR1_PARAMS_384;
+    use crate::phy::coding::convolutional::get_1_2_k9_encoder;
+    use cdma_common::bits::Bitstream;
+
+    const FRAGMENT_BITS: usize = 384;
+
+    fn channel(data_rate: usize) -> ForwardPagingChannel<9, 2> {
+        ForwardPagingChannel::new(Config {
+            data_rate,
+            encoder: get_1_2_k9_encoder(),
+            interleaver: BitReversalInterleaver::new(SR1_PARAMS_384),
+            long_code_generator: LongCodeGenerator::new_paging_channel(1, 0),
+            bypass_long_code: true,
+            pn_pilot_offset: 0,
+            force_zero_payload_bits: false,
+            lc_chip_cursor: 0,
+            debug_windows_left: 0,
+        })
+    }
+
+    fn fragment() -> DataRequest {
+        DataRequest {
+            channel_type: ChannelType::FPch,
+            size: FRAGMENT_BITS,
+            data: Bitstream::new_init(&[1u8; FRAGMENT_BITS]),
+            mcsb: MessageControlStatusBlock {
+                channel: ChannelType::FPch,
+                mobile_p_rev: None,
+                extended_encryption: false,
+                message_id: MessageId::GeneralPage,
+                length_bits: FRAGMENT_BITS,
+                requested_tx_time: None,
+                tx_deadline: None,
+                address: None,
+                ack_seq: 0,
+                msg_seq: 0,
+                ack_req: false,
+                valid_ack: false,
+                overhead_mcc: 0x03ff,
+                overhead_imsi_11_12: 0x7f,
+            },
+        }
+    }
+
+    fn bits_left(channel: &ForwardPagingChannel<9, 2>) -> usize {
+        channel
+            .fragments
+            .lock()
+            .front()
+            .map_or(0, |fragment| fragment.data.len())
+    }
+
+    #[test]
+    fn a_4800_bps_frame_takes_half_the_bits_of_a_9600_bps_frame() {
+        for (rate, bits_per_frame) in [(9600, 192), (4800, 96)] {
+            let fpch = channel(rate);
+            fpch.send_fragment(fragment());
+            let symbols = fpch.next(chrono::Utc::now());
+            assert_eq!(symbols.len(), 384);
+            assert_eq!(
+                FRAGMENT_BITS - bits_left(&fpch),
+                bits_per_frame,
+                "{rate} bps"
+            );
         }
     }
 }

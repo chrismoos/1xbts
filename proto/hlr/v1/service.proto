@@ -526,6 +526,10 @@ service HlrService {
   rpc SetSubscriberSpc(SetSubscriberSpcRequest) returns (google.protobuf.Empty);
   // Sets (or clears) a subscriber's FIRSTCHP override.
   rpc SetSubscriberFirstchpOverride(SetSubscriberFirstchpOverrideRequest) returns (google.protobuf.Empty);
+  // Returns the supplementary service settings of a subscriber.
+  rpc GetServiceProfile(GetServiceProfileRequest) returns (GetServiceProfileResponse);
+  // Replaces the supplementary service settings of a subscriber.
+  rpc SetServiceProfile(SetServiceProfileRequest) returns (google.protobuf.Empty);
   // Computes the SPASM signature without returning stored key material.
   rpc ComputeOtapaSignature(ComputeOtapaSignatureRequest) returns (ComputeOtapaSignatureResponse);
   // Provisions or clears the CAVE A-key and SSD for one identity.
@@ -571,6 +575,77 @@ message SetSubscriberPrlOverrideRequest {
   string subscriber_id = 1;
   // Omit (or empty string) to clear the override.
   optional string prl_id = 2;
+}
+
+// Supplementary service settings of one subscriber. A subscriber without
+// stored settings has every service authorized and active.
+message ServiceProfile {
+  bool call_waiting_authorized = 1;
+  bool call_waiting_active = 2;
+  bool three_way_calling_authorized = 3;
+  // Calling Number Identification Presentation (S.R0006-509).
+  bool cnip_authorized = 4;
+  // Calling Name Presentation (S.R0006-526).
+  bool cnap_authorized = 5;
+  CnirMode cnir_mode = 6;
+  bool do_not_disturb = 7;
+  bool termination_denied = 8;
+  OriginationRestriction origination_restriction = 9;
+  // Only dialable number when origination_restriction is SINGLE_NUMBER.
+  string origination_single_number = 10;
+  bool voicemail_enabled = 11;
+  uint32 message_waiting_count = 12;
+  // Count last delivered to the mobile.
+  optional uint32 message_waiting_notified = 13;
+  repeated CallForwarding forwarding = 14;
+  // Calling party name sent in place of the subscriber's display name. Empty
+  // uses the display name. At most 32 characters.
+  string caller_id_name = 15;
+}
+
+// Calling Number Identification Restriction mode (S.R0006-509).
+enum CnirMode {
+  CNIR_MODE_ALLOWED_DEFAULT = 0;
+  CNIR_MODE_NOT_AUTHORIZED = 1;
+  CNIR_MODE_RESTRICTED_DEFAULT = 2;
+  CNIR_MODE_PERMANENTLY_RESTRICTED = 3;
+}
+
+enum OriginationRestriction {
+  ORIGINATION_RESTRICTION_UNRESTRICTED = 0;
+  ORIGINATION_RESTRICTION_DENIED = 1;
+  ORIGINATION_RESTRICTION_SINGLE_NUMBER = 2;
+}
+
+enum ForwardingCondition {
+  FORWARDING_CONDITION_UNSPECIFIED = 0;
+  FORWARDING_CONDITION_UNCONDITIONAL = 1;
+  FORWARDING_CONDITION_BUSY = 2;
+  FORWARDING_CONDITION_NO_ANSWER = 3;
+}
+
+message CallForwarding {
+  ForwardingCondition condition = 1;
+  bool authorized = 2;
+  bool active = 3;
+  // Forward-to digits. Empty when unset.
+  string forward_to = 4;
+  bool to_voicemail = 5;
+  // No-answer timer in seconds. Zero uses the MSC default.
+  uint32 no_answer_seconds = 6;
+}
+
+message GetServiceProfileRequest {
+  string subscriber_id = 1;
+}
+
+message GetServiceProfileResponse {
+  ServiceProfile profile = 1;
+}
+
+message SetServiceProfileRequest {
+  string subscriber_id = 1;
+  ServiceProfile profile = 2;
 }
 
 message SetSubscriberSpcRequest {

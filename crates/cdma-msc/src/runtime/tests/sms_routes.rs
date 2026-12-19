@@ -29,6 +29,7 @@ fn sms_route_command() -> cdma_smsc::proto::DeliveryCommand {
         text: SMS_ROUTE_TEST_TEXT.to_string(),
         teleservice_id: None,
         raw_user_data: None,
+        ..Default::default()
     }
 }
 

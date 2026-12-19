@@ -80,6 +80,7 @@ impl BaseStationService for FakeEnrollService {
                 mcc_digits: "310".to_string(),
                 imsi_11_12_digits: "00".to_string(),
                 in_service: true,
+                reg_prd: None,
             }],
         }))
     }

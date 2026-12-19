@@ -15,7 +15,7 @@ use cdma_common::lac::paging_messages::{
 use cdma_common::overhead::OverheadParameters;
 use cdma_common::phy::long_code::LongCodeGenerator;
 use cdma_common::traffic::TrafficRxRequest;
-use log::info;
+use log::{info, warn};
 use uuid::Uuid;
 
 use crate::abis_edge::BtsTrafficChannelHandle;
@@ -731,6 +731,55 @@ impl Bsc {
     /// supported RC sets), install the matching reverse-traffic RX request,
     /// send the Channel Assignment / Extended Channel Assignment, and roll
     /// back the resources on failure.
+    /// Answers an origination or page response that found the serving cell
+    /// full. The mobile is sent to the overflow carrier when one is
+    /// configured, and the MSC is told the assignment failed.
+    pub(crate) fn reject_for_capacity(&mut self, call_id: u64, fwd_address: &MsAddress) {
+        if let Some(carrier) = self.config.traffic_assignment.overflow_carrier.clone() {
+            let assignment = cdma_common::lac::paging_messages::EcamPagingChannelAssignment {
+                respond: true,
+                band_class_and_freq: Some((carrier.band_class, carrier.channel)),
+                pilot_pns: carrier.pilot_pns,
+            };
+            match ExtendedChannelAssignmentMessage::new_paging_channel_assignment(&assignment) {
+                Ok(ecam) => {
+                    let message = PagingChannelMessage::ExtendedChannelAssignment(ecam);
+                    let sdu = message.to_sdu();
+                    let cell = self.serving_cell(fwd_address);
+                    // The mobile leaves this paging channel, so no Layer 2
+                    // ack is requested.
+                    match self.access_tx.send_directed_fpch(
+                        cell,
+                        fwd_address,
+                        MessageId::ExtChannelAssignment,
+                        message,
+                        sdu,
+                        false,
+                    ) {
+                        Ok(_) => info!(
+                            "BSC: cell full, sent {} to overflow carrier band class {} channel {}",
+                            format_ms_address(fwd_address),
+                            carrier.band_class,
+                            carrier.channel
+                        ),
+                        Err(error) => warn!(
+                            "BSC: failed to send overflow ECAM to {}: {error}",
+                            format_ms_address(fwd_address)
+                        ),
+                    }
+                }
+                Err(error) => warn!("BSC: overflow ECAM could not be built: {error}"),
+            }
+        } else {
+            warn!(
+                "BSC: no free traffic channel for {}",
+                format_ms_address(fwd_address)
+            );
+        }
+        self.a1
+            .send_assignment_failure(call_id, CAUSE_NO_RADIO_RESOURCE_AVAILABLE);
+    }
+
     pub(crate) async fn allocate_voice_channel_for_mobile(
         &mut self,
         fwd_address: &MsAddress,
@@ -829,8 +878,7 @@ impl Bsc {
                 .into());
             }
         };
-        let handle = alloc_result
-            .ok_or_else(|| "no Walsh codes available for voice traffic channel".to_string())?;
+        let handle = alloc_result.ok_or(NoTrafficChannelAvailable)?;
         let (walsh_code, assigned_rcs) = self.assign_traffic_channel_to_mobile(
             fwd_address,
             handle,
@@ -1300,3 +1348,18 @@ impl Bsc {
         let _ = response_tx.send(response);
     }
 }
+
+/// IOS cause 21H (A.S0014 Cause element).
+const CAUSE_NO_RADIO_RESOURCE_AVAILABLE: u8 = 0x21;
+
+/// The serving cell has no free Walsh code or traffic channel.
+#[derive(Debug)]
+pub(crate) struct NoTrafficChannelAvailable;
+
+impl std::fmt::Display for NoTrafficChannelAvailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no Walsh codes available for voice traffic channel")
+    }
+}
+
+impl std::error::Error for NoTrafficChannelAvailable {}

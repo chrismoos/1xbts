@@ -63,6 +63,25 @@ impl Scheduler {
     }
 
     pub async fn retry_sweep(&self) {
+        if let Err(error) = self.repo.expire_due(chrono::Utc::now()).await {
+            log::error!("SMSC expiry sweep: {error}");
+        }
+
+        let reassembly_cutoff =
+            chrono::Utc::now() - chrono::Duration::seconds(crate::config::REASSEMBLY_TIMEOUT_SECS);
+        match self.repo.flush_reassembly(reassembly_cutoff).await {
+            Ok(messages) => {
+                for message in messages {
+                    if message.state == crate::model::SmsState::Accepted {
+                        if let Err(error) = self.dispatcher.dispatch(&message).await {
+                            log::info!("SMSC partial message dispatch: {error:?}");
+                        }
+                    }
+                }
+            }
+            Err(error) => log::error!("SMSC reassembly sweep: {error}"),
+        }
+
         let cutoff = chrono::Utc::now()
             - chrono::Duration::from_std(self.config.retry_after)
                 .unwrap_or(chrono::Duration::seconds(10));

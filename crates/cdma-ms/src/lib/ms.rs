@@ -13,7 +13,9 @@ use cdma_common::consts::{BURST_TYPE_SMS, SR1_CHIP_RATE_HZ};
 use cdma_common::lac::paging_messages::AlternativeTechnologiesInformationMessage;
 use cdma_common::paging::{imsi_11_12_from_digits, imsi_s_from_imsi, mcc_from_digits};
 use cdma_common::sms::decode_mt_sms;
+use cdma_common::sms_broadcast::SMS_MSG_TYPE_BROADCAST;
 
+use crate::broadcast::{BroadcastBurst, BroadcastReception, discard_window_slots};
 use crate::event::EventSink;
 use crate::forward_rx::SyncParameters;
 use crate::forward_rx::directed::{
@@ -24,6 +26,8 @@ use crate::lac::ReceivedSeqs;
 use crate::tx::MsAccessIdentity;
 
 // C.S0005-E T42m bounds the delayed Layer 3 response after access acknowledgment.
+/// The broadcast address `MESSAGE_ID` is six bits (C.S0015-B §3.3.1).
+const BROADCAST_ADDRESS_MESSAGE_ID_MASK: u16 = 0x3F;
 const T42M_CHIPS: u64 = 12 * SR1_CHIP_RATE_HZ;
 /// T30m bounds the interval without a valid common-channel message.
 const T30M_CHIPS: u64 = 3 * SR1_CHIP_RATE_HZ;
@@ -207,6 +211,10 @@ pub struct OverheadCache {
     pub neighbor_list: Option<NeighborListMessage>,
     pub extended_neighbor_list: Option<ExtendedNeighborListMessage>,
     pub alternative_technologies_information: Option<AlternativeTechnologiesInformationMessage>,
+    pub general_neighbor_list:
+        Option<cdma_common::lac::paging_messages::GeneralNeighborListMessage>,
+    pub extended_cdma_channel_list:
+        Option<cdma_common::lac::paging_messages::ExtendedCdmaChannelListMessage>,
 }
 
 impl OverheadCache {
@@ -232,6 +240,12 @@ impl OverheadCache {
         }
         if self.alternative_technologies_information.is_some() {
             out.push("ATIM");
+        }
+        if self.general_neighbor_list.is_some() {
+            out.push("GNLM");
+        }
+        if self.extended_cdma_channel_list.is_some() {
+            out.push("ECCLM");
         }
         out
     }
@@ -339,8 +353,53 @@ pub enum MsEvent {
         ack_seq: Option<u8>,
     },
     SmsReceived {
+        encoding: Option<u8>,
+        concat: Option<cdma_common::sms::udh::ConcatInfo>,
+        teleservice_id: u16,
         originating_number: String,
         text: String,
+    },
+    /// Voice messages waiting, from a Message Waiting record or a VMN SMS.
+    MessageWaiting {
+        count: u8,
+    },
+    /// A Feature Notification Signal record alerted the idle handset, such as
+    /// the ping ring sent when a call is forwarded unconditionally.
+    FeatureAlert {
+        signal_type: u8,
+        signal: u8,
+    },
+    /// The mobile's two Quick Paging Channel indicators ahead of its assigned
+    /// paging slot, as amplitudes relative to the pilot.
+    QuickPagingIndicators {
+        page_indicated: bool,
+        r1_level: f32,
+        r2_level: f32,
+    },
+    /// A Service Redirection Message, or a global redirection that applies
+    /// to this mobile, sent it to another system.
+    ServiceRedirected {
+        redirection: Redirection,
+        global: bool,
+    },
+    /// An Extended Channel Assignment Message sent the mobile to the paging
+    /// channel of another carrier or pilot instead of a traffic channel.
+    PagingChannelAssigned {
+        band_class: Option<u8>,
+        channel: Option<u16>,
+        pilot_pns: Vec<u16>,
+        respond: bool,
+    },
+    /// An SMS Broadcast Message (C.S0015-B §3.4.2.2) the mobile accepted.
+    BroadcastReceived {
+        priority: u8,
+        message_id: u8,
+        zone_id: u8,
+        service_category: u16,
+        language: u8,
+        text: String,
+        /// Set when the broadcast is a CMAS alert (TIA-1149-0 §3.3).
+        cmas: Option<cdma_common::cmas::CmasMessage>,
     },
     ChannelAssignment {
         walsh_code: u8,
@@ -369,10 +428,16 @@ pub enum MsEvent {
         service_option: u16,
     },
     CallRinging {
-        caller_number: Option<String>,
+        caller: crate::traffic::CallerId,
         service_option: u16,
     },
     CallAnswered,
+    FlashReceived {
+        records: String,
+    },
+    BurstDtmfReceived {
+        digits: String,
+    },
     StatusRequested {
         record_types: Vec<u8>,
     },
@@ -447,6 +512,12 @@ impl MsEvent {
             MsEvent::RegistrationRejected { .. } => "registration_rejected",
             MsEvent::DirectedMessage { .. } => "directed_message",
             MsEvent::SmsReceived { .. } => "sms_received",
+            MsEvent::MessageWaiting { .. } => "message_waiting",
+            MsEvent::FeatureAlert { .. } => "feature_alert",
+            MsEvent::QuickPagingIndicators { .. } => "quick_paging_indicators",
+            MsEvent::ServiceRedirected { .. } => "service_redirected",
+            MsEvent::PagingChannelAssigned { .. } => "paging_channel_assigned",
+            MsEvent::BroadcastReceived { .. } => "broadcast_received",
             MsEvent::ChannelAssignment { .. } => "channel_assignment",
             MsEvent::TrafficChannelUp { .. } => "traffic_channel_up",
             MsEvent::TrafficMessage { .. } => "traffic_message",
@@ -454,6 +525,8 @@ impl MsEvent {
             MsEvent::ServiceConnected { .. } => "service_connected",
             MsEvent::CallRinging { .. } => "call_ringing",
             MsEvent::CallAnswered => "call_answered",
+            MsEvent::FlashReceived { .. } => "flash_received",
+            MsEvent::BurstDtmfReceived { .. } => "burst_dtmf_received",
             MsEvent::StatusRequested { .. } => "status_requested",
             MsEvent::SmsCauseCode { .. } => "sms_cause_code",
             MsEvent::TrafficReleased { .. } => "traffic_released",
@@ -488,7 +561,58 @@ pub struct MsCore {
     power_up_delay_chips: u64,
     pending_acks: VecDeque<u8>,
     rcvd: ReceivedSeqs,
+    broadcast: BroadcastReception,
+    redirection: Option<Redirection>,
+    pending_redirection: Option<Redirection>,
+    /// The access to repeat on the paging channel an ECAM assigned.
+    reaccess: Option<AccessReason>,
+    reaccessing: bool,
 }
+
+/// A CDMA system the mobile was told to move to by a Service Redirection
+/// Message or a global redirection.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Redirection {
+    pub band_class: u8,
+    pub expected_sid: u16,
+    pub expected_nid: u16,
+    pub channels: Vec<u16>,
+    /// The mobile returns to the system it left when it cannot acquire the target.
+    pub return_if_fail: bool,
+}
+
+impl Redirection {
+    fn from_record(
+        record: &cdma_common::lac::paging_messages::ExtendedRedirectionRecord,
+        return_if_fail: bool,
+    ) -> Option<Self> {
+        match record {
+            cdma_common::lac::paging_messages::ExtendedRedirectionRecord::Cdma {
+                band_class,
+                expected_sid,
+                expected_nid,
+                cdma_chans,
+                ..
+            } if !cdma_chans.is_empty() => Some(Self {
+                band_class: *band_class,
+                expected_sid: *expected_sid,
+                expected_nid: *expected_nid,
+                channels: cdma_chans.clone(),
+                return_if_fail,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The P_REV the EGSRDM exclusion compares against, and the minimum one an
+/// EGSRDM addresses (C.S0005-E 2.6.2.2.11).
+const EGSRDM_MIN_MOB_P_REV: u8 = 6;
+/// A mobile with an ordinary subscriber IMSI takes its last digit as ACCOLC
+/// (C.S0005-E 2.3.5).
+const ACCOLC_DIGIT_MODULUS: u64 = 10;
+const ACCOLC_BITS: u16 = 16;
+const REDIRECT_ANY_NID: u16 = cdma_common::lac::paging_messages::REDIRECT_ANY_NID;
 
 impl MsCore {
     pub fn new(identity: MsAccessIdentity) -> Self {
@@ -512,13 +636,137 @@ impl MsCore {
             power_up_delay_chips: T57M_CHIPS,
             pending_acks: VecDeque::new(),
             rcvd: ReceivedSeqs::default(),
+            broadcast: BroadcastReception::default(),
+            redirection: None,
+            pending_redirection: None,
+            reaccess: None,
+            reaccessing: false,
         }
+    }
+
+    /// Applies an ECAM ASSIGN_MODE '001' (C.S0005-E 3.7.2.3.2.21). The access
+    /// ends, the mobile moves to the assigned carrier, and with RESPOND set it
+    /// repeats the access there once.
+    pub fn on_paging_channel_assignment(
+        &mut self,
+        assignment: &cdma_common::lac::paging_messages::EcamPagingChannelAssignment,
+    ) {
+        let MsProtocolState::SystemAccess { reason } = self.state.clone() else {
+            return;
+        };
+        if !reason.expects_assignment() {
+            return;
+        }
+        self.emit(MsEvent::PagingChannelAssigned {
+            band_class: assignment.band_class_and_freq.map(|(band, _)| band),
+            channel: assignment.band_class_and_freq.map(|(_, channel)| channel),
+            pilot_pns: assignment.pilot_pns.clone(),
+            respond: assignment.respond,
+        });
+        self.reaccess = (assignment.respond && !self.reaccessing).then_some(reason);
+        self.pending_access = None;
+        self.access_response_deadline_chip = None;
+        self.access_overhead_deadline_chip = None;
+        self.set_state(MsProtocolState::Idle);
+        if let Some((band_class, channel)) = assignment.band_class_and_freq {
+            let redirection = Redirection {
+                band_class,
+                expected_sid: 0,
+                expected_nid: REDIRECT_ANY_NID,
+                channels: vec![channel],
+                return_if_fail: false,
+            };
+            self.redirection = Some(redirection.clone());
+            self.pending_redirection = Some(redirection);
+        }
+    }
+
+    /// The access an ECAM asked the mobile to repeat, once.
+    pub fn take_reaccess(&mut self) -> Option<AccessReason> {
+        self.reaccess.take()
+    }
+
+    pub fn repeat_access(&mut self, reason: AccessReason) {
+        if self.state != MsProtocolState::Idle {
+            return;
+        }
+        self.reaccessing = true;
+        self.pending_access = Some(reason.clone());
+        self.emit(MsEvent::AccessStarted {
+            reason: reason.to_string(),
+        });
+        self.set_state(MsProtocolState::SystemAccess { reason });
+    }
+
+    fn accolc(&self) -> u8 {
+        (self.identity.imsi_s % ACCOLC_DIGIT_MODULUS) as u8
+    }
+
+    /// Applies a Global or Extended Global Service Redirection Message
+    /// (C.S0005-E 2.6.2.2.11 and 2.6.2.2.12).
+    pub fn on_global_redirection(&mut self, message: &crate::forward_rx::GlobalRedirection) {
+        let accolc_bit = 1u16 << (ACCOLC_BITS - 1 - u16::from(self.accolc()));
+        if message.redirect_accolc & accolc_bit == 0 {
+            return;
+        }
+        let mob_p_rev = self.identity.mob_p_rev;
+        if message.extended {
+            if mob_p_rev < EGSRDM_MIN_MOB_P_REV {
+                return;
+            }
+            if let Some(range) = &message.p_rev {
+                let inside = (range.min..=range.max).contains(&mob_p_rev);
+                if inside == range.exclude {
+                    return;
+                }
+            }
+        } else if message.excl_p_rev_ms && mob_p_rev >= EGSRDM_MIN_MOB_P_REV {
+            return;
+        }
+        if let Some(redirection) = message
+            .records
+            .iter()
+            .find_map(|record| Redirection::from_record(record, message.return_if_fail))
+        {
+            self.redirect(redirection, true);
+        }
+    }
+
+    fn redirect(&mut self, redirection: Redirection, global: bool) {
+        if self.redirection.as_ref() == Some(&redirection) {
+            return;
+        }
+        log::info!(
+            "cdma-ms: redirected to band class {} channels {:?} (sid {} nid {})",
+            redirection.band_class,
+            redirection.channels,
+            redirection.expected_sid,
+            redirection.expected_nid
+        );
+        self.emit(MsEvent::ServiceRedirected {
+            redirection: redirection.clone(),
+            global,
+        });
+        self.redirection = Some(redirection.clone());
+        self.pending_redirection = Some(redirection);
+    }
+
+    /// The redirection the radio has to act on, once.
+    pub fn take_redirection(&mut self) -> Option<Redirection> {
+        self.pending_redirection.take()
     }
 
     /// Zero disables T57m, so power-up registration follows the first System
     /// Parameters Message (C.S0005-E §2.6.5.5.2.1).
     pub fn with_power_up_delay(mut self, delay: Duration) -> Self {
         self.power_up_delay_chips = duration_chips(delay);
+        self
+    }
+
+    /// Service categories the mobile receives broadcasts for. The default is
+    /// Emergency Broadcasts and the CMAS categories.
+    pub fn with_broadcast_categories(mut self, categories: Vec<u16>) -> Self {
+        self.broadcast = BroadcastReception::with_categories(categories);
         self
     }
 
@@ -846,12 +1094,38 @@ impl MsCore {
             PagingMessage::AlternativeTechnologiesInformation(m) => {
                 self.overhead.alternative_technologies_information = Some(m.clone())
             }
-            PagingMessage::GeneralPage(gpm) => self.on_general_page(gpm),
+            PagingMessage::GeneralPage(gpm) => self.on_general_page(gpm, now_chips),
             _ => {}
         }
     }
 
-    fn on_general_page(&mut self, gpm: &GeneralPageMessage) {
+    fn record_overhead(&mut self, name: &str, config_msg_seq: u8) {
+        self.paging.record_message(name);
+        self.emit(MsEvent::PagingMessageDecoded {
+            name: name.to_string(),
+            config_msg_seq: Some(config_msg_seq),
+        });
+    }
+
+    pub fn on_general_neighbor_list(
+        &mut self,
+        message: cdma_common::lac::paging_messages::GeneralNeighborListMessage,
+    ) {
+        self.record_overhead("GNLM", message.config_msg_seq);
+        self.overhead.general_neighbor_list = Some(message);
+    }
+
+    pub fn on_extended_cdma_channel_list(
+        &mut self,
+        message: cdma_common::lac::paging_messages::ExtendedCdmaChannelListMessage,
+    ) {
+        self.record_overhead("ECCLM", message.config_msg_seq);
+        self.overhead.extended_cdma_channel_list = Some(message);
+    }
+
+    fn on_general_page(&mut self, gpm: &GeneralPageMessage, now_chips: u64) {
+        self.broadcast
+            .on_general_page(gpm.broadcast_done, now_chips);
         for rec in &gpm.page_records {
             let addressed = match rec {
                 PageRecord::Class0 {
@@ -1079,6 +1353,39 @@ impl MsCore {
                     record_types.clone(),
                 );
             }
+            DirectedBody::FeatureNotification(notification) => {
+                if let Some(count) = notification.message_count() {
+                    log::info!("cdma-ms: {count} voice messages waiting");
+                    self.emit(MsEvent::MessageWaiting { count });
+                }
+                if let Some(signal) = notification
+                    .records
+                    .iter()
+                    .find_map(|record| record.signal_info().ok().flatten())
+                {
+                    log::info!(
+                        "cdma-ms: feature alert signal_type={} signal={}",
+                        signal.signal_type,
+                        signal.signal
+                    );
+                    self.emit(MsEvent::FeatureAlert {
+                        signal_type: signal.signal_type,
+                        signal: signal.signal,
+                    });
+                }
+            }
+            DirectedBody::ServiceRedirection {
+                return_if_fail,
+                record,
+                ..
+            } => {
+                if let Some(redirection) = Redirection::from_record(record, *return_if_fail) {
+                    self.redirect(redirection, false);
+                }
+            }
+            DirectedBody::PagingChannelAssignment(assignment) => {
+                self.on_paging_channel_assignment(assignment);
+            }
             DirectedBody::Unparsed => {}
         }
         if pdu.ack_req && !answered && !self.state.on_traffic() {
@@ -1184,6 +1491,76 @@ impl MsCore {
         }
     }
 
+    /// A Data Burst with a broadcast address on the Paging Channel. It is never
+    /// acknowledged (C.S0004-E §3.1.2.1.1.2).
+    pub fn on_broadcast(&mut self, bc_addr: &[u8], body: &DirectedBody, now_chips: u64) {
+        let DirectedBody::DataBurst {
+            msg_number,
+            burst_type,
+            num_msgs,
+            fields,
+        } = body
+        else {
+            return;
+        };
+        let max_slot_cycle_index = self
+            .overhead
+            .system_parameters
+            .as_ref()
+            .map_or(0, |spm| spm.max_slot_cycle_index);
+        let bcast_index = self
+            .overhead
+            .extended_system_parameters
+            .as_ref()
+            .map_or(0, |espm| espm.bcast_index);
+        let burst = BroadcastBurst {
+            msg_number: *msg_number,
+            burst_type: *burst_type,
+            num_msgs: *num_msgs,
+            fields,
+        };
+        let window = discard_window_slots(bcast_index, max_slot_cycle_index);
+        let address = match self.broadcast.accept(bc_addr, burst, now_chips, window) {
+            Ok(address) => address,
+            Err(discard) => {
+                log::debug!("cdma-ms: broadcast {bc_addr:02X?} discarded: {discard:?}");
+                return;
+            }
+        };
+        let Some(sms) = decode_mt_sms(fields) else {
+            log::warn!(
+                "cdma-ms: broadcast Data Burst of {} octets did not decode",
+                fields.len()
+            );
+            return;
+        };
+        if let Some(identifier) = sms
+            .cmas
+            .as_ref()
+            .and_then(|cmas| cmas.identifier.as_ref())
+            .map(|record| record.identifier)
+            && !self.broadcast.first_cmas_presentation(identifier)
+        {
+            log::debug!("cdma-ms: CMAS alert {identifier} already presented, discarded");
+            return;
+        }
+        log::info!(
+            "cdma-ms: broadcast category=0x{:04X} message_id={}: {:?}",
+            address.service,
+            address.message_id,
+            sms.text
+        );
+        self.emit(MsEvent::BroadcastReceived {
+            priority: address.priority,
+            message_id: address.message_id,
+            zone_id: address.zone_id,
+            service_category: sms.service_category.unwrap_or(address.service),
+            language: address.language,
+            text: sms.text,
+            cmas: sms.cmas,
+        });
+    }
+
     /// A Data Burst addressed to this mobile on the paging or traffic channel.
     /// Returns the SMS Cause Code error class when the network responds to an MO SMS.
     pub fn on_data_burst(&mut self, burst_type: u8, fields: &[u8]) -> Option<u8> {
@@ -1196,6 +1573,16 @@ impl MsCore {
                 self.on_sms_cause_code(error_class);
                 Some(error_class)
             }
+            Some(sms) if sms.tl_msg_type == SMS_MSG_TYPE_BROADCAST => {
+                self.on_traffic_broadcast(sms);
+                None
+            }
+            Some(sms) if sms.teleservice_id == cdma_common::sms::TELESERVICE_VMN => {
+                let count = sms.message_count.unwrap_or_default();
+                log::info!("cdma-ms: voice mail notification, {count} messages");
+                self.emit(MsEvent::MessageWaiting { count });
+                None
+            }
             Some(sms) => {
                 log::info!(
                     "cdma-ms: SMS from {}: {:?}",
@@ -1203,6 +1590,12 @@ impl MsCore {
                     sms.text
                 );
                 self.emit(MsEvent::SmsReceived {
+                    encoding: sms.msg_encoding.map(|value| value.code()),
+                    concat: sms
+                        .header
+                        .as_ref()
+                        .and_then(|header| header.concat().ok().flatten()),
+                    teleservice_id: sms.teleservice_id,
                     originating_number: sms.originating_number,
                     text: sms.text,
                 });
@@ -1216,6 +1609,43 @@ impl MsCore {
                 None
             }
         }
+    }
+
+    /// An SMS Broadcast Message sent on the traffic channel (C.S0015-B
+    /// §2.4.2.2). It has no broadcast address, so the category and the
+    /// address `MESSAGE_ID` come from the Transport Layer and Bearer Data.
+    fn on_traffic_broadcast(&mut self, sms: cdma_common::sms::DecodedMtSms) {
+        let Some(service_category) = sms.service_category else {
+            log::warn!("cdma-ms: traffic broadcast without a service category, discarded");
+            return;
+        };
+        if !self.broadcast.accepts_category(service_category) {
+            log::debug!("cdma-ms: traffic broadcast category 0x{service_category:04X} disabled");
+            return;
+        }
+        if let Some(identifier) = sms
+            .cmas
+            .as_ref()
+            .and_then(|cmas| cmas.identifier.as_ref())
+            .map(|record| record.identifier)
+            && !self.broadcast.first_cmas_presentation(identifier)
+        {
+            log::debug!("cdma-ms: CMAS alert {identifier} already presented, discarded");
+            return;
+        }
+        log::info!(
+            "cdma-ms: traffic broadcast category=0x{service_category:04X}: {:?}",
+            sms.text
+        );
+        self.emit(MsEvent::BroadcastReceived {
+            priority: 0,
+            message_id: (sms.message_id & BROADCAST_ADDRESS_MESSAGE_ID_MASK) as u8,
+            zone_id: 0,
+            service_category,
+            language: 0,
+            text: sms.text,
+            cmas: sms.cmas,
+        });
     }
 
     pub fn on_traffic_channel_up(&mut self) {
@@ -1355,6 +1785,7 @@ impl MsCore {
             };
             self.service_option = Some(service_option);
             self.incoming_call = false;
+            self.reaccessing = false;
             self.pending_access = Some(reason.clone());
             self.emit(MsEvent::AccessStarted {
                 reason: reason.to_string(),
@@ -1520,31 +1951,34 @@ mod tests {
         let mut ms = MsCore::new(identity());
         ms.state = MsProtocolState::Idle;
         let (imsi_m_s1, imsi_m_s2) = imsi_s_from_imsi("1234567890").unwrap();
-        ms.on_general_page(&GeneralPageMessage {
-            header: PagingMessageHeader { pd: 0, msg_type: 0 },
-            config_msg_seq: 0,
-            acc_msg_seq: 0,
-            class_0_done: true,
-            class_1_done: true,
-            tmsi_done: true,
-            ordered_tmsis: false,
-            broadcast_done: true,
-            reserved: 0,
-            add_length: 0,
-            add_pfield: Vec::new(),
-            page_records: vec![PageRecord::Class0 {
-                page_subclass: 3,
-                msg_seq: 5,
-                imsi_s: Some((u64::from(imsi_m_s2) << 24) | u64::from(imsi_m_s1)),
-                imsi_11_12: imsi_11_12_from_digits("00"),
-                mcc: mcc_from_digits("310"),
-                imsi_addr_num: None,
-                imsi_m_s1: Some(imsi_m_s1),
-                imsi_m_s2: Some(imsi_m_s2),
-                special_service: true,
-                service_option: Some(SERVICE_OPTION_SMS),
-            }],
-        });
+        ms.on_general_page(
+            &GeneralPageMessage {
+                header: PagingMessageHeader { pd: 0, msg_type: 0 },
+                config_msg_seq: 0,
+                acc_msg_seq: 0,
+                class_0_done: true,
+                class_1_done: true,
+                tmsi_done: true,
+                ordered_tmsis: false,
+                broadcast_done: true,
+                reserved: 0,
+                add_length: 0,
+                add_pfield: Vec::new(),
+                page_records: vec![PageRecord::Class0 {
+                    page_subclass: 3,
+                    msg_seq: 5,
+                    imsi_s: Some((u64::from(imsi_m_s2) << 24) | u64::from(imsi_m_s1)),
+                    imsi_11_12: imsi_11_12_from_digits("00"),
+                    mcc: mcc_from_digits("310"),
+                    imsi_addr_num: None,
+                    imsi_m_s1: Some(imsi_m_s1),
+                    imsi_m_s2: Some(imsi_m_s2),
+                    special_service: true,
+                    service_option: Some(SERVICE_OPTION_SMS),
+                }],
+            },
+            0,
+        );
         assert_eq!(
             ms.state,
             MsProtocolState::SystemAccess {
@@ -1635,6 +2069,289 @@ mod tests {
     }
 
     #[test]
+    fn cmas_broadcast_emits_broadcast_received_once() {
+        use cdma_common::sms_broadcast::{
+            BroadcastBearerData, build_text_broadcast, service_category,
+        };
+
+        let (sink, events) = crate::event::ChannelSink::new();
+        let mut ms = MsCore::new(identity());
+        ms.add_event_sink(sink);
+        let bearer = BroadcastBearerData::new(9, "Shelter in place");
+        let (address, fields) =
+            build_text_broadcast(service_category::CMAS_EXTREME, 0, 3, &bearer).unwrap();
+        let body = DirectedBody::DataBurst {
+            msg_number: 1,
+            burst_type: BURST_TYPE_SMS,
+            num_msgs: 1,
+            fields,
+        };
+        ms.on_broadcast(&address.to_octets(), &body, 0);
+        ms.on_broadcast(&address.to_octets(), &body, crate::broadcast::SLOT_CHIPS);
+        let received: Vec<_> = events
+            .try_iter()
+            .filter(|e| matches!(e, MsEvent::BroadcastReceived { .. }))
+            .collect();
+        assert_eq!(
+            received,
+            vec![MsEvent::BroadcastReceived {
+                priority: 0,
+                message_id: 3,
+                zone_id: 0,
+                service_category: service_category::CMAS_EXTREME,
+                language: 0,
+                text: "Shelter in place".into(),
+                cmas: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn cmas_alert_on_the_traffic_channel_is_presented_once() {
+        use cdma_common::cmas::{
+            CmaeCategory, CmaeExpires, CmasAlert, CmasAlertTextLayout, build_cmas_broadcast,
+            category, certainty, response_type, severity, urgency,
+        };
+        use cdma_common::sms_broadcast::service_category;
+
+        let (sink, events) = crate::event::ChannelSink::new();
+        let mut ms = MsCore::new(identity());
+        ms.add_event_sink(sink);
+        let alert = CmasAlert {
+            service_category: service_category::CMAS_PRESIDENTIAL,
+            identifier: 0x0142,
+            category: CmaeCategory {
+                category: category::SAFETY,
+                response_type: response_type::SHELTER,
+                severity: severity::EXTREME,
+                urgency: urgency::IMMEDIATE,
+                certainty: certainty::OBSERVED,
+            },
+            expires: CmaeExpires {
+                year: 26,
+                month: 12,
+                day: 7,
+                hours: 18,
+                minutes: 0,
+                seconds: 0,
+            },
+            language: 1,
+            text: "Shelter in place".into(),
+        };
+        let (_, fields) =
+            build_cmas_broadcast(&alert, 0, CmasAlertTextLayout::CharsetPrefixed).unwrap();
+
+        assert_eq!(ms.on_data_burst(BURST_TYPE_SMS, &fields), None);
+        assert_eq!(ms.on_data_burst(BURST_TYPE_SMS, &fields), None);
+
+        let received: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                MsEvent::BroadcastReceived {
+                    message_id,
+                    service_category,
+                    text,
+                    cmas,
+                    ..
+                } => Some((message_id, service_category, text, cmas.is_some())),
+                MsEvent::SmsReceived { .. } => panic!("a broadcast is not a point-to-point SMS"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            received,
+            vec![(
+                0x02,
+                service_category::CMAS_PRESIDENTIAL,
+                "Shelter in place".to_string(),
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn feature_notification_reports_the_message_count_and_is_acknowledged() {
+        use cdma_common::bits::Bitstream;
+        use cdma_common::lac::message_types::MessageId;
+        use cdma_common::lac::paging_messages::{
+            FeatureNotificationMessage, InformationRecord, MessageWaitingRecord,
+        };
+
+        let sdu = FeatureNotificationMessage {
+            release: false,
+            records: vec![InformationRecord::message_waiting(MessageWaitingRecord {
+                msg_count: 4,
+            })],
+        }
+        .to_sdu();
+        let notification =
+            FeatureNotificationMessage::from_sdu(&mut Bitstream::new_init(sdu.bits())).unwrap();
+        assert_eq!(notification.message_count(), Some(4));
+
+        let (sink, events) = crate::event::ChannelSink::new();
+        let mut ms = MsCore::new(identity());
+        ms.add_event_sink(sink);
+        ms.on_directed(
+            &DirectedPdu {
+                broadcast_address: None,
+                message_id: MessageId::FeatureNotification,
+                msg_type: 0x0C,
+                ack_seq: 0,
+                msg_seq: 2,
+                ack_req: true,
+                valid_ack: false,
+                body: DirectedBody::FeatureNotification(notification),
+            },
+            0,
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| event == MsEvent::MessageWaiting { count: 4 })
+        );
+        assert_eq!(ms.take_pending_ack(), Some(2));
+    }
+
+    fn target_record() -> cdma_common::lac::paging_messages::ExtendedRedirectionRecord {
+        cdma_common::lac::paging_messages::ExtendedRedirectionRecord::Cdma {
+            band_class: 1,
+            expected_sid: 0,
+            expected_nid: 65535,
+            cdma_chans: vec![75],
+            redirect_subclasses: None,
+        }
+    }
+
+    fn global(
+        extended: bool,
+        accolc: u16,
+        excl_p_rev_ms: bool,
+    ) -> crate::forward_rx::GlobalRedirection {
+        crate::forward_rx::GlobalRedirection {
+            extended,
+            redirect_accolc: accolc,
+            return_if_fail: true,
+            excl_p_rev_ms,
+            p_rev: None,
+            records: vec![target_record()],
+        }
+    }
+
+    #[test]
+    fn global_redirection_follows_the_accolc_and_p_rev_rules() {
+        const ACCOLC_0: u16 = 0x8000;
+        let mut ms = MsCore::new(identity());
+        ms.on_global_redirection(&global(false, 0x4000, false));
+        assert!(
+            ms.take_redirection().is_none(),
+            "another access overload class"
+        );
+        ms.on_global_redirection(&global(false, ACCOLC_0, true));
+        assert!(
+            ms.take_redirection().is_none(),
+            "a P_REV 6 mobile follows the EGSRDM, not a GSRDM with EXCL_P_REV_MS"
+        );
+        let mut excluded = global(true, ACCOLC_0, false);
+        excluded.p_rev = Some(cdma_common::lac::paging_messages::RedirectPRevRange {
+            exclude: true,
+            min: 6,
+            max: 7,
+        });
+        ms.on_global_redirection(&excluded);
+        assert!(ms.take_redirection().is_none(), "excluded P_REV range");
+        ms.on_global_redirection(&global(true, ACCOLC_0, false));
+        let redirection = ms.take_redirection().unwrap();
+        assert_eq!(redirection.channels, vec![75]);
+        assert!(redirection.return_if_fail);
+        ms.on_global_redirection(&global(true, ACCOLC_0, false));
+        assert!(
+            ms.take_redirection().is_none(),
+            "the repeated overhead message is followed once"
+        );
+    }
+
+    #[test]
+    fn a_service_redirection_message_redirects_the_mobile() {
+        use cdma_common::lac::message_types::MessageId;
+        let (sink, events) = crate::event::ChannelSink::new();
+        let mut ms = MsCore::new(identity());
+        ms.add_event_sink(sink);
+        ms.on_directed(
+            &DirectedPdu {
+                broadcast_address: None,
+                message_id: MessageId::ServiceRedirection,
+                msg_type: 0x0B,
+                ack_seq: 0,
+                msg_seq: 1,
+                ack_req: true,
+                valid_ack: false,
+                body: DirectedBody::ServiceRedirection {
+                    return_if_fail: false,
+                    ndss: false,
+                    record: target_record(),
+                },
+            },
+            0,
+        );
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, MsEvent::ServiceRedirected { global: false, .. }))
+        );
+        assert_eq!(ms.take_redirection().unwrap().band_class, 1);
+        assert_eq!(ms.take_pending_ack(), Some(1));
+    }
+
+    #[test]
+    fn feature_notification_signal_record_raises_a_feature_alert() {
+        use cdma_common::bits::Bitstream;
+        use cdma_common::lac::message_types::MessageId;
+        use cdma_common::lac::paging_messages::{
+            FeatureNotificationMessage, InformationRecord, SignalInfoRecord,
+        };
+
+        const SIGNAL_TYPE_ISDN_ALERTING: u8 = 0b01;
+        const PING_RING: u8 = 0b00_0100;
+        let sdu = FeatureNotificationMessage {
+            release: false,
+            records: vec![InformationRecord::signal(SignalInfoRecord {
+                signal_type: SIGNAL_TYPE_ISDN_ALERTING,
+                alert_pitch: 0,
+                signal: PING_RING,
+            })],
+        }
+        .to_sdu();
+        let notification =
+            FeatureNotificationMessage::from_sdu(&mut Bitstream::new_init(sdu.bits())).unwrap();
+        let (sink, events) = crate::event::ChannelSink::new();
+        let mut ms = MsCore::new(identity());
+        ms.add_event_sink(sink);
+        ms.on_directed(
+            &DirectedPdu {
+                broadcast_address: None,
+                message_id: MessageId::FeatureNotification,
+                msg_type: 0x0C,
+                ack_seq: 0,
+                msg_seq: 3,
+                ack_req: false,
+                valid_ack: false,
+                body: DirectedBody::FeatureNotification(notification),
+            },
+            0,
+        );
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.contains(&MsEvent::FeatureAlert {
+            signal_type: SIGNAL_TYPE_ISDN_ALERTING,
+            signal: PING_RING,
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, MsEvent::MessageWaiting { .. }))
+        );
+    }
+
+    #[test]
     fn status_response_carries_the_request_ack_without_an_ack_order() {
         use cdma_common::lac::message_types::MessageId;
 
@@ -1644,6 +2361,7 @@ mod tests {
         };
         ms.on_directed(
             &DirectedPdu {
+                broadcast_address: None,
                 message_id: MessageId::StatusRequest,
                 msg_type: 0x11,
                 ack_seq: 0,
@@ -1807,6 +2525,32 @@ mod tests {
         assert_eq!(
             ms.maintain_idle_timers(500 + T30M_CHIPS),
             Some(MsTimerExpiry::CommonChannel)
+        );
+    }
+
+    #[test]
+    fn a_paging_channel_assignment_retunes_and_repeats_the_origination_once() {
+        use cdma_common::lac::paging_messages::EcamPagingChannelAssignment;
+        let assignment = EcamPagingChannelAssignment {
+            respond: true,
+            band_class_and_freq: Some((1, 75)),
+            pilot_pns: vec![12],
+        };
+        let mut ms = MsCore::new(identity());
+        ms.state = MsProtocolState::Idle;
+        ms.originate(3, "5555".into());
+        ms.on_paging_channel_assignment(&assignment);
+        assert_eq!(*ms.state(), MsProtocolState::Idle);
+        assert_eq!(ms.take_redirection().unwrap().channels, vec![75]);
+        let reason = ms.take_reaccess().expect("the origination is repeated");
+        assert!(matches!(reason, AccessReason::Origination { .. }));
+
+        ms.repeat_access(reason);
+        assert!(matches!(ms.state(), MsProtocolState::SystemAccess { .. }));
+        ms.on_paging_channel_assignment(&assignment);
+        assert!(
+            ms.take_reaccess().is_none(),
+            "a repeated access is not repeated again"
         );
     }
 

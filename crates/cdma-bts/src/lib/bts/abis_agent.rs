@@ -37,8 +37,8 @@ use super::traffic_lac::{TrafficArqConfig, TrafficChannelArqState, TrafficLacEve
 use crate::bts::AccessChannelEvent;
 use crate::lac::message_types::{MessageId, WireChannel};
 use crate::lac::paging_messages::{
-    ChannelAssignmentMessage, ExtendedChannelAssignmentMessage, GeneralPageMessage, MsAddress,
-    MsPageAddress,
+    ChannelAssignmentMessage, ExtendedChannelAssignmentMessage, ForwardDataBurstMessage,
+    GeneralPageMessage, MsAddress, MsPageAddress,
 };
 use crate::phy::coding::long_code::LongCodeGenerator;
 use crate::receiver::access_layer3::AccessMessage;
@@ -517,6 +517,11 @@ impl AbisAgent {
             return;
         };
         let mut state = paging_state.lock();
+        if event.imsi_class == Some(0)
+            && let (Some(s1), Some(s2), Some(esn)) = (event.imsi_m_s1, event.imsi_m_s2, event.esn)
+        {
+            state.learn_mobile_identity(s1, s2, esn);
+        }
         state.record_received_pdu(&addr, msg_seq, event.ack_req);
         // The BSC may address this mobile by ESN, and that message must
         // acknowledge the same access probe.
@@ -1270,6 +1275,54 @@ impl AbisAgent {
         self.sessions.remove(&ccr);
     }
 
+    /// Queues an SMS broadcast Data Burst (C.S0005-E §3.6.2.4.1.1.2) and returns
+    /// the PCH Msg Transfer Ack cause when it is refused.
+    fn queue_broadcast(
+        &self,
+        address: &cdma_abis::control::typed::BroadcastAddress,
+        aim: &cdma_abis::control::typed::AirInterfaceMessagePayload,
+        correlation_id: Option<u32>,
+        paging_state: &Arc<Mutex<PagingSupplierState>>,
+    ) -> Option<u8> {
+        let mut bs = Bitstream::new_bytes(&aim.message);
+        let burst_type = match ForwardDataBurstMessage::from_sdu(&mut bs) {
+            Ok(burst) => burst.burst_type,
+            Err(err) => {
+                warn!("abis_agent: broadcast PCH transfer is not a Data Burst, dropping: {err}");
+                return None;
+            }
+        };
+        let command = super::broadcast::BroadcastCommand {
+            burst_type,
+            bc_addr: super::broadcast::sms_broadcast_address(address)
+                .to_octets()
+                .to_vec(),
+            data_burst_sdu: aim.message.clone(),
+            correlation_id,
+        };
+        let queue = paging_state.lock().broadcast.clone();
+        match queue.push(command) {
+            Ok(()) => {
+                info!("abis_agent: broadcast queued corr={correlation_id:?} address={address:?}");
+                None
+            }
+            Err(super::broadcast::BroadcastRejection::TooLong) => {
+                warn!(
+                    "abis_agent: broadcast exceeds three paging slots (corr={:?} bytes={}), acking SMS_MESSAGE_TOO_LONG",
+                    correlation_id,
+                    aim.message.len()
+                );
+                Some(
+                    cdma_abis::control::typed::pch_message_transfer_ack_cause::SMS_MESSAGE_TOO_LONG,
+                )
+            }
+            Err(rejection) => {
+                warn!("abis_agent: broadcast not queued (corr={correlation_id:?}): {rejection:?}");
+                Some(cdma_abis::control::typed::pch_message_transfer_ack_cause::EQUIPMENT_FAILURE)
+            }
+        }
+    }
+
     fn handle_pch_msg_transfer(
         &mut self,
         message: &AbisMessage,
@@ -1346,19 +1399,22 @@ impl AbisAgent {
                                 "abis_agent: GPM page record queued: {:?} addr={:?} corr={:?}",
                                 record, page_address, correlation_id,
                             );
-                            guard.pending_page_records.push(
-                                PendingPageRecord::new_with_correlation(
-                                    record,
-                                    page_address,
-                                    correlation_id,
-                                ),
-                            );
+                            guard.push_page_record(PendingPageRecord::new_with_correlation(
+                                record,
+                                page_address,
+                                correlation_id,
+                            ));
                         }
                     }
                     Err(e) => {
                         warn!("abis_agent: failed to decode GPM from Abis: {}", e);
                     }
                 }
+            } else if let Some(cdma_abis::control::typed::MobileIdentity::BroadcastAddress(
+                address,
+            )) = pch.mobile_identities.first()
+            {
+                ack_cause = self.queue_broadcast(address, aim, correlation_id, paging_state);
             } else {
                 let identity = pch.mobile_identities.first();
                 if let Some(identity) = identity {
@@ -1612,7 +1668,16 @@ impl AbisAgent {
         let Some(ref paging_state) = self.paging_state else {
             return Vec::new();
         };
-        let retry_events = paging_state.lock().drain_retry_events();
+        let (retry_events, broadcast) = {
+            let mut guard = paging_state.lock();
+            (guard.drain_retry_events(), guard.broadcast.clone())
+        };
+        for report in broadcast.drain_reports() {
+            info!(
+                "abis_agent: broadcast finished corr={:?} burst_type={} bc_addr={:02X?} outcome={:?}",
+                report.correlation_id, report.burst_type, report.bc_addr, report.outcome
+            );
+        }
         let mut events = Vec::new();
         for retry_event in retry_events {
             match retry_event {
@@ -2348,7 +2413,8 @@ mod tests {
             reserved: 0,
             add_pfield: Vec::new(),
             page_records: vec![crate::lac::paging_messages::GeneralPageRecord::Broadcast {
-                bc_addr: 0x1234,
+                burst_type: cdma_common::consts::BURST_TYPE_SMS,
+                bc_addr: vec![0xC5, 0x00, 0x10, 0x01, 0x01],
             }],
         };
         let wire_type = MessageId::GeneralPage

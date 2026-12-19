@@ -158,6 +158,13 @@ pub struct VoiceConfig {
     pub voice_bearer_bind_ip: Ipv4Addr,
     /// External media-gateway configuration.
     pub gateway: VoiceGatewayConfig,
+    pub call_waiting: crate::supplementary::CallWaitingConfig,
+    pub three_way_calling: crate::supplementary::ThreeWayCallingConfig,
+    pub hold_source: crate::supplementary::HoldSource,
+    pub message_waiting: crate::message_waiting::MessageWaitingConfig,
+    pub feature_codes: crate::feature_codes::FeatureCodesConfig,
+    pub forwarding: crate::forwarding::ForwardingConfig,
+    pub voicemail: crate::forwarding::VoicemailConfig,
 }
 
 fn default_voice_bearer_bind_ip() -> Ipv4Addr {
@@ -181,11 +188,30 @@ impl Default for VoiceConfig {
             supported_service_options: default_supported_voice_service_options(),
             voice_bearer_bind_ip: default_voice_bearer_bind_ip(),
             gateway: VoiceGatewayConfig::default(),
+            call_waiting: Default::default(),
+            three_way_calling: Default::default(),
+            hold_source: Default::default(),
+            message_waiting: Default::default(),
+            feature_codes: Default::default(),
+            forwarding: Default::default(),
+            voicemail: Default::default(),
         }
     }
 }
 
 impl VoiceConfig {
+    pub fn supplementary(&self) -> crate::supplementary::SupplementaryConfig {
+        crate::supplementary::SupplementaryConfig {
+            call_waiting: self.call_waiting.clone(),
+            three_way_calling: self.three_way_calling.clone(),
+            hold_source: self.hold_source,
+            message_waiting: self.message_waiting.clone(),
+            feature_codes: self.feature_codes.clone(),
+            forwarding: self.forwarding.clone(),
+            voicemail: self.voicemail.clone(),
+        }
+    }
+
     /// Returns an immutable snapshot for consumers outside the MSC crate.
     pub fn snapshot(&self) -> VoicePolicySnapshot {
         self.clone().into()
@@ -609,6 +635,12 @@ pub struct MscNodeConfig {
     pub authentication: crate::authentication::AuthenticationConfig,
     #[serde(default)]
     pub access: crate::admission::AccessConfig,
+    #[serde(default)]
+    pub redirect_roamers: crate::redirection::RedirectRoamersConfig,
+    #[serde(default)]
+    pub broadcast: crate::broadcast::BroadcastConfig,
+    #[serde(default)]
+    pub vlr: crate::vlr::VlrConfig,
 }
 
 impl MscNodeConfig {
@@ -644,6 +676,9 @@ impl MscNodeConfig {
             return Err("msc.voice.page_retry_max_duration_ms must be > 0".to_string());
         }
         self.otasp.validate()?;
+        self.redirect_roamers
+            .validate()
+            .map_err(|error| format!("msc.{error}"))?;
         Ok(())
     }
 }
@@ -723,6 +758,9 @@ mod tests {
             otasp: OtaspConfig::default(),
             authentication: Default::default(),
             access: Default::default(),
+            redirect_roamers: Default::default(),
+            broadcast: Default::default(),
+            vlr: Default::default(),
         }
     }
 

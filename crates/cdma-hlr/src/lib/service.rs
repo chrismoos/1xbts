@@ -1150,6 +1150,63 @@ impl proto::hlr_service_server::HlrService for HlrServiceImpl {
         Ok(Response::new(()))
     }
 
+    async fn get_service_profile(
+        &self,
+        request: Request<proto::GetServiceProfileRequest>,
+    ) -> Result<Response<proto::GetServiceProfileResponse>, Status> {
+        let subscriber_id = parse_uuid(&request.into_inner().subscriber_id)?;
+        let profile = self
+            .repo
+            .get_service_profile(subscriber_id)
+            .await
+            .map_err(map_repo_error)?
+            .with_all_forwarding();
+        Ok(Response::new(proto::GetServiceProfileResponse {
+            profile: Some(crate::repository::service_profile_to_proto(&profile)),
+        }))
+    }
+
+    async fn set_service_profile(
+        &self,
+        request: Request<proto::SetServiceProfileRequest>,
+    ) -> Result<Response<()>, Status> {
+        let req = request.into_inner();
+        let subscriber_id = parse_uuid(&req.subscriber_id)?;
+        let Some(profile) = req.profile else {
+            return Err(Status::invalid_argument("profile is required"));
+        };
+        let profile = crate::repository::service_profile_from_proto(profile);
+        if let Some(name) = &profile.caller_id_name
+            && name.chars().count() > crate::model::CALLER_ID_NAME_MAX_CHARS
+        {
+            return Err(HLR.invalid_field(
+                "caller_id_name",
+                format!(
+                    "caller ID name is longer than {} characters",
+                    crate::model::CALLER_ID_NAME_MAX_CHARS
+                ),
+            ));
+        }
+        if let Some(row) = profile
+            .forwarding
+            .iter()
+            .find(|row| row.active && !row.to_voicemail && row.forward_to.is_none())
+        {
+            return Err(HLR.invalid_field(
+                "forwarding",
+                format!(
+                    "{:?} forwarding needs a forward-to number or voicemail before it can be active",
+                    row.condition
+                ),
+            ));
+        }
+        self.repo
+            .set_service_profile(subscriber_id, &profile)
+            .await
+            .map_err(map_repo_error)?;
+        Ok(Response::new(()))
+    }
+
     async fn set_subscriber_firstchp_override(
         &self,
         request: Request<proto::SetSubscriberFirstchpOverrideRequest>,
@@ -2019,6 +2076,67 @@ mod tests {
         ) -> Result<Option<crate::model::OtaspSessionRow>, String> {
             Ok(None)
         }
+    }
+
+    #[tokio::test]
+    async fn a_subscriber_without_a_service_profile_reads_the_defaults() {
+        let svc = HlrServiceImpl::new(Arc::new(StubRepo::default()));
+        let profile = svc
+            .get_service_profile(Request::new(proto::GetServiceProfileRequest {
+                subscriber_id: Uuid::new_v4().to_string(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .profile
+            .unwrap();
+        assert!(profile.call_waiting_authorized);
+        assert!(profile.call_waiting_active);
+        assert!(profile.three_way_calling_authorized);
+        let missing = svc
+            .set_service_profile(Request::new(proto::SetServiceProfileRequest {
+                subscriber_id: Uuid::new_v4().to_string(),
+                profile: None,
+            }))
+            .await;
+        assert_eq!(missing.unwrap_err().code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn a_caller_id_name_longer_than_the_limit_is_rejected() {
+        let svc = HlrServiceImpl::new(Arc::new(StubRepo::default()));
+        let set = |name: String| {
+            svc.set_service_profile(Request::new(proto::SetServiceProfileRequest {
+                subscriber_id: Uuid::new_v4().to_string(),
+                profile: Some(proto::ServiceProfile {
+                    caller_id_name: name,
+                    ..Default::default()
+                }),
+            }))
+        };
+        let limit = crate::model::CALLER_ID_NAME_MAX_CHARS;
+        let at_limit = set("é".repeat(limit))
+            .await
+            .err()
+            .map(|status| status.code());
+        assert_ne!(at_limit, Some(Code::InvalidArgument));
+        assert_eq!(
+            set("a".repeat(limit + 1)).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn a_blank_caller_id_name_is_stored_as_none() {
+        let read = |name: &str| {
+            crate::repository::service_profile_from_proto(proto::ServiceProfile {
+                caller_id_name: name.to_string(),
+                ..Default::default()
+            })
+            .caller_id_name
+        };
+        assert_eq!(read("   "), None);
+        assert_eq!(read(" Front Desk "), Some("Front Desk".to_string()));
     }
 
     #[tokio::test]

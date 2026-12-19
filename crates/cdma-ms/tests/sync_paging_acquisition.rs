@@ -19,9 +19,20 @@ fn air_ms(samples: usize) -> f64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_and_paging_decode_on_the_fixed_frame_timeline() {
+    acquire(support::boot()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_4800_bps_paging_channel_is_acquired_from_the_sync_prat() {
+    let mut settings = cdma_bts::bts::BtsRuntimeSettings::default();
+    settings.downlink.paging.data_rate_bps = 4800;
+    settings.downlink.paging.availability_max_size_bits = Some(48);
+    acquire(support::boot_with_settings(support::PILOT_PN, settings)).await;
+}
+
+async fn acquire(node: support::BootedNode) {
     let _ = env_logger::builder().is_test(true).try_init();
     let started = Instant::now();
-    let node = support::boot();
     let iq: Vec<Complex32> = support::collect_forward_iq(node, NODE_BLOCKS).await;
     assert!(!iq.is_empty(), "booted node produced no forward IQ");
 

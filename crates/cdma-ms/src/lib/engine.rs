@@ -322,6 +322,9 @@ pub struct Engine {
     overhead_at: Option<u64>,
     sync_warned: bool,
     overhead_warned: bool,
+    /// The scan to return to when a redirection with RETURN_IF_FAIL set does
+    /// not find the target system.
+    redirect_return: Option<ScanConfig>,
 }
 
 const OVERHEAD_TIMEOUT_MS: u32 = 3_000;
@@ -381,6 +384,7 @@ impl Engine {
             overhead_at: None,
             sync_warned: false,
             overhead_warned: false,
+            redirect_return: None,
         }
     }
 
@@ -538,6 +542,52 @@ impl Engine {
         self.core.power_off();
     }
 
+    /// Moves to the system a redirection specifies by scanning only its
+    /// channels. Without a scan plan the mobile cannot retune and stays.
+    fn follow_redirection(&mut self) {
+        let Some(redirection) = self.core.take_redirection() else {
+            return;
+        };
+        let Some(scan) = self.scan.as_ref() else {
+            log::warn!("cdma-ms: redirection not followed because the radio has no scan plan");
+            // Repeating the access on the same carrier would get the same answer.
+            self.core.take_reaccess();
+            return;
+        };
+        let Some(band_class) =
+            cdma_common::band_class::BandClass::from_field_value(redirection.band_class)
+        else {
+            log::warn!(
+                "cdma-ms: redirection to unknown band class {} not followed",
+                redirection.band_class
+            );
+            return;
+        };
+        let channels: Vec<_> = redirection
+            .channels
+            .iter()
+            .map(|channel| (band_class, *channel))
+            .collect();
+        let original = scan.cfg.clone();
+        let plan = crate::prl_scan::PrlScanPlan::from_parts(
+            original.plan.prl_id,
+            false,
+            &channels,
+            Vec::new(),
+        );
+        let target = ScanConfig {
+            plan: Arc::new(plan),
+            mode: ScanMode::Camp,
+            ..original.clone()
+        };
+        self.redirect_return = redirection
+            .return_if_fail
+            .then_some(self.redirect_return.take().unwrap_or(original));
+        self.power_off();
+        self.set_scan(Some(target));
+        self.power_on();
+    }
+
     pub fn originate(&mut self, service_option: u16, digits: String) {
         self.pending_origination = Some((service_option, digits));
         self.try_start_origination();
@@ -546,6 +596,13 @@ impl Engine {
     pub fn register(&mut self) {
         self.pending_registration = true;
         self.try_start_origination();
+    }
+
+    pub fn send_flash(&mut self, flash: crate::traffic::Flash) -> Result<(), String> {
+        self.traffic
+            .as_mut()
+            .ok_or_else(|| "a flash requires an active voice call".to_string())?
+            .send_flash(flash)
     }
 
     pub fn send_dtmf_burst(&mut self, burst: crate::traffic::DtmfBurst) -> Result<(), String> {
@@ -611,6 +668,10 @@ impl Engine {
         if self.pending_registration {
             self.pending_registration = false;
             self.core.force_registration();
+            return;
+        }
+        if let Some(reason) = self.core.take_reaccess() {
+            self.core.repeat_access(reason);
             return;
         }
         if let Some((service_option, digits)) = self.pending_origination.take() {
@@ -786,6 +847,13 @@ impl Engine {
                     }
                 }
             }
+            ForwardEvent::QuickPaging(observation) => {
+                self.core.emit(MsEvent::QuickPagingIndicators {
+                    page_indicated: observation.page_indicated,
+                    r1_level: observation.r1_level,
+                    r2_level: observation.r2_level,
+                });
+            }
             ForwardEvent::PilotMeasurement(m) => {
                 self.core.emit(MsEvent::PilotMeasurement {
                     ec_io_db: (!m.ec_io_db.is_nan()).then_some(m.ec_io_db),
@@ -803,7 +871,20 @@ impl Engine {
             ForwardEvent::PagingDecodeError { msg_type, error } => {
                 self.core.on_paging_decode_failed(msg_type, &error)
             }
-            ForwardEvent::Directed(pdu) => self.on_directed(pdu),
+            ForwardEvent::Directed(pdu) => {
+                self.on_directed(pdu);
+                self.follow_redirection();
+            }
+            ForwardEvent::GeneralNeighborList(message) => {
+                self.core.on_general_neighbor_list(message)
+            }
+            ForwardEvent::ExtendedCdmaChannelList(message) => {
+                self.core.on_extended_cdma_channel_list(message)
+            }
+            ForwardEvent::GlobalRedirection(message) => {
+                self.core.on_global_redirection(&message);
+                self.follow_redirection();
+            }
             ForwardEvent::TrafficSignaling(pdu) => {
                 if let Some(session) = &mut self.traffic {
                     for outcome in session.on_forward(&pdu) {
@@ -876,6 +957,10 @@ impl Engine {
 
     fn on_directed(&mut self, pdu: DirectedPdu) {
         let now = self.system_time_chips();
+        if let Some(bc_addr) = &pdu.broadcast_address {
+            self.core.on_broadcast(bc_addr, &pdu.body, now);
+            return;
+        }
         if pdu.ack_req && self.core.note_directed_seq(pdu.msg_seq) {
             log::debug!(
                 "cdma-ms: duplicate directed PDU msg_seq={}, acknowledging again",
@@ -949,12 +1034,21 @@ impl Engine {
             TrafficOutcome::ServiceConnected { service_option } => {
                 self.core.emit(MsEvent::ServiceConnected { service_option })
             }
-            TrafficOutcome::Ringing { caller_number } => {
+            TrafficOutcome::Ringing(caller) => {
                 let service_option = self.core.pending_service_option().unwrap_or_default();
                 self.core.emit(MsEvent::CallRinging {
-                    caller_number,
+                    caller,
                     service_option,
                 });
+            }
+            TrafficOutcome::FlashReceived { records } => {
+                self.core.emit(MsEvent::FlashReceived { records })
+            }
+            TrafficOutcome::MessageWaiting { count } => {
+                self.core.emit(MsEvent::MessageWaiting { count })
+            }
+            TrafficOutcome::BurstDtmfReceived { digits } => {
+                self.core.emit(MsEvent::BurstDtmfReceived { digits })
             }
             TrafficOutcome::DataBurst { burst_type, fields } => {
                 if self.core.on_data_burst(burst_type, &fields).is_some() {

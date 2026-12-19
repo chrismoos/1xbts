@@ -80,6 +80,17 @@ const IE_SIGNAL: u8 = 0x34;
 const IE_SLOT_CYCLE_INDEX: u8 = 0x35;
 const IE_PACA_TIMESTAMP: u8 = 0x4e;
 const IE_CALLED_PARTY_BCD_NUMBER: u8 = 0x5e;
+const IE_SERVICE_OPTION_CONNECTION_IDENTIFIER: u8 = 0x1e;
+const IE_SPECIAL_SERVICE_CALL_INDICATOR: u8 = 0x5a;
+/// The legacy Signal element is the identifier and two fixed octets (A.S0014-D 4.2.38 as sent by IOS V4 peers).
+const LEGACY_SIGNAL_PAYLOAD_LEN: usize = 2;
+const TAG_PAYLOAD_LEN: usize = 4;
+const FLASH_WITH_INFORMATION: u8 = 0x10;
+const FLASH_WITH_INFORMATION_ACK: u8 = 0x50;
+const SERVICE_REDIRECTION: u8 = 0x70;
+const IE_IS2000_REDIRECTION_RECORD: u8 = 0x67;
+const IE_SERVICE_REDIRECTION_INFO: u8 = 0x69;
+const SERVICE_REDIRECTION_INFO_LEN: usize = 3;
 const IE_CALLED_PARTY_ASCII_NUMBER_ALT: u8 = 0x5b;
 const IE_AUTHENTICATION_CONFIRMATION_PARAMETER: u8 = 0x28;
 const IE_AUTHENTICATION_PARAMETER_COUNT: u8 = 0x40;
@@ -99,6 +110,10 @@ const IE_LOCATION_AREA_IDENTIFICATION: u8 = 0x13;
 // ADDS message type codes (A.S0001 §6.1.7) — used in BSMAP/DTAP inner payload
 const ADDS_PAGE: u8 = 0x65;
 const ADDS_PAGE_ACK: u8 = 0x66;
+/// A.S0014-D Table 4.2.4-1.
+const FEATURE_NOTIFICATION: u8 = 0x60;
+const FEATURE_NOTIFICATION_ACK: u8 = 0x61;
+const IE_PROTOCOL_REVISION: u8 = 0x3b;
 const ADDS_TRANSFER: u8 = 0x67;
 const ADDS_TRANSFER_ACK: u8 = 0x68;
 const ADDS_DELIVER_DTAP: u8 = 0x53; // DTAP msg type; same value as BSMAP Privacy Mode Command
@@ -158,6 +173,68 @@ pub enum MobileIdentity {
     Esn(u32),
     /// MEID as 14 hex digits packed into 7 bytes (A.S0014-D §4.2.13).
     Meid([u8; 7]),
+    /// Type of Identity '010' (A.S0014-D §4.2.13), the SMS broadcast address
+    /// of ADDS Page and ADDS Page Ack.
+    BroadcastAddress(BroadcastAddress),
+}
+
+/// Broadcast Address value octets after the type octet (A.S0014-D §4.2.13):
+/// Priority(2) Message ID(6), Zone ID, Service (MSB first), Language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BroadcastAddress {
+    pub priority: u8,
+    pub message_id: u8,
+    pub zone_id: u8,
+    pub service: u16,
+    pub language: u8,
+}
+
+impl BroadcastAddress {
+    /// Reserved(5) Type of Identity(3) = '010'.
+    pub const TYPE_OCTET: u8 = 0x02;
+    pub const ENCODED_LEN: usize = 6;
+    const MAX_PRIORITY: u8 = 0b11;
+    const MESSAGE_ID_MASK: u8 = 0b11_1111;
+    const PRIORITY_SHIFT: u8 = 6;
+
+    pub fn encode(&self) -> Result<[u8; Self::ENCODED_LEN]> {
+        if self.priority > Self::MAX_PRIORITY || self.message_id > Self::MESSAGE_ID_MASK {
+            return Err(Error::InvalidValue {
+                context: "Broadcast Address",
+                reason: "priority must fit 2 bits and message id 6 bits",
+            });
+        }
+        let [service_hi, service_lo] = self.service.to_be_bytes();
+        Ok([
+            Self::TYPE_OCTET,
+            self.priority << Self::PRIORITY_SHIFT | self.message_id,
+            self.zone_id,
+            service_hi,
+            service_lo,
+            self.language,
+        ])
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let [_, first, zone_id, service_hi, service_lo, language] =
+            <[u8; Self::ENCODED_LEN]>::try_from(input).map_err(|_| Error::InvalidLength {
+                expected: Self::ENCODED_LEN,
+                actual: input.len(),
+            })?;
+        Ok(Self {
+            priority: first >> Self::PRIORITY_SHIFT,
+            message_id: first & Self::MESSAGE_ID_MASK,
+            zone_id,
+            service: u16::from_be_bytes([service_hi, service_lo]),
+            language,
+        })
+    }
+
+    /// The five C.S0015-B §3.3.1 BC_ADDR octets, which have the same layout.
+    pub fn bc_addr(&self) -> Result<[u8; Self::ENCODED_LEN - 1]> {
+        let [_, rest @ ..] = self.encode()?;
+        Ok(rest)
+    }
 }
 
 impl MobileIdentity {
@@ -185,6 +262,7 @@ impl MobileIdentity {
                     0xf0 | (d[6] & 0x0f),
                 ])
             }
+            Self::BroadcastAddress(address) => Ok(address.encode()?.to_vec()),
         }
     }
 
@@ -198,6 +276,9 @@ impl MobileIdentity {
         };
         match first & 0x07 {
             0x06 => decode_imsi(first, rest),
+            BroadcastAddress::TYPE_OCTET => {
+                Ok(Self::BroadcastAddress(BroadcastAddress::decode(input)?))
+            }
             0x05 => {
                 if input.len() != 5 {
                     return Err(Error::InvalidLength {
@@ -1037,7 +1118,7 @@ impl CmServiceRequestMessage {
                             CM_SERVICE_REQUEST,
                             IE_MOBILE_IDENTITY,
                         )?,
-                        MobileIdentity::Imsi(_) => {
+                        MobileIdentity::Imsi(_) | MobileIdentity::BroadcastAddress(_) => {
                             return Err(Error::InvalidValue {
                                 context: "CM Service Request",
                                 reason: "additional mobile identity must contain ESN or MEID",
@@ -1455,7 +1536,7 @@ impl PagingResponseMessage {
                             PAGING_RESPONSE,
                             IE_MOBILE_IDENTITY,
                         )?,
-                        MobileIdentity::Imsi(_) => {
+                        MobileIdentity::Imsi(_) | MobileIdentity::BroadcastAddress(_) => {
                             return Err(Error::InvalidValue {
                                 context: "Paging Response",
                                 reason: "additional mobile identity must contain ESN or MEID",
@@ -2878,7 +2959,7 @@ impl AuthenticationResponseBsmapMessage {
                             AUTHENTICATION_RESPONSE,
                             IE_MOBILE_IDENTITY,
                         )?,
-                        MobileIdentity::Meid(_) => {
+                        MobileIdentity::Meid(_) | MobileIdentity::BroadcastAddress(_) => {
                             return Err(Error::InvalidValue {
                                 context: "Authentication Response",
                                 reason: "MEID identity not expected here",
@@ -3283,7 +3364,7 @@ impl LocationUpdatingRequestMessage {
                             LOCATION_UPDATING_REQUEST,
                             IE_MOBILE_IDENTITY,
                         )?,
-                        MobileIdentity::Imsi(_) => {
+                        MobileIdentity::Imsi(_) | MobileIdentity::BroadcastAddress(_) => {
                             return Err(Error::InvalidValue {
                                 context: "Location Updating Request",
                                 reason: "additional mobile identity must contain ESN or MEID",
@@ -4255,6 +4336,155 @@ impl AlertWithInformationMessage {
     }
 }
 
+/// `Flash with Information` DTAP message (A.S0014-D 3.2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FlashWithInformationMessage {
+    /// BS to MSC only, for IOS V4.0 peers. Accepted on decode, never encoded by this stack.
+    pub called_party_bcd_number: Option<CalledPartyBcdNumber>,
+    /// MSC to BS only. Its presence requests Flash with Information Ack.
+    pub tag: Option<Tag>,
+    pub ms_information_records: Option<MsInformationRecords>,
+    pub service_option_connection_identifier: Option<u8>,
+}
+
+impl FlashWithInformationMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        if let Some(number) = &self.called_party_bcd_number {
+            push_tlv(&mut body, IE_CALLED_PARTY_BCD_NUMBER, number.encode()?)?;
+        }
+        if let Some(tag) = self.tag {
+            push_fixed(&mut body, IE_TAG, &tag.encode());
+        }
+        if let Some(records) = &self.ms_information_records {
+            push_tlv(&mut body, IE_MS_INFORMATION_RECORDS, &records.encode()?)?;
+        }
+        if let Some(soci) = self.service_option_connection_identifier {
+            push_tlv(&mut body, IE_SERVICE_OPTION_CONNECTION_IDENTIFIER, &[soci])?;
+        }
+        encode_a1_dtap(FLASH_WITH_INFORMATION, &body)
+    }
+
+    /// Skips the legacy Signal and Special Service Call Indicator elements.
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let body = parse_a1_dtap(FLASH_WITH_INFORMATION, input)?;
+        let mut message = Self::default();
+        let mut offset = 0;
+        while offset < body.len() {
+            let rest = &body[offset..];
+            match rest[0] {
+                IE_TAG => {
+                    set_once(
+                        &mut message.tag,
+                        Tag::decode(take_fixed(rest, TAG_PAYLOAD_LEN)?)?,
+                        FLASH_WITH_INFORMATION,
+                        IE_TAG,
+                    )?;
+                    offset += 1 + TAG_PAYLOAD_LEN;
+                }
+                IE_SIGNAL => {
+                    take_fixed(rest, LEGACY_SIGNAL_PAYLOAD_LEN)?;
+                    offset += 1 + LEGACY_SIGNAL_PAYLOAD_LEN;
+                }
+                id => {
+                    let (_, payload, consumed) = decode_tlv(rest)?;
+                    match id {
+                        IE_CALLED_PARTY_BCD_NUMBER => set_once(
+                            &mut message.called_party_bcd_number,
+                            CalledPartyBcdNumber::decode(payload)?,
+                            FLASH_WITH_INFORMATION,
+                            id,
+                        )?,
+                        IE_MS_INFORMATION_RECORDS => set_once(
+                            &mut message.ms_information_records,
+                            MsInformationRecords::decode(payload)?,
+                            FLASH_WITH_INFORMATION,
+                            id,
+                        )?,
+                        IE_SERVICE_OPTION_CONNECTION_IDENTIFIER => set_once(
+                            &mut message.service_option_connection_identifier,
+                            soci_value(payload)?,
+                            FLASH_WITH_INFORMATION,
+                            id,
+                        )?,
+                        IE_SPECIAL_SERVICE_CALL_INDICATOR => {}
+                        other => return Err(Error::UnknownInformationElement(other)),
+                    }
+                    offset += consumed;
+                }
+            }
+        }
+        Ok(message)
+    }
+}
+
+/// `Flash with Information Ack` DTAP message (A.S0014-D 3.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashWithInformationAckMessage {
+    pub tag: Tag,
+    pub service_option_connection_identifier: Option<u8>,
+}
+
+impl FlashWithInformationAckMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        push_fixed(&mut body, IE_TAG, &self.tag.encode());
+        if let Some(soci) = self.service_option_connection_identifier {
+            push_tlv(&mut body, IE_SERVICE_OPTION_CONNECTION_IDENTIFIER, &[soci])?;
+        }
+        encode_a1_dtap(FLASH_WITH_INFORMATION_ACK, &body)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let body = parse_a1_dtap(FLASH_WITH_INFORMATION_ACK, input)?;
+        let mut tag = None;
+        let mut soci = None;
+        let mut offset = 0;
+        while offset < body.len() {
+            let rest = &body[offset..];
+            if rest[0] == IE_TAG {
+                set_once(
+                    &mut tag,
+                    Tag::decode(take_fixed(rest, TAG_PAYLOAD_LEN)?)?,
+                    FLASH_WITH_INFORMATION_ACK,
+                    IE_TAG,
+                )?;
+                offset += 1 + TAG_PAYLOAD_LEN;
+                continue;
+            }
+            let (id, payload, consumed) = decode_tlv(rest)?;
+            match id {
+                IE_SERVICE_OPTION_CONNECTION_IDENTIFIER => set_once(
+                    &mut soci,
+                    soci_value(payload)?,
+                    FLASH_WITH_INFORMATION_ACK,
+                    id,
+                )?,
+                other => return Err(Error::UnknownInformationElement(other)),
+            }
+            offset += consumed;
+        }
+        let tag = tag.ok_or(Error::MissingRequiredElement {
+            message_type: FLASH_WITH_INFORMATION_ACK,
+            id: IE_TAG,
+        })?;
+        Ok(Self {
+            tag,
+            service_option_connection_identifier: soci,
+        })
+    }
+}
+
+fn soci_value(payload: &[u8]) -> Result<u8> {
+    match payload {
+        [value] => Ok(*value),
+        _ => Err(Error::InvalidLength {
+            expected: 1,
+            actual: payload.len(),
+        }),
+    }
+}
+
 /// Exact `Parameter Update Request` DTAP message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParameterUpdateRequestMessage;
@@ -4369,6 +4599,192 @@ impl LocationUpdatingRejectMessage {
         }
         Ok(Self {
             reject_cause: RejectCause::decode(rest[0])?,
+        })
+    }
+}
+
+/// IS-2000 Redirection Record element (A.S0014-D 4.2.83). The record is the
+/// C.S0005-E Table 3.7.2.3.2.16-2 RECORD_TYPE and its type-specific octets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Is2000RedirectionRecord {
+    pub record_type: u8,
+    pub record: Vec<u8>,
+}
+
+/// Service Redirection Info element (A.S0014-D 4.2.84).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServiceRedirectionInfo {
+    pub excl_p_rev_ind: bool,
+    pub redirect_p_rev_incl: bool,
+    /// REDIRECT_TYPE: set for an NDSS redirection.
+    pub ndss: bool,
+    pub return_if_fail: bool,
+    pub redirect_p_min: u8,
+    pub redirect_p_max: u8,
+}
+
+/// Octet 3 of Service Redirection Info.
+const SRI_EXCL_P_REV_IND: u8 = 0x80;
+const SRI_REDIRECT_P_REV_INCL: u8 = 0x40;
+const SRI_REDIRECT_TYPE: u8 = 0x20;
+const SRI_RETURN_IF_FAIL: u8 = 0x01;
+
+impl ServiceRedirectionInfo {
+    fn encode(&self) -> [u8; SERVICE_REDIRECTION_INFO_LEN] {
+        let mut flags = 0;
+        if self.excl_p_rev_ind {
+            flags |= SRI_EXCL_P_REV_IND;
+        }
+        if self.redirect_p_rev_incl {
+            flags |= SRI_REDIRECT_P_REV_INCL;
+        }
+        if self.ndss {
+            flags |= SRI_REDIRECT_TYPE;
+        }
+        if self.return_if_fail {
+            flags |= SRI_RETURN_IF_FAIL;
+        }
+        [flags, self.redirect_p_min, self.redirect_p_max]
+    }
+
+    fn decode(payload: &[u8]) -> Result<Self> {
+        let [flags, redirect_p_min, redirect_p_max] = payload else {
+            return Err(Error::InvalidLength {
+                expected: SERVICE_REDIRECTION_INFO_LEN,
+                actual: payload.len(),
+            });
+        };
+        Ok(Self {
+            excl_p_rev_ind: flags & SRI_EXCL_P_REV_IND != 0,
+            redirect_p_rev_incl: flags & SRI_REDIRECT_P_REV_INCL != 0,
+            ndss: flags & SRI_REDIRECT_TYPE != 0,
+            return_if_fail: flags & SRI_RETURN_IF_FAIL != 0,
+            redirect_p_min: *redirect_p_min,
+            redirect_p_max: *redirect_p_max,
+        })
+    }
+}
+
+/// `Service Redirection` DTAP message, MSC to BS (A.S0014-D 3.8.1). The BS
+/// stops T3210 or T303 and sends the redirection to the mobile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRedirectionMessage {
+    pub redirection_record: Is2000RedirectionRecord,
+    pub info: ServiceRedirectionInfo,
+    /// IMSI of the redirected mobile.
+    pub mobile_identity: MobileIdentity,
+    pub mobile_identity_esn: Option<MobileIdentity>,
+    pub protocol_revision: Option<u8>,
+}
+
+impl ServiceRedirectionMessage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if !matches!(self.mobile_identity, MobileIdentity::Imsi(_)) {
+            return Err(Error::InvalidValue {
+                context: "Service Redirection",
+                reason: "mobile identity must be IMSI",
+            });
+        }
+        let record = &self.redirection_record;
+        let record_len = u8::try_from(record.record.len()).map_err(|_| Error::InvalidLength {
+            expected: u8::MAX as usize,
+            actual: record.record.len(),
+        })?;
+        let mut record_payload = vec![record.record_type, record_len];
+        record_payload.extend_from_slice(&record.record);
+        let mut body = Vec::new();
+        push_tlv(&mut body, IE_IS2000_REDIRECTION_RECORD, &record_payload)?;
+        push_tlv(&mut body, IE_SERVICE_REDIRECTION_INFO, &self.info.encode())?;
+        push_tlv(
+            &mut body,
+            IE_MOBILE_IDENTITY,
+            &self.mobile_identity.encode()?,
+        )?;
+        if let Some(esn) = &self.mobile_identity_esn {
+            push_tlv(&mut body, IE_MOBILE_IDENTITY, &esn.encode()?)?;
+        }
+        if let Some(revision) = self.protocol_revision {
+            push_tlv(&mut body, IE_PROTOCOL_REVISION, &[revision])?;
+        }
+        encode_a1_dtap(SERVICE_REDIRECTION, &body)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let body = parse_a1_dtap(SERVICE_REDIRECTION, input)?;
+        let mut offset = 0;
+        let mut redirection_record = None;
+        let mut info = None;
+        let mut mobile_identity = None;
+        let mut mobile_identity_esn = None;
+        let mut protocol_revision = None;
+        while offset < body.len() {
+            let (ie, payload, consumed) = decode_tlv(&body[offset..])?;
+            match ie {
+                IE_IS2000_REDIRECTION_RECORD => {
+                    let [record_type, record_len, record @ ..] = payload else {
+                        return Err(Error::Truncated {
+                            needed: 2,
+                            actual: payload.len(),
+                        });
+                    };
+                    if record.len() != usize::from(*record_len) {
+                        return Err(Error::InvalidLength {
+                            expected: usize::from(*record_len),
+                            actual: record.len(),
+                        });
+                    }
+                    set_once(
+                        &mut redirection_record,
+                        Is2000RedirectionRecord {
+                            record_type: *record_type,
+                            record: record.to_vec(),
+                        },
+                        SERVICE_REDIRECTION,
+                        IE_IS2000_REDIRECTION_RECORD,
+                    )?;
+                }
+                IE_SERVICE_REDIRECTION_INFO => set_once(
+                    &mut info,
+                    ServiceRedirectionInfo::decode(payload)?,
+                    SERVICE_REDIRECTION,
+                    IE_SERVICE_REDIRECTION_INFO,
+                )?,
+                IE_MOBILE_IDENTITY => {
+                    let identity = MobileIdentity::decode(payload)?;
+                    if mobile_identity.is_none() {
+                        mobile_identity = Some(identity);
+                    } else {
+                        mobile_identity_esn = Some(identity);
+                    }
+                }
+                IE_PROTOCOL_REVISION => {
+                    let [revision] = payload else {
+                        return Err(Error::InvalidLength {
+                            expected: 1,
+                            actual: payload.len(),
+                        });
+                    };
+                    protocol_revision = Some(*revision);
+                }
+                _ => {}
+            }
+            offset += consumed;
+        }
+        Ok(Self {
+            redirection_record: redirection_record.ok_or(Error::MissingRequiredElement {
+                message_type: SERVICE_REDIRECTION,
+                id: IE_IS2000_REDIRECTION_RECORD,
+            })?,
+            info: info.ok_or(Error::MissingRequiredElement {
+                message_type: SERVICE_REDIRECTION,
+                id: IE_SERVICE_REDIRECTION_INFO,
+            })?,
+            mobile_identity: mobile_identity.ok_or(Error::MissingRequiredElement {
+                message_type: SERVICE_REDIRECTION,
+                id: IE_MOBILE_IDENTITY,
+            })?,
+            mobile_identity_esn,
+            protocol_revision,
         })
     }
 }
@@ -7477,6 +7893,8 @@ pub struct AddsPageMessage {
     pub adds_user_part: AddsUserPart,
     /// Optional correlation tag echoed in the ADDS Page Ack.
     pub tag: Option<Tag>,
+    /// The cells to deliver in. When absent, every cell of the BS (A.S0014-D §3.6.1).
+    pub cell_identifier_list: Option<CellIdentifierList>,
     /// Optional slotted-paging cycle index for the target MS.
     pub slot_cycle_index: Option<SlotCycleIndex>,
 }
@@ -7485,18 +7903,24 @@ impl AddsPageMessage {
     /// Encodes the message using the exact A1 BSMAP wire format.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut body = Vec::new();
-        let imsi = self.mobile_identity.encode()?;
-        if !matches!(self.mobile_identity, MobileIdentity::Imsi(_)) {
+        let identity = self.mobile_identity.encode()?;
+        if !matches!(
+            self.mobile_identity,
+            MobileIdentity::Imsi(_) | MobileIdentity::BroadcastAddress(_)
+        ) {
             return Err(Error::InvalidValue {
                 context: "ADDS Page",
-                reason: "mobile identity must be IMSI",
+                reason: "mobile identity must be IMSI or Broadcast Address",
             });
         }
-        push_tlv(&mut body, IE_MOBILE_IDENTITY, &imsi)?;
+        push_tlv(&mut body, IE_MOBILE_IDENTITY, &identity)?;
         let user_part_body = self.adds_user_part.encode_body();
         push_tlv(&mut body, IE_ADDS_USER_PART, &user_part_body)?;
         if let Some(tag) = self.tag {
             push_fixed(&mut body, IE_TAG, &tag.encode());
+        }
+        if let Some(cells) = &self.cell_identifier_list {
+            push_tlv(&mut body, IE_CELL_IDENTIFIER_LIST, &cells.encode()?)?;
         }
         if let Some(sci) = self.slot_cycle_index {
             push_fixed(&mut body, IE_SLOT_CYCLE_INDEX, &[sci.encode()?]);
@@ -7511,6 +7935,7 @@ impl AddsPageMessage {
         let mut mobile_identity = None;
         let mut adds_user_part = None;
         let mut tag = None;
+        let mut cell_identifier_list = None;
         let mut slot_cycle_index = None;
         while offset < body.len() {
             match body[offset] {
@@ -7539,6 +7964,16 @@ impl AddsPageMessage {
                     set_once(&mut tag, Tag::decode(payload)?, ADDS_PAGE, IE_TAG)?;
                     offset += 5;
                 }
+                IE_CELL_IDENTIFIER_LIST => {
+                    let (_, payload, consumed) = decode_tlv(&body[offset..])?;
+                    set_once(
+                        &mut cell_identifier_list,
+                        CellIdentifierList::decode(payload)?,
+                        ADDS_PAGE,
+                        IE_CELL_IDENTIFIER_LIST,
+                    )?;
+                    offset += consumed;
+                }
                 IE_SLOT_CYCLE_INDEX => {
                     let payload = take_fixed(&body[offset..], 1)?;
                     set_once(
@@ -7566,6 +8001,7 @@ impl AddsPageMessage {
                 id: IE_ADDS_USER_PART,
             })?,
             tag,
+            cell_identifier_list,
             slot_cycle_index,
         })
     }
@@ -7711,6 +8147,12 @@ impl AddsTransferMessage {
                         }
                         MobileIdentity::Esn(_) => mobile_identity_esn = Some(identity),
                         MobileIdentity::Meid(_) => mobile_identity_meid = Some(identity),
+                        MobileIdentity::BroadcastAddress(_) => {
+                            return Err(Error::InvalidValue {
+                                context: "ADDS Transfer",
+                                reason: "Broadcast Address identity not expected here",
+                            });
+                        }
                     }
                     offset += consumed;
                 }
@@ -7955,14 +8397,17 @@ impl AddsPageAckMessage {
     /// Encodes the message using the exact A1 BSMAP wire format.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut body = Vec::new();
-        let imsi = self.mobile_identity.encode()?;
-        if !matches!(self.mobile_identity, MobileIdentity::Imsi(_)) {
+        let identity = self.mobile_identity.encode()?;
+        if !matches!(
+            self.mobile_identity,
+            MobileIdentity::Imsi(_) | MobileIdentity::BroadcastAddress(_)
+        ) {
             return Err(Error::InvalidValue {
                 context: "ADDS Page Ack",
-                reason: "mobile identity must be IMSI",
+                reason: "mobile identity must be IMSI or Broadcast Address",
             });
         }
-        push_tlv(&mut body, IE_MOBILE_IDENTITY, &imsi)?;
+        push_tlv(&mut body, IE_MOBILE_IDENTITY, &identity)?;
         if let Some(tag) = self.tag {
             push_fixed(&mut body, IE_TAG, &tag.encode());
         }
@@ -8019,6 +8464,222 @@ impl AddsPageAckMessage {
             tag,
             mobile_identity_esn,
             cause,
+        })
+    }
+}
+
+/// BSMAP `Feature Notification`, MSC to BS (A.S0014-D 3.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureNotificationMessage {
+    /// IMSI of the target mobile.
+    pub mobile_identity: MobileIdentity,
+    /// Requests a Feature Notification Ack when present.
+    pub tag: Option<Tag>,
+    pub cell_identifier_list: Option<CellIdentifierList>,
+    pub slot_cycle_index: Option<SlotCycleIndex>,
+    pub ms_information_records: Option<MsInformationRecords>,
+    pub is2000_mobile_capabilities: Option<Is2000MobileCapabilities>,
+    /// MOB_P_REV of the mobile.
+    pub protocol_revision: Option<u8>,
+}
+
+impl FeatureNotificationMessage {
+    /// Encodes the message using the exact A1 BSMAP wire format.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        if !matches!(self.mobile_identity, MobileIdentity::Imsi(_)) {
+            return Err(Error::InvalidValue {
+                context: "Feature Notification",
+                reason: "mobile identity must be IMSI",
+            });
+        }
+        let mut body = Vec::new();
+        push_tlv(
+            &mut body,
+            IE_MOBILE_IDENTITY,
+            &self.mobile_identity.encode()?,
+        )?;
+        if let Some(tag) = self.tag {
+            push_fixed(&mut body, IE_TAG, &tag.encode());
+        }
+        if let Some(cells) = &self.cell_identifier_list {
+            push_tlv(&mut body, IE_CELL_IDENTIFIER_LIST, &cells.encode()?)?;
+        }
+        if let Some(sci) = self.slot_cycle_index {
+            push_fixed(&mut body, IE_SLOT_CYCLE_INDEX, &[sci.encode()?]);
+        }
+        if let Some(records) = &self.ms_information_records {
+            push_tlv(&mut body, IE_MS_INFORMATION_RECORDS, &records.encode()?)?;
+        }
+        if let Some(capabilities) = &self.is2000_mobile_capabilities {
+            push_tlv(
+                &mut body,
+                IE_IS2000_MOBILE_CAPABILITIES,
+                capabilities.encode()?,
+            )?;
+        }
+        if let Some(revision) = self.protocol_revision {
+            push_tlv(&mut body, IE_PROTOCOL_REVISION, &[revision])?;
+        }
+        encode_bsmap(FEATURE_NOTIFICATION, &body)
+    }
+
+    /// Decodes the message from the exact A1 BSMAP wire format.
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let body = parse_bsmap(FEATURE_NOTIFICATION, input)?;
+        let mut offset = 0;
+        let mut mobile_identity = None;
+        let mut tag = None;
+        let mut cell_identifier_list = None;
+        let mut slot_cycle_index = None;
+        let mut ms_information_records = None;
+        let mut is2000_mobile_capabilities = None;
+        let mut protocol_revision = None;
+        while offset < body.len() {
+            match body[offset] {
+                IE_TAG => {
+                    let payload = take_fixed(&body[offset..], 4)?;
+                    set_once(
+                        &mut tag,
+                        Tag::decode(payload)?,
+                        FEATURE_NOTIFICATION,
+                        IE_TAG,
+                    )?;
+                    offset += 5;
+                }
+                IE_SLOT_CYCLE_INDEX => {
+                    let payload = take_fixed(&body[offset..], 1)?;
+                    set_once(
+                        &mut slot_cycle_index,
+                        SlotCycleIndex::decode(payload[0])?,
+                        FEATURE_NOTIFICATION,
+                        IE_SLOT_CYCLE_INDEX,
+                    )?;
+                    offset += 2;
+                }
+                ie => {
+                    let (_, payload, consumed) = decode_tlv(&body[offset..])?;
+                    match ie {
+                        IE_MOBILE_IDENTITY => set_once(
+                            &mut mobile_identity,
+                            MobileIdentity::decode(payload)?,
+                            FEATURE_NOTIFICATION,
+                            IE_MOBILE_IDENTITY,
+                        )?,
+                        IE_CELL_IDENTIFIER_LIST => set_once(
+                            &mut cell_identifier_list,
+                            CellIdentifierList::decode(payload)?,
+                            FEATURE_NOTIFICATION,
+                            IE_CELL_IDENTIFIER_LIST,
+                        )?,
+                        IE_MS_INFORMATION_RECORDS => set_once(
+                            &mut ms_information_records,
+                            MsInformationRecords::decode(payload)?,
+                            FEATURE_NOTIFICATION,
+                            IE_MS_INFORMATION_RECORDS,
+                        )?,
+                        IE_IS2000_MOBILE_CAPABILITIES => set_once(
+                            &mut is2000_mobile_capabilities,
+                            Is2000MobileCapabilities::decode(payload)?,
+                            FEATURE_NOTIFICATION,
+                            IE_IS2000_MOBILE_CAPABILITIES,
+                        )?,
+                        IE_PROTOCOL_REVISION => {
+                            let [revision] = payload else {
+                                return Err(Error::InvalidLength {
+                                    expected: 1,
+                                    actual: payload.len(),
+                                });
+                            };
+                            set_once(
+                                &mut protocol_revision,
+                                *revision,
+                                FEATURE_NOTIFICATION,
+                                IE_PROTOCOL_REVISION,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                    offset += consumed;
+                }
+            }
+        }
+        Ok(Self {
+            mobile_identity: mobile_identity.ok_or(Error::MissingRequiredElement {
+                message_type: FEATURE_NOTIFICATION,
+                id: IE_MOBILE_IDENTITY,
+            })?,
+            tag,
+            cell_identifier_list,
+            slot_cycle_index,
+            ms_information_records,
+            is2000_mobile_capabilities,
+            protocol_revision,
+        })
+    }
+}
+
+/// BSMAP `Feature Notification Ack`, BS to MSC (A.S0014-D 3.2.4). It is sent
+/// when the mobile acknowledges a Feature Notification Message with a Tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureNotificationAckMessage {
+    pub mobile_identity: MobileIdentity,
+    pub tag: Tag,
+}
+
+impl FeatureNotificationAckMessage {
+    /// Encodes the message using the exact A1 BSMAP wire format.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        push_tlv(
+            &mut body,
+            IE_MOBILE_IDENTITY,
+            &self.mobile_identity.encode()?,
+        )?;
+        push_fixed(&mut body, IE_TAG, &self.tag.encode());
+        encode_bsmap(FEATURE_NOTIFICATION_ACK, &body)
+    }
+
+    /// Decodes the message from the exact A1 BSMAP wire format.
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let body = parse_bsmap(FEATURE_NOTIFICATION_ACK, input)?;
+        let mut offset = 0;
+        let mut mobile_identity = None;
+        let mut tag = None;
+        while offset < body.len() {
+            match body[offset] {
+                IE_TAG => {
+                    let payload = take_fixed(&body[offset..], 4)?;
+                    set_once(
+                        &mut tag,
+                        Tag::decode(payload)?,
+                        FEATURE_NOTIFICATION_ACK,
+                        IE_TAG,
+                    )?;
+                    offset += 5;
+                }
+                ie => {
+                    let (_, payload, consumed) = decode_tlv(&body[offset..])?;
+                    if ie == IE_MOBILE_IDENTITY {
+                        set_once(
+                            &mut mobile_identity,
+                            MobileIdentity::decode(payload)?,
+                            FEATURE_NOTIFICATION_ACK,
+                            IE_MOBILE_IDENTITY,
+                        )?;
+                    }
+                    offset += consumed;
+                }
+            }
+        }
+        Ok(Self {
+            mobile_identity: mobile_identity.ok_or(Error::MissingRequiredElement {
+                message_type: FEATURE_NOTIFICATION_ACK,
+                id: IE_MOBILE_IDENTITY,
+            })?,
+            tag: tag.ok_or(Error::MissingRequiredElement {
+                message_type: FEATURE_NOTIFICATION_ACK,
+                id: IE_TAG,
+            })?,
         })
     }
 }
@@ -8242,6 +8903,8 @@ pub fn a1_frame_message_type(frame: &[u8]) -> Result<crate::MessageType> {
                 HANDOFF_REQUIRED_REJECT => M::HandoffRequiredReject,
                 ADDS_PAGE => M::AddsPage,
                 ADDS_PAGE_ACK => M::AddsPageAck,
+                FEATURE_NOTIFICATION => M::FeatureNotification,
+                FEATURE_NOTIFICATION_ACK => M::FeatureNotificationAck,
                 ADDS_TRANSFER => M::AddsTransfer,
                 ADDS_TRANSFER_ACK => M::AddsTransferAck,
                 AUTHENTICATION_REQUEST => M::AuthenticationRequest,
@@ -8263,6 +8926,15 @@ pub fn a1_frame_message_type(frame: &[u8]) -> Result<crate::MessageType> {
                     M::AlertWithInformation
                 }
                 (DTAP_PROTOCOL_DISCRIMINATOR_CALL_PROCESSING, ADDS_DELIVER_DTAP) => M::AddsDeliver,
+                (DTAP_PROTOCOL_DISCRIMINATOR_CALL_PROCESSING, SERVICE_REDIRECTION) => {
+                    M::ServiceRedirection
+                }
+                (DTAP_PROTOCOL_DISCRIMINATOR_CALL_PROCESSING, FLASH_WITH_INFORMATION) => {
+                    M::FlashWithInformation
+                }
+                (DTAP_PROTOCOL_DISCRIMINATOR_CALL_PROCESSING, FLASH_WITH_INFORMATION_ACK) => {
+                    M::FlashWithInformationAck
+                }
                 (DTAP_PROTOCOL_DISCRIMINATOR_CALL_PROCESSING, ADDS_DELIVER_ACK_DTAP) => {
                     M::AddsDeliverAck
                 }

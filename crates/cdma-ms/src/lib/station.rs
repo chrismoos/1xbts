@@ -26,6 +26,10 @@ enum Command {
         service_option: u16,
         digits: String,
     },
+    SendFlash {
+        flash: crate::traffic::Flash,
+        done: mpsc::SyncSender<Result<(), String>>,
+    },
     SendDtmfBurst {
         burst: crate::traffic::DtmfBurst,
         done: SyncSender<Result<(), String>>,
@@ -121,6 +125,16 @@ impl MobileStation {
             service_option,
             digits,
         });
+    }
+
+    pub fn send_flash(&self, flash: crate::traffic::Flash) -> Result<(), String> {
+        let (done, reply) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(Command::SendFlash { flash, done })
+            .map_err(|_| "station is not running".to_string())?;
+        reply
+            .recv_timeout(QUERY_TIMEOUT)
+            .map_err(|_| "station did not answer".to_string())?
     }
 
     pub fn send_dtmf_burst(&self, burst: crate::traffic::DtmfBurst) -> Result<(), String> {
@@ -324,6 +338,9 @@ fn driver_loop(
                     service_option,
                     digits,
                 }) => engine.originate(service_option, digits),
+                Ok(Command::SendFlash { flash, done }) => {
+                    let _ = done.send(engine.send_flash(flash));
+                }
                 Ok(Command::SendDtmfBurst { burst, done }) => {
                     let _ = done.send(engine.send_dtmf_burst(burst));
                 }

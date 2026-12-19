@@ -329,7 +329,82 @@ pub fn event_line(ev: &MsEvent) -> String {
         MsEvent::SmsReceived {
             originating_number,
             text,
+            ..
         } => format!("SMS from {originating_number}: {text:?}"),
+        MsEvent::MessageWaiting { count } => format!("{count} voice messages waiting"),
+        MsEvent::FeatureAlert {
+            signal_type,
+            signal,
+        } => format!("feature alert signal_type={signal_type} signal={signal}"),
+        MsEvent::PagingChannelAssigned {
+            band_class,
+            channel,
+            pilot_pns,
+            respond,
+        } => format!(
+            "assigned to the paging channel on {} pilots {:?}{}",
+            match (band_class, channel) {
+                (Some(band), Some(channel)) => format!("band class {band} channel {channel}"),
+                _ => "this carrier".to_string(),
+            },
+            pilot_pns,
+            if *respond {
+                ", repeating the access"
+            } else {
+                ""
+            }
+        ),
+        MsEvent::ServiceRedirected {
+            redirection,
+            global,
+        } => format!(
+            "{} to band class {} channels {:?}{}",
+            if *global {
+                "globally redirected"
+            } else {
+                "redirected"
+            },
+            redirection.band_class,
+            redirection.channels,
+            if redirection.return_if_fail {
+                ", returns if it fails"
+            } else {
+                ""
+            }
+        ),
+        MsEvent::QuickPagingIndicators {
+            page_indicated,
+            r1_level,
+            r2_level,
+        } => format!(
+            "quick paging indicators {} (r1 {r1_level:.2}, r2 {r2_level:.2})",
+            if *page_indicated {
+                "on, page follows"
+            } else {
+                "off"
+            }
+        ),
+        MsEvent::BroadcastReceived {
+            priority,
+            message_id,
+            zone_id,
+            service_category,
+            language,
+            text,
+            cmas,
+        } => {
+            let mut line = format!(
+                "{} (0x{service_category:04X}) msg_id={message_id} zone={zone_id} priority={} language={}",
+                broadcast::service_category_name(*service_category),
+                broadcast::priority_name(*priority),
+                broadcast::language_name(*language),
+            );
+            if let Some(cmas) = cmas {
+                line.push_str(&broadcast::cmas_fields(cmas));
+            }
+            line.push_str(&format!(": {text:?}"));
+            line
+        }
         MsEvent::ChannelAssignment {
             walsh_code,
             frame_offset,
@@ -374,13 +449,15 @@ pub fn event_line(ev: &MsEvent) -> String {
             format!("service connected (SO {service_option})")
         }
         MsEvent::CallRinging {
-            caller_number,
+            caller,
             service_option,
         } => format!(
             "incoming call from {} (SO {service_option})",
-            caller_number.as_deref().unwrap_or("unknown caller")
+            caller.label()
         ),
         MsEvent::CallAnswered => "call answered".to_string(),
+        MsEvent::FlashReceived { records } => format!("flash received ({records})"),
+        MsEvent::BurstDtmfReceived { digits } => format!("burst DTMF received {digits}"),
         MsEvent::StatusRequested { record_types } => {
             let types: Vec<String> = record_types.iter().map(|t| format!("0x{t:02x}")).collect();
             format!("status request for records {}", types.join(", "))
@@ -657,6 +734,132 @@ pub mod show {
     }
 }
 
+mod broadcast {
+    use cdma_common::cmas::{self, CmasMessage};
+    use cdma_common::sms_broadcast::{language, priority, service_category};
+
+    pub fn service_category_name(category: u16) -> String {
+        match category {
+            service_category::CMAS_PRESIDENTIAL => "CMAS Presidential-Level Alert".into(),
+            service_category::CMAS_EXTREME => "CMAS Extreme Threat to Life and Property".into(),
+            service_category::CMAS_SEVERE => "CMAS Severe Threat to Life and Property".into(),
+            service_category::CMAS_AMBER => "CMAS AMBER (Child Abduction Emergency)".into(),
+            service_category::CMAS_TEST => "CMAS Test Message".into(),
+            service_category::EMERGENCY_BROADCASTS => "Emergency Broadcast".into(),
+            service_category::ADMINISTRATIVE => "Administrative".into(),
+            service_category::MAINTENANCE => "Maintenance".into(),
+            service_category::LOCAL_WEATHER => "Local Weather".into(),
+            service_category::AREA_TRAFFIC_REPORTS => "Area Traffic Reports".into(),
+            _ => "Broadcast".into(),
+        }
+    }
+
+    pub fn priority_name(value: u8) -> String {
+        match value {
+            priority::NORMAL => "normal".into(),
+            priority::INTERACTIVE => "interactive".into(),
+            priority::URGENT => "urgent".into(),
+            priority::EMERGENCY => "emergency".into(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn language_name(value: u8) -> String {
+        match value {
+            language::UNKNOWN => "unknown".into(),
+            language::ENGLISH => "English".into(),
+            language::FRENCH => "French".into(),
+            language::SPANISH => "Spanish".into(),
+            language::JAPANESE => "Japanese".into(),
+            language::KOREAN => "Korean".into(),
+            language::CHINESE => "Chinese".into(),
+            language::HEBREW => "Hebrew".into(),
+            other => other.to_string(),
+        }
+    }
+
+    fn named(value: u8, names: &[(u8, &str)]) -> String {
+        names
+            .iter()
+            .find(|(code, _)| *code == value)
+            .map_or_else(|| format!("0x{value:02X}"), |(_, name)| (*name).to_string())
+    }
+
+    pub fn cmas_fields(message: &CmasMessage) -> String {
+        let mut fields = String::new();
+        if let Some(record) = &message.identifier {
+            let e = record.expires;
+            fields.push_str(&format!(
+                " | CMAS id={} alert_handling=0x{:02X} expires=20{:02}-{:02}-{:02} {:02}:{:02}:{:02}Z cmae_language={} char_set={}",
+                record.identifier,
+                record.alert_handling,
+                e.year,
+                e.month,
+                e.day,
+                e.hours,
+                e.minutes,
+                e.seconds,
+                language_name(record.language),
+                record.char_set,
+            ));
+        }
+        if let Some(record) = &message.category {
+            use cmas::{category, certainty, response_type, severity, urgency};
+            fields.push_str(&format!(
+                " category={} response={} severity={} urgency={} certainty={}",
+                named(
+                    record.category,
+                    &[
+                        (category::GEO, "Geophysical"),
+                        (category::MET, "Meteorological"),
+                        (category::SAFETY, "Safety"),
+                        (category::SECURITY, "Security"),
+                        (category::RESCUE, "Rescue"),
+                        (category::FIRE, "Fire"),
+                        (category::HEALTH, "Health"),
+                        (category::ENV, "Environmental"),
+                        (category::TRANSPORT, "Transportation"),
+                        (category::INFRA, "Infrastructure"),
+                        (category::CBRNE, "CBRNE"),
+                        (category::OTHER, "Other"),
+                    ],
+                ),
+                named(
+                    record.response_type,
+                    &[
+                        (response_type::SHELTER, "Shelter"),
+                        (response_type::EVACUATE, "Evacuate"),
+                        (response_type::PREPARE, "Prepare"),
+                        (response_type::EXECUTE, "Execute"),
+                        (response_type::MONITOR, "Monitor"),
+                        (response_type::ASSESS, "Assess"),
+                        (response_type::NONE, "None"),
+                    ],
+                ),
+                named(
+                    record.severity,
+                    &[(severity::EXTREME, "Extreme"), (severity::SEVERE, "Severe")],
+                ),
+                named(
+                    record.urgency,
+                    &[
+                        (urgency::IMMEDIATE, "Immediate"),
+                        (urgency::EXPECTED, "Expected")
+                    ],
+                ),
+                named(
+                    record.certainty,
+                    &[
+                        (certainty::OBSERVED, "Observed"),
+                        (certainty::LIKELY, "Likely")
+                    ],
+                ),
+            ));
+        }
+        fields
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,5 +962,49 @@ mod tests {
         assert_eq!(parse_voice_codec("evrc-wb"), Some(70));
         assert_eq!(parse_voice_codec("qcelp-13k"), Some(32768));
         assert_eq!(parse_voice_codec("bogus"), None);
+    }
+
+    #[test]
+    fn cmas_broadcast_line_shows_every_field() {
+        use cdma_common::cmas::{CmaeCategory, CmaeExpires, CmaeIdentifier, CmasMessage};
+        let line = event_line(&MsEvent::BroadcastReceived {
+            priority: 3,
+            message_id: 26,
+            zone_id: 0,
+            service_category: 0x1004,
+            language: 1,
+            text: "TEST DISREGARD".into(),
+            cmas: Some(CmasMessage {
+                text: "TEST DISREGARD".into(),
+                category: Some(CmaeCategory {
+                    category: 0x0B,
+                    response_type: 0x06,
+                    severity: 0x1,
+                    urgency: 0x1,
+                    certainty: 0x1,
+                }),
+                identifier: Some(CmaeIdentifier {
+                    identifier: 13276,
+                    alert_handling: 0x04,
+                    expires: CmaeExpires {
+                        year: 26,
+                        month: 12,
+                        day: 8,
+                        hours: 22,
+                        minutes: 38,
+                        seconds: 0,
+                    },
+                    language: 1,
+                    char_set: 2,
+                }),
+            }),
+        });
+        assert_eq!(
+            line,
+            "CMAS Test Message (0x1004) msg_id=26 zone=0 priority=emergency language=English \
+             | CMAS id=13276 alert_handling=0x04 expires=2026-12-08 22:38:00Z \
+             cmae_language=English char_set=2 category=Other response=None severity=Severe \
+             urgency=Expected certainty=Likely: \"TEST DISREGARD\""
+        );
     }
 }

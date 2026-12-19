@@ -107,9 +107,83 @@ impl RingbackTonePlayer {
     }
 }
 
+/// A single-frequency tone with an on/off cadence, encoded frame by frame.
+/// With `freq_hz` unset the player produces encoded silence.
+pub struct CadenceTonePlayer {
+    freq_hz: Option<f32>,
+    amplitude: f32,
+    on_frames: u32,
+    off_frames: u32,
+    cycles: Option<u32>,
+    frame_index: u64,
+    phase: f32,
+    encoder: VoiceEncoder,
+}
+
+impl CadenceTonePlayer {
+    /// `cycles` of `on_frames` tone then `off_frames` silence, or forever when
+    /// `cycles` is `None`.
+    pub fn new(
+        codec: VoiceCodec,
+        freq_hz: Option<f32>,
+        amplitude: f32,
+        on_frames: u32,
+        off_frames: u32,
+        cycles: Option<u32>,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            freq_hz,
+            amplitude,
+            on_frames,
+            off_frames,
+            cycles,
+            frame_index: 0,
+            phase: 0.0,
+            encoder: VoiceEncoder::new(codec)?,
+        })
+    }
+
+    /// The next 20 ms frame, or `None` once every cycle has played.
+    pub fn next_frame(&mut self) -> Option<VoiceFrame> {
+        let cycle_frames = u64::from(self.on_frames + self.off_frames).max(1);
+        if let Some(cycles) = self.cycles
+            && self.frame_index >= cycle_frames * u64::from(cycles)
+        {
+            return None;
+        }
+        let mut pcm = [0i16; SAMPLES_PER_FRAME];
+        if let Some(freq_hz) = self.freq_hz
+            && self.frame_index % cycle_frames < u64::from(self.on_frames)
+        {
+            let step = 2.0 * PI * freq_hz / SAMPLE_RATE_HZ;
+            for sample in &mut pcm {
+                *sample = (self.phase.sin() * self.amplitude)
+                    .round()
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                self.phase = (self.phase + step) % (2.0 * PI);
+            }
+        }
+        self.frame_index += 1;
+        Some(encode_pcm_frame(&mut self.encoder, &pcm))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cadence_player_stops_after_its_cycles() {
+        let mut burst =
+            CadenceTonePlayer::new(VoiceCodec::EvrcA, Some(440.0), 7000.0, 15, 0, Some(1)).unwrap();
+        let frames: Vec<VoiceFrame> = std::iter::from_fn(|| burst.next_frame()).collect();
+        assert_eq!(frames.len(), 15);
+        let mut silence =
+            CadenceTonePlayer::new(VoiceCodec::Qcelp13k, None, 0.0, 0, 1, None).unwrap();
+        for _ in 0..100 {
+            assert!(silence.next_frame().is_some());
+        }
+    }
 
     #[test]
     fn na_ringback_starts_tone_on() {

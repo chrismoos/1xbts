@@ -26,6 +26,7 @@ use cdma_ios::{
     AuthenticationResponseParameter,
     BaseStationChallengeMessage,
     BaseStationChallengeResponseMessage,
+    BroadcastAddress,
     BsServiceRequestMessage,
     BsServiceResponseMessage,
     CallingPartyAsciiNumber,
@@ -1519,6 +1520,7 @@ fn adds_page_roundtrip_with_tag() {
         mobile_identity: MobileIdentity::Imsi("31026200000001".to_string()),
         adds_user_part: sms_user_part(),
         tag: Some(Tag(0xDEADBEEF)),
+        cell_identifier_list: None,
         slot_cycle_index: Some(SlotCycleIndex(2)),
     };
     let encoded = msg.encode().unwrap();
@@ -1536,10 +1538,61 @@ fn adds_page_roundtrip_minimal() {
         mobile_identity: MobileIdentity::Imsi("31026200000001".to_string()),
         adds_user_part: sms_user_part(),
         tag: None,
+        cell_identifier_list: None,
         slot_cycle_index: None,
     };
     let encoded = msg.encode().unwrap();
     assert_eq!(AddsPageMessage::decode(&encoded).unwrap(), msg);
+}
+
+fn broadcast_address() -> BroadcastAddress {
+    BroadcastAddress {
+        priority: 3,
+        message_id: 5,
+        zone_id: 0,
+        service: 0x1001,
+        language: 1,
+    }
+}
+
+#[test]
+fn broadcast_address_identity_value_octets() {
+    let identity = MobileIdentity::BroadcastAddress(broadcast_address());
+    let encoded = identity.encode().unwrap();
+    assert_eq!(encoded, vec![0x02, 0xC5, 0x00, 0x10, 0x01, 0x01]);
+    assert_eq!(MobileIdentity::decode(&encoded).unwrap(), identity);
+    assert_eq!(
+        broadcast_address().bc_addr().unwrap(),
+        [0xC5, 0x00, 0x10, 0x01, 0x01]
+    );
+}
+
+#[test]
+fn adds_page_with_broadcast_address_and_cell_list_roundtrip() {
+    let msg = AddsPageMessage {
+        mobile_identity: MobileIdentity::BroadcastAddress(broadcast_address()),
+        adds_user_part: sms_user_part(),
+        tag: Some(Tag(7)),
+        cell_identifier_list: Some(CellIdentifierList::Cells(vec![
+            CellId { cell: 1, sector: 1 },
+            CellId { cell: 2, sector: 3 },
+        ])),
+        slot_cycle_index: None,
+    };
+    let encoded = msg.encode().unwrap();
+    assert_eq!(AddsPageMessage::decode(&encoded).unwrap(), msg);
+}
+
+#[test]
+fn adds_page_ack_with_broadcast_address_roundtrip() {
+    let msg = AddsPageAckMessage {
+        mobile_identity: MobileIdentity::BroadcastAddress(broadcast_address()),
+        tag: Some(Tag(7)),
+        mobile_identity_esn: None,
+        cause: None,
+    };
+    let encoded = msg.encode().unwrap();
+    assert_eq!(AddsPageAckMessage::decode(&encoded).unwrap(), msg);
 }
 
 #[test]
@@ -2022,4 +2075,81 @@ fn paging_request_retains_imsi_and_additional_meid() {
     assert_eq!(PagingRequestMessage::decode(&bytes).unwrap(), message);
     message.mobile_identity_meid = Some(MobileIdentity::Esn(0x1234_5678));
     assert!(message.encode().is_err());
+}
+
+#[test]
+fn feature_notification_roundtrip() {
+    let msg = cdma_ios::FeatureNotificationMessage {
+        mobile_identity: MobileIdentity::Imsi("310262000000001".to_string()),
+        tag: Some(Tag(0x0102_0304)),
+        cell_identifier_list: None,
+        slot_cycle_index: Some(SlotCycleIndex(2)),
+        ms_information_records: Some(cdma_ios::MsInformationRecords {
+            records: vec![cdma_ios::MsInformationRecord {
+                record_type: 0x08,
+                content: vec![3],
+            }],
+        }),
+        is2000_mobile_capabilities: None,
+        protocol_revision: Some(7),
+    };
+    let encoded = msg.encode().unwrap();
+    assert_eq!(encoded[0], 0x00);
+    assert_eq!(encoded[2], 0x60);
+    assert_eq!(
+        cdma_ios::FeatureNotificationMessage::decode(&encoded).unwrap(),
+        msg
+    );
+    assert_eq!(
+        cdma_ios::EncodedA1Message::from_message(&cdma_ios::Message::new(
+            cdma_ios::MessageType::FeatureNotification,
+            encoded
+        ))
+        .message_type(),
+        cdma_ios::MessageType::FeatureNotification
+    );
+}
+
+#[test]
+fn feature_notification_ack_roundtrip() {
+    let msg = cdma_ios::FeatureNotificationAckMessage {
+        mobile_identity: MobileIdentity::Imsi("310262000000001".to_string()),
+        tag: Tag(7),
+    };
+    let encoded = msg.encode().unwrap();
+    assert_eq!(encoded[2], 0x61);
+    assert_eq!(
+        cdma_ios::FeatureNotificationAckMessage::decode(&encoded).unwrap(),
+        msg
+    );
+}
+
+#[test]
+fn service_redirection_roundtrip() {
+    let msg = cdma_ios::ServiceRedirectionMessage {
+        redirection_record: cdma_ios::Is2000RedirectionRecord {
+            record_type: 2,
+            record: vec![0x08, 0x00, 0x00, 0xff, 0xff, 0x01, 0x06, 0x40],
+        },
+        info: cdma_ios::ServiceRedirectionInfo {
+            return_if_fail: true,
+            ..Default::default()
+        },
+        mobile_identity: MobileIdentity::Imsi("310262000000001".to_string()),
+        mobile_identity_esn: Some(MobileIdentity::Esn(0x8000_0001)),
+        protocol_revision: Some(6),
+    };
+    let encoded = msg.encode().unwrap();
+    assert_eq!(encoded[0], 0x01);
+    assert_eq!(encoded[5], 0x70);
+    assert_eq!(&encoded[6..10], &[0x67, 10, 2, 8]);
+    assert_eq!(&encoded[18..23], &[0x69, 3, 0x01, 0, 0]);
+    assert_eq!(
+        cdma_ios::ServiceRedirectionMessage::decode(&encoded).unwrap(),
+        msg
+    );
+    assert_eq!(
+        cdma_ios::a1_frame_message_type(&encoded).unwrap(),
+        cdma_ios::MessageType::ServiceRedirection
+    );
 }

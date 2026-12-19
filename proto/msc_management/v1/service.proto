@@ -3,6 +3,7 @@ package msc_management.v1;
 
 import "base_station/v1/service.proto";
 import "bsc/v1/service.proto";
+import "smsc/v1/service.proto";
 import "events/v1/msc.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
@@ -11,10 +12,23 @@ import "google/protobuf/timestamp.proto";
 message CallList {
   // MSC call/session IDs currently tracked by call control.
   repeated string call_ids = 1;
+  repeated CallInfo calls = 2;
+}
+
+// One active call and its supplementary service state.
+message CallInfo {
+  string call_id = 1;
+  optional string subscriber_id = 2;
+  events.v1.SupplementaryCallState state = 3;
+  // Far end the mobile is connected to, by number when known.
+  optional string selected_party = 4;
+  optional string held_party = 5;
+  optional string waiting_party = 6;
 }
 
 // Closed mode requires an Active or Suspended subscriber for either destination.
 message SendSmsRequest {
+  smsc.v1.BearerOptions options = 9;
   string originating_number = 1;
   string text = 2;
   optional uint64 timeout_ms = 3;
@@ -109,6 +123,79 @@ message ReleaseCallRequest {
   uint64 call_id = 1;
 }
 
+message SetMessageWaitingRequest {
+  string subscriber_id = 1;
+  // Waiting voice messages. Zero clears the indication. Counts above 255 are
+  // stored as 255.
+  uint32 count = 2;
+}
+
+message SetMessageWaitingResponse {
+  // False when message waiting or voicemail is disabled for the subscriber,
+  // so the count was stored without a notification.
+  bool notified = 1;
+}
+
+// Limits a broadcast to listed cells of one base station. Without cell_ids
+// every cell of the base station is used.
+message BroadcastCellTarget {
+  string base_station_id = 1;
+  // Cell Identifier discriminator '0000 0010' values (A.S0014-D §4.2.17):
+  // the 12-bit cell shifted left four bits, plus the sector.
+  repeated uint32 cell_ids = 2;
+}
+
+message BroadcastRepeat {
+  uint32 count = 1;
+  uint32 interval_secs = 2;
+}
+
+message SendBroadcastRequest {
+  events.v1.BroadcastServiceCategory service_category = 1;
+  events.v1.SmsLanguage language = 2;
+  events.v1.SmsPriorityLevel priority = 3;
+  string text = 4;
+  // Empty sends to every cell of every attached base station.
+  repeated BroadcastCellTarget cells = 5;
+  // When absent, the repetition configured for the service category is used.
+  optional BroadcastRepeat repeat = 6;
+  optional string call_back_number = 7;
+}
+
+// A CMAS alert. The broadcast uses Emergency priority and the alert class as
+// its service category.
+message SendCmasAlertRequest {
+  // One of the CMAS alert classes.
+  events.v1.BroadcastServiceCategory alert_class = 1;
+  events.v1.CmasCategory category = 2;
+  events.v1.CmasResponseType response_type = 3;
+  events.v1.CmasSeverity severity = 4;
+  events.v1.CmasUrgency urgency = 5;
+  events.v1.CmasCertainty certainty = 6;
+  events.v1.SmsLanguage language = 7;
+  // At most 90 characters.
+  string text = 8;
+  // Minutes until the alert expires. Defaults to 60.
+  optional uint32 expires_minutes = 9;
+  // Empty sends to every cell of every attached base station.
+  repeated BroadcastCellTarget cells = 10;
+  // When absent, the repetition configured for the alert class is used.
+  optional BroadcastRepeat repeat = 11;
+}
+
+message SendBroadcastResponse {
+  string broadcast_id = 1;
+  uint32 message_id = 2;
+}
+
+message CancelBroadcastRequest {
+  string broadcast_id = 1;
+}
+
+message BroadcastList {
+  repeated events.v1.BroadcastSummary broadcasts = 1;
+}
+
 service MscManagementService {
   // Pages the handset and applies the configured OTASP writes and subscriber overrides.
   rpc InitiateOtasp(InitiateOtaspRequest) returns (InitiateOtaspResponse);
@@ -125,6 +212,10 @@ service MscManagementService {
   // A call still being paged is abandoned. Fails with NOT_FOUND for an
   // unknown call ID.
   rpc ReleaseCall(ReleaseCallRequest) returns (google.protobuf.Empty);
+  // Stores a subscriber's voice message count and sends the message waiting
+  // indication to the handset. The handset is notified on its next
+  // registration or call end when it cannot be reached now.
+  rpc SetMessageWaiting(SetMessageWaitingRequest) returns (SetMessageWaitingResponse);
   // Streams live OTASP events for real-time dashboards. Persisted
   // session history is served separately by the HLR service.
   rpc StreamOtaspEvents(google.protobuf.Empty) returns (stream events.v1.MscNetworkEvent);
@@ -135,4 +226,18 @@ service MscManagementService {
   // MSC keeps the most recent decisions in memory only, so a restart clears
   // them.
   rpc ListAdmissionEvents(ListAdmissionEventsRequest) returns (AdmissionEventList);
+  // Sends an SMS broadcast to every idle handset in the selected cells and
+  // repeats it as requested. Fails with FAILED_PRECONDITION when broadcast is
+  // disabled, the text does not fit one Data Burst, or the repetition
+  // interval is shorter than the handset discard window.
+  rpc SendBroadcast(SendBroadcastRequest) returns (SendBroadcastResponse);
+  // Stops the remaining repetitions of a broadcast.
+  rpc CancelBroadcast(CancelBroadcastRequest) returns (google.protobuf.Empty);
+  // Sends a CMAS alert to every idle handset in the selected cells. Every
+  // repetition keeps the same CMAE_identifier. Fails with FAILED_PRECONDITION
+  // when broadcast is disabled, the alert class is not a CMAS class or the
+  // text is longer than 90 characters.
+  rpc SendCmasAlert(SendCmasAlertRequest) returns (SendBroadcastResponse);
+  // Lists broadcasts since the MSC started.
+  rpc ListBroadcasts(google.protobuf.Empty) returns (BroadcastList);
 }

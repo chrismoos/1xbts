@@ -25,6 +25,61 @@ impl Default for ReverseTrafficConfig {
     }
 }
 
+pub fn encode_multipart_sms_submit(
+    destination: &str,
+    text: &str,
+    message_id: u16,
+) -> Result<Vec<Vec<u8>>, cdma_common::sms::SmsCodecError> {
+    use cdma_common::sms::{
+        BearerData, MessageType, PointToPoint, SmsAddress, TELESERVICE_WEMT, TELESERVICE_WMT,
+        TransportMessage,
+        segment::{ConcatMethod, SegmentPolicy, segment_text},
+        text::{encode_text_with_header, fits},
+    };
+    let encoding = if fits(cdma_common::sms::MsgEncoding::Ascii7, text) {
+        cdma_common::sms::MsgEncoding::Ascii7
+    } else {
+        cdma_common::sms::MsgEncoding::Unicode
+    };
+    let parts = segment_text(
+        text,
+        encoding,
+        ConcatMethod::Header,
+        &SegmentPolicy::default(),
+        message_id,
+    )?;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            let header_ind = part.header.is_some();
+            let bearer = BearerData {
+                message_type: Some(MessageType::Submit),
+                message_id: message_id.wrapping_add(index as u16),
+                header_ind,
+                user_data: Some(encode_text_with_header(
+                    encoding,
+                    &part.text,
+                    part.header.as_ref(),
+                )?),
+                ..Default::default()
+            };
+            TransportMessage::PointToPoint(PointToPoint {
+                teleservice_id: if header_ind {
+                    TELESERVICE_WEMT
+                } else {
+                    TELESERVICE_WMT
+                },
+                destination: Some(SmsAddress::new(destination)?),
+                bearer_data: Some(bearer.encode()?),
+                bearer_reply_seq: Some(index as u8),
+                ..Default::default()
+            })
+            .encode()
+        })
+        .collect()
+}
+
 /// Build a reverse dedicated Data Burst PDU carrying `fields` (the CHARi octets
 /// of a C.S0015 SMS), returning the r-dsch PDU bits:
 /// `MSG_TYPE(8) | ACK_SEQ(3) | MSG_SEQ(3) | ACK_REQ(1) | ENCRYPTION(2) | body`.
@@ -153,7 +208,7 @@ mod tests {
 
     #[test]
     fn reverse_sms_data_burst_frames_reassemble() {
-        let sms = encode_mo_sms_submit("5559876", "Hi", 42);
+        let sms = encode_mo_sms_submit("5559876", "Hi", 42).unwrap();
         let frames = reverse_sms_data_burst_info_frames(&sms, 1, 0);
         assert!(frames.len() >= 2, "SMS should span multiple frames");
 
@@ -188,7 +243,7 @@ mod tests {
         // before the data frames arrive.
         let preamble = 30usize;
 
-        let sms = encode_mo_sms_submit("5559876", "Hi", 42);
+        let sms = encode_mo_sms_submit("5559876", "Hi", 42).unwrap();
         let frames = reverse_sms_data_burst_info_frames(&sms, 1, 0);
 
         let cfg = ReverseTrafficConfig { esn, oversample };
@@ -244,5 +299,32 @@ mod tests {
             Some("Hi"),
             "BTS reverse RC3 chain should decode the MO SMS Data Burst"
         );
+    }
+}
+
+#[cfg(test)]
+mod multipart_sms_tests {
+    use super::*;
+    #[test]
+    fn unicode_submit_parts_reassemble_without_losing_surrogate_pairs() {
+        let text = "Zażółć 你好 😀 ".repeat(30);
+        let messages = encode_multipart_sms_submit("5912", &text, 42).unwrap();
+        assert!(messages.len() > 1);
+        let mut received = String::new();
+        for (index, bytes) in messages.iter().enumerate() {
+            let decoded = cdma_common::sms::decode_mo_sms(bytes).unwrap();
+            assert_eq!(decoded.destination_number, "5912");
+            assert_eq!(
+                decoded.msg_encoding,
+                Some(cdma_common::sms::MsgEncoding::Unicode)
+            );
+            let concat = decoded.header.unwrap().concat().unwrap().unwrap();
+            assert_eq!(
+                (usize::from(concat.sequence), usize::from(concat.total)),
+                (index + 1, messages.len())
+            );
+            received.push_str(&decoded.text);
+        }
+        assert_eq!(received, text);
     }
 }

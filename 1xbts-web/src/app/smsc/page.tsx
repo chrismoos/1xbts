@@ -9,6 +9,10 @@ import { teleserviceKind, teleserviceName } from "@/lib/teleservice";
 import { apiFetch } from "@/lib/api-client";
 import { ErrorNotice, ResultNotice, type ActionResult } from "@/components/error-notice";
 
+import { SmsComposeOptions, SmsEncodingPreview, useSmsPreview, type SmsOptions } from "@/components/mobile/sms-compose-options";
+import { smsEncodingName } from "@/lib/sms-encoding";
+import type { BearerOptions } from "@/lib/proto/smsc/v1/service";
+
 // ─── Types ──────────────────────────────────────────────────────
 
 interface SmsSubmission {
@@ -26,6 +30,14 @@ interface SmsSubmission {
   updatedAt?: string;
   teleserviceId?: number;
   rawUserDataHex?: string;
+  mtEncoding?: number;
+  moEncoding?: number;
+  mtSegmentsTotal?: number;
+  mtSegmentsDone?: number;
+  options?: BearerOptions;
+  ackOfSmsId?: string;
+  degraded?: boolean;
+  mtMessageType?: number;
 }
 
 // ─── Helpers ────────────────────────────────────────────────────
@@ -47,8 +59,17 @@ function SubmissionDetail({ sms }: { sms: SmsSubmission }) {
   return (
     <div className="flex flex-col gap-3">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1">
-        <KV label="sms_id" value={sms.smsId} />
-        <KV label="Teleservice" value={`${teleserviceName(sms.teleserviceId)} (${teleHex})`} />
+        <KV label="Message ID" value={sms.smsId} />
+        <KV label="Encoding" value={smsEncodingName(sms.mtEncoding ?? sms.moEncoding)} />
+        {sms.mtSegmentsTotal != null && <KV label="Parts delivered" value={`${sms.mtSegmentsDone ?? 0} of ${sms.mtSegmentsTotal}`} />}
+        {sms.ackOfSmsId && <KV label="Acknowledges message" value={sms.ackOfSmsId} />}
+        {sms.options?.priority != null && <KV label="Priority" value={["Normal", "Interactive", "Urgent", "Emergency"][sms.options.priority]} />}
+        {sms.options?.callbackNumber && <KV label="Callback number" value={sms.options.callbackNumber} />}
+        {sms.options?.userAckRequested && <KV label="User acknowledgment" value="Requested" />}
+        {sms.options?.readAckRequested && <KV label="Read acknowledgment" value="Requested" />}
+        {sms.options?.deliveryAckRequested && <KV label="Delivery report" value="Requested" />}
+
+        <KV label="Teleservice" value={`${({ 4: "Delivery ack", 5: "User ack", 6: "Read ack" } as Record<number, string>)[sms.mtMessageType ?? 1] ?? teleserviceName(sms.teleserviceId)} (${teleHex})`} />
         {sms.originatingSubscriberId && (
           <KV label="From subscriber" value={sms.originatingSubscriberId} />
         )}
@@ -85,6 +106,8 @@ function SendSmsForm({ onSent }: { onSent: () => void }) {
   const [to, setTo] = useState("");
   const [from, setFrom] = useState("");
   const [text, setText] = useState("");
+  const [options, setOptions] = useState<SmsOptions>({});
+  const preview = useSmsPreview(text, from, options);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<ActionResult | null>(null);
 
@@ -109,6 +132,7 @@ function SendSmsForm({ onSent }: { onSent: () => void }) {
             destinationNumber: imsiMatch ? undefined : destination,
             originatingNumber: from || undefined,
             text,
+            options,
           }),
         },
         "send the message",
@@ -126,31 +150,34 @@ function SendSmsForm({ onSent }: { onSent: () => void }) {
   return (
     <Card title="Send SMS">
       <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-        <div className="flex gap-3">
-          <div className="flex-1">
-            <label className="text-xs text-muted block mb-1">To (phone or IMSI:&lt;digits&gt;)</label>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="min-w-0">
+            <label htmlFor="sms-to" className="text-xs text-muted block mb-1">To (phone or IMSI:&lt;digits&gt;)</label>
             <input
               type="text"
               value={to}
               onChange={(e) => setTo(e.target.value)}
               className="w-full glass-input font-mono"
+              id="sms-to"
               placeholder="5551234 or IMSI:999999999912345"
             />
           </div>
           <div className="flex-1">
-            <label className="text-xs text-muted block mb-1">From (optional)</label>
+            <label htmlFor="sms-from" className="text-xs text-muted block mb-1">From (optional)</label>
             <input
               type="text"
               value={from}
               onChange={(e) => setFrom(e.target.value)}
               className="w-full glass-input font-mono"
+              id="sms-from"
               placeholder="originating number"
             />
           </div>
         </div>
         <div>
-          <label className="text-xs text-muted block mb-1">Message</label>
+          <label htmlFor="sms-text" className="text-xs text-muted block mb-1">Message</label>
           <textarea
+            id="sms-text"
             value={text}
             onChange={(e) => setText(e.target.value)}
             rows={2}
@@ -158,10 +185,12 @@ function SendSmsForm({ onSent }: { onSent: () => void }) {
             placeholder="Message text..."
           />
         </div>
+        <SmsEncodingPreview text={text} state={preview} />
+        <SmsComposeOptions value={options} onChange={setOptions} />
         <div className="flex items-center gap-3">
           <button
             type="submit"
-            disabled={sending || !to || !text}
+            disabled={sending || !to || !text || preview.pending || preview.error != null}
             className="bg-accent-green-bg text-accent-green border border-accent-green/20 hover:bg-accent-green/15 disabled:bg-surface-raised disabled:text-muted text-sm px-4 py-1.5 rounded transition-colors"
           >
             {sending ? "Sending..." : "Send"}
@@ -254,6 +283,8 @@ function SmsHistoryTable() {
                 <th>To</th>
                 <th>Type</th>
                 <th>Body</th>
+                <th>Encoding</th>
+                <th>Parts</th>
                 <th>State</th>
               </tr>
             </thead>
@@ -284,7 +315,7 @@ function SmsHistoryTable() {
                             ? "bg-badge-blue-bg text-badge-blue-text"
                             : "bg-surface-raised text-muted"
                         }`}>
-                          {teleserviceName(sms.teleserviceId)}
+                          {({ 4: "Delivery ack", 5: "User ack", 6: "Read ack" } as Record<number, string>)[sms.mtMessageType ?? 1] ?? teleserviceName(sms.teleserviceId)}
                         </span>
                       </td>
                       <td className={`max-w-[20rem] truncate ${
@@ -292,6 +323,8 @@ function SmsHistoryTable() {
                       }`}>
                         {bodyPreview}
                       </td>
+                      <td className="whitespace-nowrap text-muted">{smsEncodingName(sms.mtEncoding ?? sms.moEncoding)}{sms.degraded ? " (replaced)" : ""}</td>
+                      <td className="text-muted tabular-nums">{sms.mtSegmentsTotal != null ? `${sms.mtSegmentsDone ?? 0}/${sms.mtSegmentsTotal}` : "—"}</td>
                       <td>
                         <span className={`text-xs px-2 py-0.5 rounded ${smsStateColor(sms.state)}`}>
                           {sms.state}
@@ -303,7 +336,7 @@ function SmsHistoryTable() {
                     </tr>
                     {isOpen && (
                       <tr className="bg-surface-raised/30">
-                        <td colSpan={6} className="px-3 py-3">
+                        <td colSpan={8} className="px-3 py-3">
                           <SubmissionDetail sms={sms} />
                         </td>
                       </tr>

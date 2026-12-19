@@ -29,7 +29,7 @@ use cdma_common::sch::Rc3FschProfile;
 
 use super::traffic_bearer::send_forward_fch_bits_with_bearer_client;
 use super::traffic_channel::PRIMARY_SERVICE_CON_REF;
-use super::{AccessCellId, Bsc, MsState, VOICE_TRAFFIC_CON_REF, VOICE_TRAFFIC_SR_ID, VoiceLegRole};
+use super::{AccessCellId, Bsc, VOICE_TRAFFIC_CON_REF, VOICE_TRAFFIC_SR_ID, VoiceLegRole};
 
 const FSCH_ESCAM_START_DELAY_FRAMES: u64 = 12;
 const MULTIPLEX_OPTION_RATE_SET_1: u16 = 0x0001;
@@ -109,6 +109,10 @@ pub(crate) struct TrafficSignalingDetail {
         Option<cdma_common::lac::handoff_messages::HandoffDirectionMessage>,
     pub(crate) neighbor_list_update:
         Option<cdma_common::lac::handoff_messages::NeighborListUpdateMessage>,
+    pub(crate) flash_with_info:
+        Option<cdma_common::lac::paging_messages::ForwardFlashWithInformationMessage>,
+    pub(crate) send_burst_dtmf:
+        Option<cdma_common::lac::paging_messages::ForwardSendBurstDtmfMessage>,
 }
 
 impl Bsc {
@@ -213,6 +217,21 @@ impl Bsc {
         Ok(walsh_code)
     }
 
+    /// The traffic channel that forward signaling for `fwd_address` must use.
+    /// Once its preamble is acquired the mobile listens only to the traffic
+    /// channel, so `MsState` is not consulted here.
+    pub(crate) fn forward_signaling_traffic_channel(
+        &self,
+        fwd_address: &MsAddress,
+    ) -> Option<(AccessCellId, u8)> {
+        let ms = self.mobiles.get(fwd_address)?;
+        let walsh_code = ms.current_traffic_walsh()?;
+        let cell = ms.serving_cell?;
+        let tc = self.mobiles.get_traffic_channel(cell, walsh_code)?;
+        (!tc.is_assigned() && !tc.is_releasing() && !tc.is_sms_pending_release())
+            .then_some((cell, walsh_code))
+    }
+
     /// Route a forward Data Burst to the appropriate signaling channel.
     ///
     /// If the addressed MS has an active traffic channel, the message is sent
@@ -224,17 +243,7 @@ impl Bsc {
         fwd_address: &MsAddress,
         data_burst: ForwardDataBurstMessage,
     ) -> Result<ForwardSignalingRoute, Error> {
-        let Some(ms) = self.mobiles.get(fwd_address) else {
-            return Ok(ForwardSignalingRoute::NeedsPaging);
-        };
-        if ms.state != MsState::TrafficActive {
-            return Ok(ForwardSignalingRoute::NeedsPaging);
-        }
-        let walsh_code = match ms.current_traffic_walsh() {
-            Some(walsh_code) => walsh_code,
-            None => return Ok(ForwardSignalingRoute::NeedsPaging),
-        };
-        let Some(cell) = ms.serving_cell else {
+        let Some((cell, walsh_code)) = self.forward_signaling_traffic_channel(fwd_address) else {
             return Ok(ForwardSignalingRoute::NeedsPaging);
         };
 
@@ -744,7 +753,23 @@ impl Bsc {
         ack_req: bool,
         detail: TrafficSignalingDetail,
     ) -> Result<u8, Error> {
-        let (addr, rc_label, tc_walsh, tc_for_rc, tc_so, tc_voice_label) = {
+        self.send_traffic_signaling_pdu(cell, walsh_code, sdu, msg_id, ack_seq, ack_req, detail)
+            .map(|(msg_seq, _)| msg_seq)
+    }
+
+    /// Like [`Self::send_traffic_signaling_with_detail`], and also returns the
+    /// assembled f-dsch PDU so it can be sent again with the same MSG_SEQ.
+    pub(crate) fn send_traffic_signaling_pdu(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+        sdu: cdma_common::bits::Bitstream,
+        msg_id: MessageId,
+        ack_seq: u8,
+        ack_req: bool,
+        detail: TrafficSignalingDetail,
+    ) -> Result<(u8, cdma_common::bits::Bitstream), Error> {
+        let (addr, rc_label, tc_walsh, tc_so, tc_voice_label) = {
             let ms = self
                 .mobiles
                 .get_by_walsh(cell, walsh_code)
@@ -756,7 +781,6 @@ impl Bsc {
                 ms.fwd_address.clone(),
                 tc.rc_label,
                 tc.walsh_code,
-                tc.for_rc,
                 tc.service_option,
                 Some(tc.state_label().to_string()),
             )
@@ -772,20 +796,68 @@ impl Bsc {
             .ok_or("no traffic channel assigned")?;
 
         let pdu = bts_lac::assemble_f_dsch_pdu(wire_msg_type, &sdu, ack_seq, msg_seq, ack_req);
-        let mux_frames = fragment_forward_traffic_signaling(&pdu, tc_for_rc);
-
         info!(
-            "BSC: send_traffic_signaling walsh={} msg_id={} msg_seq={} ack_seq={} ack_req={} sdu_bits={} mux_frames={} addr={} (via bearer FCH Fwd)",
+            "BSC: send_traffic_signaling walsh={} msg_id={} msg_seq={} ack_seq={} ack_req={} sdu_bits={} addr={} (via bearer FCH Fwd)",
             tc_walsh,
             msg_id.tag(),
             msg_seq,
             ack_seq,
             ack_req,
             sdu.len(),
-            mux_frames.len(),
             format_ms_address(&addr),
         );
+        self.enqueue_f_dsch_pdu(cell, walsh_code, &pdu)?;
+        debug_assert_eq!(tc_walsh, walsh_code);
 
+        let cell_params = self.params_for_cell(cell);
+        let traffic_mcsb = MessageControlStatusBlock {
+            channel: ChannelType::FTch,
+            length_bits: sdu.len(),
+            mobile_p_rev: None,
+            extended_encryption: false,
+            message_id: msg_id,
+            requested_tx_time: None,
+            tx_deadline: None,
+            address: Some(addr.clone()),
+            ack_seq,
+            msg_seq,
+            ack_req,
+            valid_ack: true,
+            overhead_mcc: cell_params.mcc,
+            overhead_imsi_11_12: cell_params.imsi_11_12,
+        };
+
+        self.emit_traffic_tx_event(
+            cell,
+            tc_walsh,
+            tc_so,
+            rc_label,
+            0,
+            traffic_mcsb,
+            &addr,
+            &sdu,
+            &sdu,
+            detail,
+            tc_voice_label,
+        );
+
+        Ok((msg_seq, pdu))
+    }
+
+    /// Fragments and sends an assembled f-dsch PDU on every leg of the call.
+    /// Allocates no MSG_SEQ and emits no event.
+    pub(crate) fn enqueue_f_dsch_pdu(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+        pdu: &cdma_common::bits::Bitstream,
+    ) -> Result<(), Error> {
+        let tc_for_rc = self
+            .mobiles
+            .get_traffic_channel(cell, walsh_code)
+            .ok_or("no traffic channel assigned")?
+            .for_rc;
+        let mux_frames = fragment_forward_traffic_signaling(pdu, tc_for_rc);
         let legs = self.forward_legs(cell, walsh_code);
         let now_frame = super::soft_handoff::forward_frame_now();
         let lead_frames = self.forward_lead_frames();
@@ -832,41 +904,7 @@ impl Bsc {
                 }
             }
         }
-        debug_assert_eq!(tc_walsh, walsh_code);
-
-        let cell_params = self.params_for_cell(cell);
-        let traffic_mcsb = MessageControlStatusBlock {
-            channel: ChannelType::FTch,
-            length_bits: sdu.len(),
-            mobile_p_rev: None,
-            extended_encryption: false,
-            message_id: msg_id,
-            requested_tx_time: None,
-            tx_deadline: None,
-            address: Some(addr.clone()),
-            ack_seq,
-            msg_seq,
-            ack_req,
-            valid_ack: true,
-            overhead_mcc: cell_params.mcc,
-            overhead_imsi_11_12: cell_params.imsi_11_12,
-        };
-
-        self.emit_traffic_tx_event(
-            cell,
-            tc_walsh,
-            tc_so,
-            rc_label,
-            0,
-            traffic_mcsb,
-            &addr,
-            &sdu,
-            &sdu,
-            detail,
-            tc_voice_label,
-        );
-
-        Ok(msg_seq)
+        Ok(())
     }
 }
 

@@ -79,6 +79,7 @@ command                       usage
   answer                      answer a ringing mobile-terminated call
   tone [seconds]              send a 440 Hz microphone test tone (default 2 s)
   dtmf <digits>               send a DTMF burst during a voice call (0–9, *, #)
+  flash [digits]              send a flash during a voice call (answers or swaps a waiting call)
   hangup                      release the active traffic channel
   mobiles                     list mobiles known by the simulated BSC
   verbose on|off              show or hide chatty measurements and paging events
@@ -95,9 +96,9 @@ pub async fn run(args: ConsoleArgs) -> Result<(), Box<dyn std::error::Error + Se
 
     use cdma_ms::config::MsNodeConfig;
     use cdma_ms::grpc::proto::{
-        DumpForwardRequest, OriginateRequest, PageWithSmsRequest, PowerOnRequest, ScanChannelSpec,
-        ScanMode, SendDtmfBurstRequest, SendSmsRequest, SetRxGainRequest, StartScanRequest,
-        TxCalibrationTrim,
+        DumpForwardRequest, FlashRequest, OriginateRequest, PageWithSmsRequest, PowerOnRequest,
+        ScanChannelSpec, ScanMode, SendDtmfBurstRequest, SendSmsRequest, SetRxGainRequest,
+        StartScanRequest, TxCalibrationTrim,
     };
     use rustyline::ExternalPrinter;
     use tokio_stream::StreamExt;
@@ -458,6 +459,13 @@ pub async fn run(args: ConsoleArgs) -> Result<(), Box<dyn std::error::Error + Se
                 }
                 Ok(format!("sent {seconds} s microphone test tone"))
             }
+            "flash" => client
+                .flash(FlashRequest {
+                    digits: rest.concat(),
+                })
+                .await
+                .map(|_| "flash queued".into())
+                .map_err(|e| e.message().to_string()),
             "dtmf" => match rest.as_slice() {
                 [digits] => client
                     .send_dtmf_burst(SendDtmfBurstRequest {

@@ -137,5 +137,6 @@ fn merge(target: &mut proto::A1MobileIdentity, identity: &MobileIdentity) {
         MobileIdentity::Meid(meid) => {
             target.meid = meid.iter().map(|byte| format!("{byte:02x}")).collect();
         }
+        MobileIdentity::BroadcastAddress(_) => {}
     }
 }

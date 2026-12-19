@@ -1,5 +1,7 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
+        .boxed(".bsc.v1.DecodedSms.bearer")
+        .extern_path(".smsc.v1", "::cdma_smsc::proto")
         .build_server(true)
         .build_client(true)
         .type_attribute(

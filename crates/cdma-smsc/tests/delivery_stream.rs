@@ -37,6 +37,7 @@ impl SmscRepository for NoStore {
         _: Option<Uuid>,
         _: Option<Uuid>,
         _: &MoSmsFingerprint,
+        _options: cdma_smsc::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String> {
         Err("not used by these tests".into())
     }
@@ -121,6 +122,7 @@ fn command(sms_id: &str) -> DeliveryCommand {
         text: "hello".into(),
         teleservice_id: None,
         raw_user_data: None,
+        ..Default::default()
     }
 }
 
@@ -160,6 +162,7 @@ async fn the_msc_can_report_back_up_the_same_stream() {
             attempt_id: uuid::Uuid::new_v4().to_string(),
             result: Outcome::Delivered as i32,
             detail: None,
+            ..Default::default()
         })
         .await;
     assert!(hub.is_connected().await);

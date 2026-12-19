@@ -7,7 +7,11 @@ import { getEventBusClient } from "@/lib/grpc/events-bus-client";
 import { shouldHideAccessEvent } from "@/lib/access-event-filter";
 import { EventSource } from "@/lib/proto/events/v1/service";
 import { A1SignalingEvent } from "@/lib/proto/events/v1/a1";
-import { AdmissionEvent, AuthenticationEvent } from "@/lib/proto/events/v1/msc";
+import {
+  AdmissionEvent,
+  AuthenticationEvent,
+  SupplementaryServiceEvent,
+} from "@/lib/proto/events/v1/msc";
 import { HrpdTrafficReason, HrpdUati } from "@/lib/proto/events/v1/an";
 import type {
   HrpdAccessEvent,
@@ -307,6 +311,14 @@ export async function GET(request: Request) {
                 send(
                   `event: admission\ndata: ${JSON.stringify(
                     AdmissionEvent.toJSON(value.admission)
+                  )}\n\n`
+                );
+              }
+              if (value.supplementaryService) {
+                retryMs = STREAM_RETRY_BASE_MS;
+                send(
+                  `event: supplementary\ndata: ${JSON.stringify(
+                    SupplementaryServiceEvent.toJSON(value.supplementaryService)
                   )}\n\n`
                 );
               }

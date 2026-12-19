@@ -9,9 +9,12 @@ function bytesToHex(b: Uint8Array | undefined): string | undefined {
   return Array.from(b, x => x.toString(16).padStart(2, "0")).join("");
 }
 
-function shape(s: SmsSubmission) {
+function submissionView(s: SmsSubmission) {
   return {
     smsId: s.smsId,
+    options: s.options, mtEncoding: s.mtEncoding, moEncoding: s.moEncoding,
+    mtSegmentsTotal: s.mtSegmentsTotal, mtSegmentsDone: s.mtSegmentsDone,
+    ackOfSmsId: s.ackOfSmsId, degraded: s.degraded, mtMessageType: s.mtMessageType,
     originatingNumber: s.originatingNumber,
     destinationNumber: s.destinationNumber,
     originatingSubscriberId: s.originatingSubscriberId,
@@ -65,7 +68,7 @@ export async function GET(request: Request) {
           return tb - ta;
         })
         .slice(0, limit)
-        .map(shape);
+        .map(submissionView);
       return Response.json({
         submissions,
         total: submissions.length,
@@ -77,7 +80,7 @@ export async function GET(request: Request) {
       { signal: abort.signal },
     );
     return Response.json({
-      submissions: result.submissions.map(shape),
+      submissions: result.submissions.map(submissionView),
       total: result.total,
     });
   } catch (err) {

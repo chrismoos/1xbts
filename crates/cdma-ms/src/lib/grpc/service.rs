@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status};
 use super::proto::ms_service_server::{MsService, MsServiceServer};
 use super::proto::{
     ChannelList, ChannelResult as ProtoChannelResult, Diagnostics as ProtoDiagnostics,
-    DialDataRequest, DialDataResponse, DumpForwardRequest, MobileEntry, MobileList,
+    DialDataRequest, DialDataResponse, DumpForwardRequest, FlashRequest, MobileEntry, MobileList,
     MsEvent as ProtoMsEvent, MsMetrics, MsStatus, OriginateRequest, OriginateResponse,
     Overhead as ProtoOverhead, PageWithSmsRequest, PageWithSmsResponse,
     PagingStats as ProtoPagingStats, PilotStatus, PowerOnRequest, PowerOnResponse,
@@ -313,6 +313,9 @@ impl MsService for MsServiceImpl {
             call_state: s.call_state,
             voice_service_option: s.voice_service_option as u32,
             caller_number: s.caller_number,
+            caller_name: s.caller_name,
+            messages_waiting: s.messages_waiting,
+            redirecting_number: s.redirecting_number,
         }))
     }
 
@@ -489,6 +492,15 @@ impl MsService for MsServiceImpl {
 
     async fn register(&self, _request: Request<()>) -> Result<Response<()>, Status> {
         self.appliance.register();
+        Ok(Response::new(()))
+    }
+
+    async fn flash(&self, request: Request<FlashRequest>) -> Result<Response<()>, Status> {
+        let flash = crate::traffic::Flash::new(&request.into_inner().digits)
+            .map_err(Status::invalid_argument)?;
+        self.appliance
+            .send_flash(flash)
+            .map_err(Status::failed_precondition)?;
         Ok(Response::new(()))
     }
 

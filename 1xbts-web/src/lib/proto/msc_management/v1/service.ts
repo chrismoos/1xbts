@@ -9,8 +9,41 @@ import { BinaryReader, BinaryWriter } from "@bufbuild/protobuf/wire";
 import type { CallContext, CallOptions } from "nice-grpc-common";
 import { ServedCell } from "../../base_station/v1/service";
 import { InitiateCallRequest, InitiateCallResponse } from "../../bsc/v1/service";
-import { AdmissionEvent, AuthenticationEvent, MscNetworkEvent } from "../../events/v1/msc";
+import {
+  AdmissionEvent,
+  AuthenticationEvent,
+  BroadcastServiceCategory,
+  broadcastServiceCategoryFromJSON,
+  broadcastServiceCategoryToJSON,
+  BroadcastSummary,
+  CmasCategory,
+  cmasCategoryFromJSON,
+  cmasCategoryToJSON,
+  CmasCertainty,
+  cmasCertaintyFromJSON,
+  cmasCertaintyToJSON,
+  CmasResponseType,
+  cmasResponseTypeFromJSON,
+  cmasResponseTypeToJSON,
+  CmasSeverity,
+  cmasSeverityFromJSON,
+  cmasSeverityToJSON,
+  CmasUrgency,
+  cmasUrgencyFromJSON,
+  cmasUrgencyToJSON,
+  MscNetworkEvent,
+  SmsLanguage,
+  smsLanguageFromJSON,
+  smsLanguageToJSON,
+  SmsPriorityLevel,
+  smsPriorityLevelFromJSON,
+  smsPriorityLevelToJSON,
+  SupplementaryCallState,
+  supplementaryCallStateFromJSON,
+  supplementaryCallStateToJSON,
+} from "../../events/v1/msc";
 import { Empty } from "../../google/protobuf/empty";
+import { BearerOptions } from "../../smsc/v1/service";
 
 export const protobufPackage = "msc_management.v1";
 
@@ -18,10 +51,23 @@ export const protobufPackage = "msc_management.v1";
 export interface CallList {
   /** MSC call/session IDs currently tracked by call control. */
   callIds: string[];
+  calls: CallInfo[];
+}
+
+/** One active call and its supplementary service state. */
+export interface CallInfo {
+  callId: string;
+  subscriberId?: string | undefined;
+  state: SupplementaryCallState;
+  /** Far end the mobile is connected to, by number when known. */
+  selectedParty?: string | undefined;
+  heldParty?: string | undefined;
+  waitingParty?: string | undefined;
 }
 
 /** Closed mode requires an Active or Suspended subscriber for either destination. */
 export interface SendSmsRequest {
+  options: BearerOptions | undefined;
   originatingNumber: string;
   text: string;
   timeoutMs?: number | undefined;
@@ -130,14 +176,102 @@ export interface ReleaseCallRequest {
   callId: number;
 }
 
+export interface SetMessageWaitingRequest {
+  subscriberId: string;
+  /**
+   * Waiting voice messages. Zero clears the indication. Counts above 255 are
+   * stored as 255.
+   */
+  count: number;
+}
+
+export interface SetMessageWaitingResponse {
+  /**
+   * False when message waiting or voicemail is disabled for the subscriber,
+   * so the count was stored without a notification.
+   */
+  notified: boolean;
+}
+
+/**
+ * Limits a broadcast to listed cells of one base station. Without cell_ids
+ * every cell of the base station is used.
+ */
+export interface BroadcastCellTarget {
+  baseStationId: string;
+  /**
+   * Cell Identifier discriminator '0000 0010' values (A.S0014-D §4.2.17):
+   * the 12-bit cell shifted left four bits, plus the sector.
+   */
+  cellIds: number[];
+}
+
+export interface BroadcastRepeat {
+  count: number;
+  intervalSecs: number;
+}
+
+export interface SendBroadcastRequest {
+  serviceCategory: BroadcastServiceCategory;
+  language: SmsLanguage;
+  priority: SmsPriorityLevel;
+  text: string;
+  /** Empty sends to every cell of every attached base station. */
+  cells: BroadcastCellTarget[];
+  /** When absent, the repetition configured for the service category is used. */
+  repeat?: BroadcastRepeat | undefined;
+  callBackNumber?: string | undefined;
+}
+
+/**
+ * A CMAS alert. The broadcast uses Emergency priority and the alert class as
+ * its service category.
+ */
+export interface SendCmasAlertRequest {
+  /** One of the CMAS alert classes. */
+  alertClass: BroadcastServiceCategory;
+  category: CmasCategory;
+  responseType: CmasResponseType;
+  severity: CmasSeverity;
+  urgency: CmasUrgency;
+  certainty: CmasCertainty;
+  language: SmsLanguage;
+  /** At most 90 characters. */
+  text: string;
+  /** Minutes until the alert expires. Defaults to 60. */
+  expiresMinutes?:
+    | number
+    | undefined;
+  /** Empty sends to every cell of every attached base station. */
+  cells: BroadcastCellTarget[];
+  /** When absent, the repetition configured for the alert class is used. */
+  repeat?: BroadcastRepeat | undefined;
+}
+
+export interface SendBroadcastResponse {
+  broadcastId: string;
+  messageId: number;
+}
+
+export interface CancelBroadcastRequest {
+  broadcastId: string;
+}
+
+export interface BroadcastList {
+  broadcasts: BroadcastSummary[];
+}
+
 function createBaseCallList(): CallList {
-  return { callIds: [] };
+  return { callIds: [], calls: [] };
 }
 
 export const CallList: MessageFns<CallList> = {
   encode(message: CallList, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
     for (const v of message.callIds) {
       writer.uint32(10).string(v!);
+    }
+    for (const v of message.calls) {
+      CallInfo.encode(v!, writer.uint32(18).fork()).join();
     }
     return writer;
   },
@@ -157,6 +291,14 @@ export const CallList: MessageFns<CallList> = {
           message.callIds.push(reader.string());
           continue;
         }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.calls.push(CallInfo.decode(reader, reader.uint32()));
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -173,6 +315,7 @@ export const CallList: MessageFns<CallList> = {
         : globalThis.Array.isArray(object?.call_ids)
         ? object.call_ids.map((e: any) => globalThis.String(e))
         : [],
+      calls: globalThis.Array.isArray(object?.calls) ? object.calls.map((e: any) => CallInfo.fromJSON(e)) : [],
     };
   },
 
@@ -180,6 +323,9 @@ export const CallList: MessageFns<CallList> = {
     const obj: any = {};
     if (message.callIds?.length) {
       obj.callIds = message.callIds;
+    }
+    if (message.calls?.length) {
+      obj.calls = message.calls.map((e) => CallInfo.toJSON(e));
     }
     return obj;
   },
@@ -190,12 +336,181 @@ export const CallList: MessageFns<CallList> = {
   fromPartial(object: DeepPartial<CallList>): CallList {
     const message = createBaseCallList();
     message.callIds = object.callIds?.map((e) => e) || [];
+    message.calls = object.calls?.map((e) => CallInfo.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseCallInfo(): CallInfo {
+  return {
+    callId: "",
+    subscriberId: undefined,
+    state: 0,
+    selectedParty: undefined,
+    heldParty: undefined,
+    waitingParty: undefined,
+  };
+}
+
+export const CallInfo: MessageFns<CallInfo> = {
+  encode(message: CallInfo, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.callId !== "") {
+      writer.uint32(10).string(message.callId);
+    }
+    if (message.subscriberId !== undefined) {
+      writer.uint32(18).string(message.subscriberId);
+    }
+    if (message.state !== 0) {
+      writer.uint32(24).int32(message.state);
+    }
+    if (message.selectedParty !== undefined) {
+      writer.uint32(34).string(message.selectedParty);
+    }
+    if (message.heldParty !== undefined) {
+      writer.uint32(42).string(message.heldParty);
+    }
+    if (message.waitingParty !== undefined) {
+      writer.uint32(50).string(message.waitingParty);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CallInfo {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCallInfo();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.callId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.subscriberId = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.state = reader.int32() as any;
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.selectedParty = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.heldParty = reader.string();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.waitingParty = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CallInfo {
+    return {
+      callId: isSet(object.callId)
+        ? globalThis.String(object.callId)
+        : isSet(object.call_id)
+        ? globalThis.String(object.call_id)
+        : "",
+      subscriberId: isSet(object.subscriberId)
+        ? globalThis.String(object.subscriberId)
+        : isSet(object.subscriber_id)
+        ? globalThis.String(object.subscriber_id)
+        : undefined,
+      state: isSet(object.state) ? supplementaryCallStateFromJSON(object.state) : 0,
+      selectedParty: isSet(object.selectedParty)
+        ? globalThis.String(object.selectedParty)
+        : isSet(object.selected_party)
+        ? globalThis.String(object.selected_party)
+        : undefined,
+      heldParty: isSet(object.heldParty)
+        ? globalThis.String(object.heldParty)
+        : isSet(object.held_party)
+        ? globalThis.String(object.held_party)
+        : undefined,
+      waitingParty: isSet(object.waitingParty)
+        ? globalThis.String(object.waitingParty)
+        : isSet(object.waiting_party)
+        ? globalThis.String(object.waiting_party)
+        : undefined,
+    };
+  },
+
+  toJSON(message: CallInfo): unknown {
+    const obj: any = {};
+    if (message.callId !== "") {
+      obj.callId = message.callId;
+    }
+    if (message.subscriberId !== undefined) {
+      obj.subscriberId = message.subscriberId;
+    }
+    if (message.state !== 0) {
+      obj.state = supplementaryCallStateToJSON(message.state);
+    }
+    if (message.selectedParty !== undefined) {
+      obj.selectedParty = message.selectedParty;
+    }
+    if (message.heldParty !== undefined) {
+      obj.heldParty = message.heldParty;
+    }
+    if (message.waitingParty !== undefined) {
+      obj.waitingParty = message.waitingParty;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<CallInfo>): CallInfo {
+    return CallInfo.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<CallInfo>): CallInfo {
+    const message = createBaseCallInfo();
+    message.callId = object.callId ?? "";
+    message.subscriberId = object.subscriberId ?? undefined;
+    message.state = object.state ?? 0;
+    message.selectedParty = object.selectedParty ?? undefined;
+    message.heldParty = object.heldParty ?? undefined;
+    message.waitingParty = object.waitingParty ?? undefined;
     return message;
   },
 };
 
 function createBaseSendSmsRequest(): SendSmsRequest {
   return {
+    options: undefined,
     originatingNumber: "",
     text: "",
     timeoutMs: undefined,
@@ -209,6 +524,9 @@ function createBaseSendSmsRequest(): SendSmsRequest {
 
 export const SendSmsRequest: MessageFns<SendSmsRequest> = {
   encode(message: SendSmsRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(74).fork()).join();
+    }
     if (message.originatingNumber !== "") {
       writer.uint32(10).string(message.originatingNumber);
     }
@@ -243,6 +561,14 @@ export const SendSmsRequest: MessageFns<SendSmsRequest> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -318,6 +644,7 @@ export const SendSmsRequest: MessageFns<SendSmsRequest> = {
 
   fromJSON(object: any): SendSmsRequest {
     return {
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
       originatingNumber: isSet(object.originatingNumber)
         ? globalThis.String(object.originatingNumber)
         : isSet(object.originating_number)
@@ -359,6 +686,9 @@ export const SendSmsRequest: MessageFns<SendSmsRequest> = {
 
   toJSON(message: SendSmsRequest): unknown {
     const obj: any = {};
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
     if (message.originatingNumber !== "") {
       obj.originatingNumber = message.originatingNumber;
     }
@@ -391,6 +721,9 @@ export const SendSmsRequest: MessageFns<SendSmsRequest> = {
   },
   fromPartial(object: DeepPartial<SendSmsRequest>): SendSmsRequest {
     const message = createBaseSendSmsRequest();
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
     message.originatingNumber = object.originatingNumber ?? "";
     message.text = object.text ?? "";
     message.timeoutMs = object.timeoutMs ?? undefined;
@@ -1327,6 +1660,954 @@ export const ReleaseCallRequest: MessageFns<ReleaseCallRequest> = {
   },
 };
 
+function createBaseSetMessageWaitingRequest(): SetMessageWaitingRequest {
+  return { subscriberId: "", count: 0 };
+}
+
+export const SetMessageWaitingRequest: MessageFns<SetMessageWaitingRequest> = {
+  encode(message: SetMessageWaitingRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.subscriberId !== "") {
+      writer.uint32(10).string(message.subscriberId);
+    }
+    if (message.count !== 0) {
+      writer.uint32(16).uint32(message.count);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SetMessageWaitingRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSetMessageWaitingRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.subscriberId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.count = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SetMessageWaitingRequest {
+    return {
+      subscriberId: isSet(object.subscriberId)
+        ? globalThis.String(object.subscriberId)
+        : isSet(object.subscriber_id)
+        ? globalThis.String(object.subscriber_id)
+        : "",
+      count: isSet(object.count) ? globalThis.Number(object.count) : 0,
+    };
+  },
+
+  toJSON(message: SetMessageWaitingRequest): unknown {
+    const obj: any = {};
+    if (message.subscriberId !== "") {
+      obj.subscriberId = message.subscriberId;
+    }
+    if (message.count !== 0) {
+      obj.count = Math.round(message.count);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SetMessageWaitingRequest>): SetMessageWaitingRequest {
+    return SetMessageWaitingRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SetMessageWaitingRequest>): SetMessageWaitingRequest {
+    const message = createBaseSetMessageWaitingRequest();
+    message.subscriberId = object.subscriberId ?? "";
+    message.count = object.count ?? 0;
+    return message;
+  },
+};
+
+function createBaseSetMessageWaitingResponse(): SetMessageWaitingResponse {
+  return { notified: false };
+}
+
+export const SetMessageWaitingResponse: MessageFns<SetMessageWaitingResponse> = {
+  encode(message: SetMessageWaitingResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.notified !== false) {
+      writer.uint32(8).bool(message.notified);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SetMessageWaitingResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSetMessageWaitingResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.notified = reader.bool();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SetMessageWaitingResponse {
+    return { notified: isSet(object.notified) ? globalThis.Boolean(object.notified) : false };
+  },
+
+  toJSON(message: SetMessageWaitingResponse): unknown {
+    const obj: any = {};
+    if (message.notified !== false) {
+      obj.notified = message.notified;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SetMessageWaitingResponse>): SetMessageWaitingResponse {
+    return SetMessageWaitingResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SetMessageWaitingResponse>): SetMessageWaitingResponse {
+    const message = createBaseSetMessageWaitingResponse();
+    message.notified = object.notified ?? false;
+    return message;
+  },
+};
+
+function createBaseBroadcastCellTarget(): BroadcastCellTarget {
+  return { baseStationId: "", cellIds: [] };
+}
+
+export const BroadcastCellTarget: MessageFns<BroadcastCellTarget> = {
+  encode(message: BroadcastCellTarget, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.baseStationId !== "") {
+      writer.uint32(10).string(message.baseStationId);
+    }
+    writer.uint32(18).fork();
+    for (const v of message.cellIds) {
+      writer.uint32(v);
+    }
+    writer.join();
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): BroadcastCellTarget {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseBroadcastCellTarget();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.baseStationId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag === 16) {
+            message.cellIds.push(reader.uint32());
+
+            continue;
+          }
+
+          if (tag === 18) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.cellIds.push(reader.uint32());
+            }
+
+            continue;
+          }
+
+          break;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): BroadcastCellTarget {
+    return {
+      baseStationId: isSet(object.baseStationId)
+        ? globalThis.String(object.baseStationId)
+        : isSet(object.base_station_id)
+        ? globalThis.String(object.base_station_id)
+        : "",
+      cellIds: globalThis.Array.isArray(object?.cellIds)
+        ? object.cellIds.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.cell_ids)
+        ? object.cell_ids.map((e: any) => globalThis.Number(e))
+        : [],
+    };
+  },
+
+  toJSON(message: BroadcastCellTarget): unknown {
+    const obj: any = {};
+    if (message.baseStationId !== "") {
+      obj.baseStationId = message.baseStationId;
+    }
+    if (message.cellIds?.length) {
+      obj.cellIds = message.cellIds.map((e) => Math.round(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<BroadcastCellTarget>): BroadcastCellTarget {
+    return BroadcastCellTarget.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<BroadcastCellTarget>): BroadcastCellTarget {
+    const message = createBaseBroadcastCellTarget();
+    message.baseStationId = object.baseStationId ?? "";
+    message.cellIds = object.cellIds?.map((e) => e) || [];
+    return message;
+  },
+};
+
+function createBaseBroadcastRepeat(): BroadcastRepeat {
+  return { count: 0, intervalSecs: 0 };
+}
+
+export const BroadcastRepeat: MessageFns<BroadcastRepeat> = {
+  encode(message: BroadcastRepeat, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.count !== 0) {
+      writer.uint32(8).uint32(message.count);
+    }
+    if (message.intervalSecs !== 0) {
+      writer.uint32(16).uint32(message.intervalSecs);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): BroadcastRepeat {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseBroadcastRepeat();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.count = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.intervalSecs = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): BroadcastRepeat {
+    return {
+      count: isSet(object.count) ? globalThis.Number(object.count) : 0,
+      intervalSecs: isSet(object.intervalSecs)
+        ? globalThis.Number(object.intervalSecs)
+        : isSet(object.interval_secs)
+        ? globalThis.Number(object.interval_secs)
+        : 0,
+    };
+  },
+
+  toJSON(message: BroadcastRepeat): unknown {
+    const obj: any = {};
+    if (message.count !== 0) {
+      obj.count = Math.round(message.count);
+    }
+    if (message.intervalSecs !== 0) {
+      obj.intervalSecs = Math.round(message.intervalSecs);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<BroadcastRepeat>): BroadcastRepeat {
+    return BroadcastRepeat.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<BroadcastRepeat>): BroadcastRepeat {
+    const message = createBaseBroadcastRepeat();
+    message.count = object.count ?? 0;
+    message.intervalSecs = object.intervalSecs ?? 0;
+    return message;
+  },
+};
+
+function createBaseSendBroadcastRequest(): SendBroadcastRequest {
+  return {
+    serviceCategory: 0,
+    language: 0,
+    priority: 0,
+    text: "",
+    cells: [],
+    repeat: undefined,
+    callBackNumber: undefined,
+  };
+}
+
+export const SendBroadcastRequest: MessageFns<SendBroadcastRequest> = {
+  encode(message: SendBroadcastRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serviceCategory !== 0) {
+      writer.uint32(8).int32(message.serviceCategory);
+    }
+    if (message.language !== 0) {
+      writer.uint32(16).int32(message.language);
+    }
+    if (message.priority !== 0) {
+      writer.uint32(24).int32(message.priority);
+    }
+    if (message.text !== "") {
+      writer.uint32(34).string(message.text);
+    }
+    for (const v of message.cells) {
+      BroadcastCellTarget.encode(v!, writer.uint32(42).fork()).join();
+    }
+    if (message.repeat !== undefined) {
+      BroadcastRepeat.encode(message.repeat, writer.uint32(50).fork()).join();
+    }
+    if (message.callBackNumber !== undefined) {
+      writer.uint32(58).string(message.callBackNumber);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SendBroadcastRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSendBroadcastRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.serviceCategory = reader.int32() as any;
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.language = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.priority = reader.int32() as any;
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.cells.push(BroadcastCellTarget.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.repeat = BroadcastRepeat.decode(reader, reader.uint32());
+          continue;
+        }
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.callBackNumber = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SendBroadcastRequest {
+    return {
+      serviceCategory: isSet(object.serviceCategory)
+        ? broadcastServiceCategoryFromJSON(object.serviceCategory)
+        : isSet(object.service_category)
+        ? broadcastServiceCategoryFromJSON(object.service_category)
+        : 0,
+      language: isSet(object.language) ? smsLanguageFromJSON(object.language) : 0,
+      priority: isSet(object.priority) ? smsPriorityLevelFromJSON(object.priority) : 0,
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      cells: globalThis.Array.isArray(object?.cells)
+        ? object.cells.map((e: any) => BroadcastCellTarget.fromJSON(e))
+        : [],
+      repeat: isSet(object.repeat) ? BroadcastRepeat.fromJSON(object.repeat) : undefined,
+      callBackNumber: isSet(object.callBackNumber)
+        ? globalThis.String(object.callBackNumber)
+        : isSet(object.call_back_number)
+        ? globalThis.String(object.call_back_number)
+        : undefined,
+    };
+  },
+
+  toJSON(message: SendBroadcastRequest): unknown {
+    const obj: any = {};
+    if (message.serviceCategory !== 0) {
+      obj.serviceCategory = broadcastServiceCategoryToJSON(message.serviceCategory);
+    }
+    if (message.language !== 0) {
+      obj.language = smsLanguageToJSON(message.language);
+    }
+    if (message.priority !== 0) {
+      obj.priority = smsPriorityLevelToJSON(message.priority);
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.cells?.length) {
+      obj.cells = message.cells.map((e) => BroadcastCellTarget.toJSON(e));
+    }
+    if (message.repeat !== undefined) {
+      obj.repeat = BroadcastRepeat.toJSON(message.repeat);
+    }
+    if (message.callBackNumber !== undefined) {
+      obj.callBackNumber = message.callBackNumber;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SendBroadcastRequest>): SendBroadcastRequest {
+    return SendBroadcastRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SendBroadcastRequest>): SendBroadcastRequest {
+    const message = createBaseSendBroadcastRequest();
+    message.serviceCategory = object.serviceCategory ?? 0;
+    message.language = object.language ?? 0;
+    message.priority = object.priority ?? 0;
+    message.text = object.text ?? "";
+    message.cells = object.cells?.map((e) => BroadcastCellTarget.fromPartial(e)) || [];
+    message.repeat = (object.repeat !== undefined && object.repeat !== null)
+      ? BroadcastRepeat.fromPartial(object.repeat)
+      : undefined;
+    message.callBackNumber = object.callBackNumber ?? undefined;
+    return message;
+  },
+};
+
+function createBaseSendCmasAlertRequest(): SendCmasAlertRequest {
+  return {
+    alertClass: 0,
+    category: 0,
+    responseType: 0,
+    severity: 0,
+    urgency: 0,
+    certainty: 0,
+    language: 0,
+    text: "",
+    expiresMinutes: undefined,
+    cells: [],
+    repeat: undefined,
+  };
+}
+
+export const SendCmasAlertRequest: MessageFns<SendCmasAlertRequest> = {
+  encode(message: SendCmasAlertRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.alertClass !== 0) {
+      writer.uint32(8).int32(message.alertClass);
+    }
+    if (message.category !== 0) {
+      writer.uint32(16).int32(message.category);
+    }
+    if (message.responseType !== 0) {
+      writer.uint32(24).int32(message.responseType);
+    }
+    if (message.severity !== 0) {
+      writer.uint32(32).int32(message.severity);
+    }
+    if (message.urgency !== 0) {
+      writer.uint32(40).int32(message.urgency);
+    }
+    if (message.certainty !== 0) {
+      writer.uint32(48).int32(message.certainty);
+    }
+    if (message.language !== 0) {
+      writer.uint32(56).int32(message.language);
+    }
+    if (message.text !== "") {
+      writer.uint32(66).string(message.text);
+    }
+    if (message.expiresMinutes !== undefined) {
+      writer.uint32(72).uint32(message.expiresMinutes);
+    }
+    for (const v of message.cells) {
+      BroadcastCellTarget.encode(v!, writer.uint32(82).fork()).join();
+    }
+    if (message.repeat !== undefined) {
+      BroadcastRepeat.encode(message.repeat, writer.uint32(90).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SendCmasAlertRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSendCmasAlertRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.alertClass = reader.int32() as any;
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.category = reader.int32() as any;
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.responseType = reader.int32() as any;
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.severity = reader.int32() as any;
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.urgency = reader.int32() as any;
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.certainty = reader.int32() as any;
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.language = reader.int32() as any;
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.expiresMinutes = reader.uint32();
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.cells.push(BroadcastCellTarget.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 11: {
+          if (tag !== 90) {
+            break;
+          }
+
+          message.repeat = BroadcastRepeat.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SendCmasAlertRequest {
+    return {
+      alertClass: isSet(object.alertClass)
+        ? broadcastServiceCategoryFromJSON(object.alertClass)
+        : isSet(object.alert_class)
+        ? broadcastServiceCategoryFromJSON(object.alert_class)
+        : 0,
+      category: isSet(object.category) ? cmasCategoryFromJSON(object.category) : 0,
+      responseType: isSet(object.responseType)
+        ? cmasResponseTypeFromJSON(object.responseType)
+        : isSet(object.response_type)
+        ? cmasResponseTypeFromJSON(object.response_type)
+        : 0,
+      severity: isSet(object.severity) ? cmasSeverityFromJSON(object.severity) : 0,
+      urgency: isSet(object.urgency) ? cmasUrgencyFromJSON(object.urgency) : 0,
+      certainty: isSet(object.certainty) ? cmasCertaintyFromJSON(object.certainty) : 0,
+      language: isSet(object.language) ? smsLanguageFromJSON(object.language) : 0,
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      expiresMinutes: isSet(object.expiresMinutes)
+        ? globalThis.Number(object.expiresMinutes)
+        : isSet(object.expires_minutes)
+        ? globalThis.Number(object.expires_minutes)
+        : undefined,
+      cells: globalThis.Array.isArray(object?.cells)
+        ? object.cells.map((e: any) => BroadcastCellTarget.fromJSON(e))
+        : [],
+      repeat: isSet(object.repeat) ? BroadcastRepeat.fromJSON(object.repeat) : undefined,
+    };
+  },
+
+  toJSON(message: SendCmasAlertRequest): unknown {
+    const obj: any = {};
+    if (message.alertClass !== 0) {
+      obj.alertClass = broadcastServiceCategoryToJSON(message.alertClass);
+    }
+    if (message.category !== 0) {
+      obj.category = cmasCategoryToJSON(message.category);
+    }
+    if (message.responseType !== 0) {
+      obj.responseType = cmasResponseTypeToJSON(message.responseType);
+    }
+    if (message.severity !== 0) {
+      obj.severity = cmasSeverityToJSON(message.severity);
+    }
+    if (message.urgency !== 0) {
+      obj.urgency = cmasUrgencyToJSON(message.urgency);
+    }
+    if (message.certainty !== 0) {
+      obj.certainty = cmasCertaintyToJSON(message.certainty);
+    }
+    if (message.language !== 0) {
+      obj.language = smsLanguageToJSON(message.language);
+    }
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.expiresMinutes !== undefined) {
+      obj.expiresMinutes = Math.round(message.expiresMinutes);
+    }
+    if (message.cells?.length) {
+      obj.cells = message.cells.map((e) => BroadcastCellTarget.toJSON(e));
+    }
+    if (message.repeat !== undefined) {
+      obj.repeat = BroadcastRepeat.toJSON(message.repeat);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SendCmasAlertRequest>): SendCmasAlertRequest {
+    return SendCmasAlertRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SendCmasAlertRequest>): SendCmasAlertRequest {
+    const message = createBaseSendCmasAlertRequest();
+    message.alertClass = object.alertClass ?? 0;
+    message.category = object.category ?? 0;
+    message.responseType = object.responseType ?? 0;
+    message.severity = object.severity ?? 0;
+    message.urgency = object.urgency ?? 0;
+    message.certainty = object.certainty ?? 0;
+    message.language = object.language ?? 0;
+    message.text = object.text ?? "";
+    message.expiresMinutes = object.expiresMinutes ?? undefined;
+    message.cells = object.cells?.map((e) => BroadcastCellTarget.fromPartial(e)) || [];
+    message.repeat = (object.repeat !== undefined && object.repeat !== null)
+      ? BroadcastRepeat.fromPartial(object.repeat)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseSendBroadcastResponse(): SendBroadcastResponse {
+  return { broadcastId: "", messageId: 0 };
+}
+
+export const SendBroadcastResponse: MessageFns<SendBroadcastResponse> = {
+  encode(message: SendBroadcastResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.broadcastId !== "") {
+      writer.uint32(10).string(message.broadcastId);
+    }
+    if (message.messageId !== 0) {
+      writer.uint32(16).uint32(message.messageId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SendBroadcastResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSendBroadcastResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.broadcastId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.messageId = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SendBroadcastResponse {
+    return {
+      broadcastId: isSet(object.broadcastId)
+        ? globalThis.String(object.broadcastId)
+        : isSet(object.broadcast_id)
+        ? globalThis.String(object.broadcast_id)
+        : "",
+      messageId: isSet(object.messageId)
+        ? globalThis.Number(object.messageId)
+        : isSet(object.message_id)
+        ? globalThis.Number(object.message_id)
+        : 0,
+    };
+  },
+
+  toJSON(message: SendBroadcastResponse): unknown {
+    const obj: any = {};
+    if (message.broadcastId !== "") {
+      obj.broadcastId = message.broadcastId;
+    }
+    if (message.messageId !== 0) {
+      obj.messageId = Math.round(message.messageId);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SendBroadcastResponse>): SendBroadcastResponse {
+    return SendBroadcastResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SendBroadcastResponse>): SendBroadcastResponse {
+    const message = createBaseSendBroadcastResponse();
+    message.broadcastId = object.broadcastId ?? "";
+    message.messageId = object.messageId ?? 0;
+    return message;
+  },
+};
+
+function createBaseCancelBroadcastRequest(): CancelBroadcastRequest {
+  return { broadcastId: "" };
+}
+
+export const CancelBroadcastRequest: MessageFns<CancelBroadcastRequest> = {
+  encode(message: CancelBroadcastRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.broadcastId !== "") {
+      writer.uint32(10).string(message.broadcastId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CancelBroadcastRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCancelBroadcastRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.broadcastId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CancelBroadcastRequest {
+    return {
+      broadcastId: isSet(object.broadcastId)
+        ? globalThis.String(object.broadcastId)
+        : isSet(object.broadcast_id)
+        ? globalThis.String(object.broadcast_id)
+        : "",
+    };
+  },
+
+  toJSON(message: CancelBroadcastRequest): unknown {
+    const obj: any = {};
+    if (message.broadcastId !== "") {
+      obj.broadcastId = message.broadcastId;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<CancelBroadcastRequest>): CancelBroadcastRequest {
+    return CancelBroadcastRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<CancelBroadcastRequest>): CancelBroadcastRequest {
+    const message = createBaseCancelBroadcastRequest();
+    message.broadcastId = object.broadcastId ?? "";
+    return message;
+  },
+};
+
+function createBaseBroadcastList(): BroadcastList {
+  return { broadcasts: [] };
+}
+
+export const BroadcastList: MessageFns<BroadcastList> = {
+  encode(message: BroadcastList, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.broadcasts) {
+      BroadcastSummary.encode(v!, writer.uint32(10).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): BroadcastList {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseBroadcastList();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.broadcasts.push(BroadcastSummary.decode(reader, reader.uint32()));
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): BroadcastList {
+    return {
+      broadcasts: globalThis.Array.isArray(object?.broadcasts)
+        ? object.broadcasts.map((e: any) => BroadcastSummary.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: BroadcastList): unknown {
+    const obj: any = {};
+    if (message.broadcasts?.length) {
+      obj.broadcasts = message.broadcasts.map((e) => BroadcastSummary.toJSON(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<BroadcastList>): BroadcastList {
+    return BroadcastList.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<BroadcastList>): BroadcastList {
+    const message = createBaseBroadcastList();
+    message.broadcasts = object.broadcasts?.map((e) => BroadcastSummary.fromPartial(e)) || [];
+    return message;
+  },
+};
+
 export type MscManagementServiceDefinition = typeof MscManagementServiceDefinition;
 export const MscManagementServiceDefinition = {
   name: "MscManagementService",
@@ -1392,6 +2673,19 @@ export const MscManagementServiceDefinition = {
       options: {},
     },
     /**
+     * Stores a subscriber's voice message count and sends the message waiting
+     * indication to the handset. The handset is notified on its next
+     * registration or call end when it cannot be reached now.
+     */
+    setMessageWaiting: {
+      name: "SetMessageWaiting",
+      requestType: SetMessageWaitingRequest as typeof SetMessageWaitingRequest,
+      requestStream: false,
+      responseType: SetMessageWaitingResponse as typeof SetMessageWaitingResponse,
+      responseStream: false,
+      options: {},
+    },
+    /**
      * Streams live OTASP events for real-time dashboards. Persisted
      * session history is served separately by the HLR service.
      */
@@ -1428,6 +2722,52 @@ export const MscManagementServiceDefinition = {
       responseStream: false,
       options: {},
     },
+    /**
+     * Sends an SMS broadcast to every idle handset in the selected cells and
+     * repeats it as requested. Fails with FAILED_PRECONDITION when broadcast is
+     * disabled, the text does not fit one Data Burst, or the repetition
+     * interval is shorter than the handset discard window.
+     */
+    sendBroadcast: {
+      name: "SendBroadcast",
+      requestType: SendBroadcastRequest as typeof SendBroadcastRequest,
+      requestStream: false,
+      responseType: SendBroadcastResponse as typeof SendBroadcastResponse,
+      responseStream: false,
+      options: {},
+    },
+    /** Stops the remaining repetitions of a broadcast. */
+    cancelBroadcast: {
+      name: "CancelBroadcast",
+      requestType: CancelBroadcastRequest as typeof CancelBroadcastRequest,
+      requestStream: false,
+      responseType: Empty as typeof Empty,
+      responseStream: false,
+      options: {},
+    },
+    /**
+     * Sends a CMAS alert to every idle handset in the selected cells. Every
+     * repetition keeps the same CMAE_identifier. Fails with FAILED_PRECONDITION
+     * when broadcast is disabled, the alert class is not a CMAS class or the
+     * text is longer than 90 characters.
+     */
+    sendCmasAlert: {
+      name: "SendCmasAlert",
+      requestType: SendCmasAlertRequest as typeof SendCmasAlertRequest,
+      requestStream: false,
+      responseType: SendBroadcastResponse as typeof SendBroadcastResponse,
+      responseStream: false,
+      options: {},
+    },
+    /** Lists broadcasts since the MSC started. */
+    listBroadcasts: {
+      name: "ListBroadcasts",
+      requestType: Empty as typeof Empty,
+      requestStream: false,
+      responseType: BroadcastList as typeof BroadcastList,
+      responseStream: false,
+      options: {},
+    },
   },
 } as const;
 
@@ -1456,6 +2796,15 @@ export interface MscManagementServiceImplementation<CallContextExt = {}> {
    */
   releaseCall(request: ReleaseCallRequest, context: CallContext & CallContextExt): Promise<DeepPartial<Empty>>;
   /**
+   * Stores a subscriber's voice message count and sends the message waiting
+   * indication to the handset. The handset is notified on its next
+   * registration or call end when it cannot be reached now.
+   */
+  setMessageWaiting(
+    request: SetMessageWaitingRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<SetMessageWaitingResponse>>;
+  /**
    * Streams live OTASP events for real-time dashboards. Persisted
    * session history is served separately by the HLR service.
    */
@@ -1480,6 +2829,30 @@ export interface MscManagementServiceImplementation<CallContextExt = {}> {
     request: ListAdmissionEventsRequest,
     context: CallContext & CallContextExt,
   ): Promise<DeepPartial<AdmissionEventList>>;
+  /**
+   * Sends an SMS broadcast to every idle handset in the selected cells and
+   * repeats it as requested. Fails with FAILED_PRECONDITION when broadcast is
+   * disabled, the text does not fit one Data Burst, or the repetition
+   * interval is shorter than the handset discard window.
+   */
+  sendBroadcast(
+    request: SendBroadcastRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<SendBroadcastResponse>>;
+  /** Stops the remaining repetitions of a broadcast. */
+  cancelBroadcast(request: CancelBroadcastRequest, context: CallContext & CallContextExt): Promise<DeepPartial<Empty>>;
+  /**
+   * Sends a CMAS alert to every idle handset in the selected cells. Every
+   * repetition keeps the same CMAE_identifier. Fails with FAILED_PRECONDITION
+   * when broadcast is disabled, the alert class is not a CMAS class or the
+   * text is longer than 90 characters.
+   */
+  sendCmasAlert(
+    request: SendCmasAlertRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<SendBroadcastResponse>>;
+  /** Lists broadcasts since the MSC started. */
+  listBroadcasts(request: Empty, context: CallContext & CallContextExt): Promise<DeepPartial<BroadcastList>>;
 }
 
 export interface MscManagementServiceClient<CallOptionsExt = {}> {
@@ -1507,6 +2880,15 @@ export interface MscManagementServiceClient<CallOptionsExt = {}> {
    */
   releaseCall(request: DeepPartial<ReleaseCallRequest>, options?: CallOptions & CallOptionsExt): Promise<Empty>;
   /**
+   * Stores a subscriber's voice message count and sends the message waiting
+   * indication to the handset. The handset is notified on its next
+   * registration or call end when it cannot be reached now.
+   */
+  setMessageWaiting(
+    request: DeepPartial<SetMessageWaitingRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<SetMessageWaitingResponse>;
+  /**
    * Streams live OTASP events for real-time dashboards. Persisted
    * session history is served separately by the HLR service.
    */
@@ -1531,6 +2913,30 @@ export interface MscManagementServiceClient<CallOptionsExt = {}> {
     request: DeepPartial<ListAdmissionEventsRequest>,
     options?: CallOptions & CallOptionsExt,
   ): Promise<AdmissionEventList>;
+  /**
+   * Sends an SMS broadcast to every idle handset in the selected cells and
+   * repeats it as requested. Fails with FAILED_PRECONDITION when broadcast is
+   * disabled, the text does not fit one Data Burst, or the repetition
+   * interval is shorter than the handset discard window.
+   */
+  sendBroadcast(
+    request: DeepPartial<SendBroadcastRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<SendBroadcastResponse>;
+  /** Stops the remaining repetitions of a broadcast. */
+  cancelBroadcast(request: DeepPartial<CancelBroadcastRequest>, options?: CallOptions & CallOptionsExt): Promise<Empty>;
+  /**
+   * Sends a CMAS alert to every idle handset in the selected cells. Every
+   * repetition keeps the same CMAE_identifier. Fails with FAILED_PRECONDITION
+   * when broadcast is disabled, the alert class is not a CMAS class or the
+   * text is longer than 90 characters.
+   */
+  sendCmasAlert(
+    request: DeepPartial<SendCmasAlertRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<SendBroadcastResponse>;
+  /** Lists broadcasts since the MSC started. */
+  listBroadcasts(request: DeepPartial<Empty>, options?: CallOptions & CallOptionsExt): Promise<BroadcastList>;
 }
 
 function bytesFromBase64(b64: string): Uint8Array {

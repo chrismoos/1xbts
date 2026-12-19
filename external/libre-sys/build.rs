@@ -277,7 +277,17 @@ pub struct cdma_libre_sipsess_handlers {
     pub progress: cdma_libre_sipsess_progress_h,
     pub established: cdma_libre_sipsess_established_h,
     pub close: cdma_libre_sipsess_close_h,
+    pub offer: cdma_libre_sipsess_offer_h,
 }
+
+pub type cdma_libre_sipsess_offer_h = ::std::option::Option<
+    unsafe extern "C" fn(
+        arg: *mut ::std::os::raw::c_void,
+        body: *const u8,
+        body_len: usize,
+        descp: *mut *mut mbuf,
+    ) -> ::std::os::raw::c_int,
+>;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -320,6 +330,7 @@ pub struct cdma_libre_outbound_call {
     pub call_id: *const ::std::os::raw::c_char,
     pub auth_enabled: u8,
     pub ctx: *mut cdma_libre_sipsess_ctx,
+    pub extra_headers: *const ::std::os::raw::c_char,
 }
 
 #[repr(C)]
@@ -488,6 +499,13 @@ pub unsafe fn cdma_libre_sipsess_connect(
 }
 
 pub unsafe fn cdma_libre_sipsess_abort(_sess: *mut sipsess) {}
+
+pub unsafe fn cdma_libre_sipsess_modify(
+    _sess: *mut sipsess,
+    _desc: *mut mbuf,
+) -> ::std::os::raw::c_int {
+    -1
+}
 
 pub unsafe fn cdma_libre_sipsess_deref(_sess: *mut sipsess) {}
 

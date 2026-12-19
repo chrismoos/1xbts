@@ -116,6 +116,7 @@ pub enum MessageId {
     ExtReleaseResponse,          // ERRM
     EnhancedOrigination,         // EOM
     ExtFlashWithInfo,            // EFWIM
+    ExtAlertWithInformation,     // EAWIM
     ExtPsmm,                     // EPSMM
     ExtHandoffCompletion,        // EHOCM
     ResourceReleaseRequest,      // RRRM
@@ -256,6 +257,7 @@ impl MessageId {
             Self::ExtReleaseResponse => "Extended Release Response Message",
             Self::EnhancedOrigination => "Enhanced Origination Message",
             Self::ExtFlashWithInfo => "Extended Flash with Information Message",
+            Self::ExtAlertWithInformation => "Extended Alert With Information Message",
             Self::ExtPsmm => "Extended PSMM",
             Self::ExtHandoffCompletion => "Extended Handoff Completion Message",
             Self::ResourceReleaseRequest => "Resource Release Request Message",
@@ -373,6 +375,7 @@ impl MessageId {
             Self::ExtReleaseResponse => "ERRM",
             Self::EnhancedOrigination => "EOM",
             Self::ExtFlashWithInfo => "EFWIM",
+            Self::ExtAlertWithInformation => "EAWIM",
             Self::ExtPsmm => "EPSMM",
             Self::ExtHandoffCompletion => "EHOCM",
             Self::ResourceReleaseRequest => "RRRM",
@@ -614,6 +617,9 @@ impl MessageId {
             Self::NeighborListUpdate => 0x08,                    // 00001000 NLUM
             Self::ExtendedHandoffDirection => 0x11,              // 00010001 EHDM
             Self::UniversalHandoffDirection => 0x22,             // 00100010 UHDM
+            Self::SendBurstDtmf => 0x09,                         // 00001001 BDTMFM
+            Self::ExtFlashWithInfo => 0x2A,                      // 00101010 EFWIM
+            Self::ExtAlertWithInformation => 0x28,               // 00101000 EAWIM
             _ => return None,
         })
     }
@@ -637,6 +643,9 @@ impl MessageId {
             0x08 => Self::NeighborListUpdate,
             0x11 => Self::ExtendedHandoffDirection,
             0x22 => Self::UniversalHandoffDirection,
+            0x09 => Self::SendBurstDtmf,
+            0x2A => Self::ExtFlashWithInfo,
+            0x28 => Self::ExtAlertWithInformation,
             _ => return None,
         })
     }

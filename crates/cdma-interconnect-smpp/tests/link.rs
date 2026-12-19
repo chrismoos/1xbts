@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cdma_interconnect::{BindRole, IncomingSms, InterconnectConfig, MtSink};
+use cdma_interconnect::{BindRole, IncomingSms, InterconnectConfig, MtAcceptError, MtSink};
 use cdma_interconnect::{InterconnectEgress, InterconnectError, InterconnectSms};
 use cdma_interconnect_smpp::InterconnectLink;
 use smpp_core::{
@@ -16,13 +16,17 @@ use uuid::Uuid;
 struct Collector {
     taken: Mutex<Vec<IncomingSms>>,
     refuse: bool,
+    invalid_payload: bool,
 }
 
 #[async_trait]
 impl MtSink for Collector {
-    async fn deliver(&self, message: IncomingSms) -> Result<Uuid, String> {
+    async fn deliver(&self, message: IncomingSms) -> Result<Uuid, MtAcceptError> {
+        if self.invalid_payload {
+            return Err(MtAcceptError::InvalidPayload("text too long".into()));
+        }
         if self.refuse {
-            return Err("the database is down".into());
+            return Err(MtAcceptError::Storage("the database is down".into()));
         }
         self.taken.lock().unwrap().push(message);
         Ok(Uuid::new_v4())
@@ -88,7 +92,14 @@ impl FakeHub {
     }
 
     async fn deliver(&mut self, from: &str, to: &str, text: &str) -> CommandStatus {
-        let (data_coding, text) = smpp_core::text::encode(text).unwrap();
+        let (data_coding, text) = if text.is_ascii() {
+            (smpp_core::text::IA5, text.as_bytes().to_vec())
+        } else {
+            (
+                smpp_core::text::UCS2,
+                text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            )
+        };
         let body = MessageBody {
             source: Address::unknown(from),
             destination: Address::unknown(to),
@@ -140,6 +151,7 @@ fn sms(source: &str, destination: &str, text: &str) -> InterconnectSms {
         text: text.into(),
         bearer_data: None,
         teleservice: None,
+        ..Default::default()
     }
 }
 
@@ -160,7 +172,7 @@ async fn a_message_for_another_operator_goes_out_and_is_acknowledged() {
     let mut hub = FakeHub::accept(listener, &password).await;
     wait_bound(&link).await;
 
-    let mut message = sms("7025550100", "4155550118", "Hello 世界 €");
+    let mut message = sms("7025550100", "4155550118", "Hello 世界 € 😀");
     let native = vec![0, 255, 128, 0];
     const TELESERVICE: u16 = 0x1002;
     message.bearer_data = Some(native.clone());
@@ -169,7 +181,18 @@ async fn a_message_for_another_operator_goes_out_and_is_acknowledged() {
     let body = hub.take_submission(CommandStatus::Ok).await;
     assert_eq!(body.source.digits, "7025550100");
     assert_eq!(body.destination.digits, "4155550118");
-    assert_eq!(smpp_core::text::decode(&body).unwrap(), "Hello 世界 €");
+    assert_eq!(body.data_coding, smpp_core::text::UCS2);
+    assert_eq!(
+        String::from_utf16(
+            &body
+                .text
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect::<Vec<_>>()
+        )
+        .unwrap(),
+        "Hello 世界 € 😀"
+    );
     assert_eq!(body.bearer_data, Some(native));
     assert_eq!(body.teleservice, Some(TELESERVICE));
     assert_eq!(submitting.await.unwrap(), Ok(()));
@@ -215,7 +238,7 @@ async fn a_message_from_another_operator_lands_in_the_local_smsc() {
     wait_bound(&link).await;
 
     let status = hub
-        .deliver("4155550118", "7025550100", "Hello 世界 €")
+        .deliver("4155550118", "7025550100", "Hello 世界 € 😀")
         .await;
     assert_eq!(status, CommandStatus::Ok);
 
@@ -223,7 +246,7 @@ async fn a_message_from_another_operator_lands_in_the_local_smsc() {
     assert_eq!(taken.len(), 1);
     assert_eq!(taken[0].source, "4155550118");
     assert_eq!(taken[0].destination, "7025550100");
-    assert_eq!(taken[0].text, "Hello 世界 €");
+    assert_eq!(taken[0].text, "Hello 世界 € 😀");
 }
 
 #[tokio::test]
@@ -259,4 +282,18 @@ async fn nothing_can_be_submitted_before_the_link_is_up() {
         sink,
     );
     assert!(!link.is_available());
+}
+
+#[tokio::test]
+async fn an_invalid_incoming_payload_is_rejected_permanently() {
+    let sink = Arc::new(Collector {
+        invalid_payload: true,
+        ..Collector::default()
+    });
+    let (link, listener, password) = link(sink.clone()).await;
+    let mut hub = FakeHub::accept(listener, &password).await;
+    wait_bound(&link).await;
+    let status = hub.deliver("4155550118", "7025550100", "too long").await;
+    assert_eq!(status, CommandStatus::InvalidMsgLength);
+    assert!(sink.taken.lock().unwrap().is_empty());
 }

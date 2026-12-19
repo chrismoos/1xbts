@@ -16,6 +16,17 @@
     "mode": "open",
     "register_policy": "subscriber_only"
   },
+  "redirect_roamers": {
+    "enabled": false,
+    "home_imsi_prefixes": [],
+    "return_if_fail": true,
+    "target": {
+      "band_class": 1,
+      "expected_sid": 0,
+      "expected_nid": 65535,
+      "channels": []
+    }
+  },
   "voice": {
     "gateway": {
       "enabled": true,
@@ -33,7 +44,47 @@
     "media_ringback_type": "nanp",
     "answer_delay_ms": 3000,
     "voice_bearer_bind_ip": "127.0.0.1",
-    "supported_service_options": [32768, 3, 17, 68, 73]
+    "supported_service_options": [32768, 3, 17, 68, 73],
+    "call_waiting": {
+      "enabled": true,
+      "no_answer_timeout_ms": 30000,
+      "inband_tone": false,
+      "cancel_feature_code": "*70"
+    },
+    "three_way_calling": {
+      "enabled": true
+    },
+    "hold_source": "silence",
+    "message_waiting": {
+      "enabled": true,
+      "vmn_sms": false,
+      "vmn_originating_number": "",
+      "display_text": ""
+    },
+    "feature_codes": {
+      "enabled": true,
+      "forward_all_on": "*72",
+      "forward_all_off": ["*720", "*73"],
+      "forward_busy_on": "*90",
+      "forward_busy_off": ["*900"],
+      "forward_no_answer_on": "*92",
+      "forward_no_answer_off": ["*920"],
+      "voicemail_modifier": "8",
+      "hide_caller_id_once": "*67",
+      "show_caller_id_once": "*82",
+      "voicemail_retrieve": "*86"
+    },
+    "forwarding": {
+      "enabled": true,
+      "default_no_answer_seconds": 20,
+      "reminder_ring": false
+    },
+    "voicemail": {
+      "enabled": false,
+      "deposit_number": "",
+      "access_number": "",
+      "dial_own_number_for_mailbox": true
+    }
   },
   "welcome_sms": {
     "enabled": true,
@@ -72,5 +123,9 @@
       "prl": false,
       "a_key": false
     }
+  },
+  "vlr": {
+    "missed_registrations": 2,
+    "inactive_after_secs": 0
   }
 }

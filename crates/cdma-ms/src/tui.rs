@@ -23,8 +23,8 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use cdma_ms::config::MsNodeConfig;
 use cdma_ms::grpc::proto::{
-    Diagnostics, MsState, OriginateRequest, PowerOnRequest, ScanChannelSpec, ScanMode,
-    SendDtmfBurstRequest, SendSmsRequest, SetRxGainRequest, StartScanRequest,
+    Diagnostics, FlashRequest, MsState, OriginateRequest, PowerOnRequest, ScanChannelSpec,
+    ScanMode, SendDtmfBurstRequest, SendSmsRequest, SetRxGainRequest, StartScanRequest,
     ms_service_client::MsServiceClient,
 };
 use tokio::sync::mpsc;
@@ -145,6 +145,7 @@ command                       usage
                               evrc-wb, or qcelp-13k (default evrc-a)
   answer                      answer a ringing mobile-terminated call
   dtmf <digits>               send a DTMF burst during a voice call (0–9, *, #)
+  flash [digits]              send a flash during a voice call (answers or swaps a waiting call)
   hangup                      release the active traffic channel
   clear                       clear shell scrollback
   help                        show this command reference
@@ -951,6 +952,13 @@ async fn run_command(app: &mut App, client: &mut MsServiceClient<Channel>, cmd: 
             .answer(())
             .await
             .map(|_| "answered incoming call".into())
+            .map_err(|e| e.message().to_string()),
+        "flash" => client
+            .flash(FlashRequest {
+                digits: rest.concat(),
+            })
+            .await
+            .map(|_| "flash queued".into())
             .map_err(|e| e.message().to_string()),
         "dtmf" => match rest.as_slice() {
             [digits] => client

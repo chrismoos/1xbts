@@ -12,8 +12,145 @@ import { Timestamp } from "../../google/protobuf/timestamp";
 
 export const protobufPackage = "smsc.v1";
 
+export enum SmsTextEncoding {
+  SMS_TEXT_ENCODING_AUTO = 0,
+  SMS_TEXT_ENCODING_ASCII = 1,
+  SMS_TEXT_ENCODING_LATIN = 2,
+  SMS_TEXT_ENCODING_UNICODE = 3,
+  SMS_TEXT_ENCODING_GSM7 = 4,
+  UNRECOGNIZED = -1,
+}
+
+export function smsTextEncodingFromJSON(object: any): SmsTextEncoding {
+  switch (object) {
+    case 0:
+    case "SMS_TEXT_ENCODING_AUTO":
+      return SmsTextEncoding.SMS_TEXT_ENCODING_AUTO;
+    case 1:
+    case "SMS_TEXT_ENCODING_ASCII":
+      return SmsTextEncoding.SMS_TEXT_ENCODING_ASCII;
+    case 2:
+    case "SMS_TEXT_ENCODING_LATIN":
+      return SmsTextEncoding.SMS_TEXT_ENCODING_LATIN;
+    case 3:
+    case "SMS_TEXT_ENCODING_UNICODE":
+      return SmsTextEncoding.SMS_TEXT_ENCODING_UNICODE;
+    case 4:
+    case "SMS_TEXT_ENCODING_GSM7":
+      return SmsTextEncoding.SMS_TEXT_ENCODING_GSM7;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SmsTextEncoding.UNRECOGNIZED;
+  }
+}
+
+export function smsTextEncodingToJSON(object: SmsTextEncoding): string {
+  switch (object) {
+    case SmsTextEncoding.SMS_TEXT_ENCODING_AUTO:
+      return "SMS_TEXT_ENCODING_AUTO";
+    case SmsTextEncoding.SMS_TEXT_ENCODING_ASCII:
+      return "SMS_TEXT_ENCODING_ASCII";
+    case SmsTextEncoding.SMS_TEXT_ENCODING_LATIN:
+      return "SMS_TEXT_ENCODING_LATIN";
+    case SmsTextEncoding.SMS_TEXT_ENCODING_UNICODE:
+      return "SMS_TEXT_ENCODING_UNICODE";
+    case SmsTextEncoding.SMS_TEXT_ENCODING_GSM7:
+      return "SMS_TEXT_ENCODING_GSM7";
+    case SmsTextEncoding.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum SmsConcatMethod {
+  SMS_CONCAT_METHOD_UNSPECIFIED = 0,
+  SMS_CONCAT_METHOD_HEADER = 1,
+  SMS_CONCAT_METHOD_TEXT_PREFIX = 2,
+  SMS_CONCAT_METHOD_OFF = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function smsConcatMethodFromJSON(object: any): SmsConcatMethod {
+  switch (object) {
+    case 0:
+    case "SMS_CONCAT_METHOD_UNSPECIFIED":
+      return SmsConcatMethod.SMS_CONCAT_METHOD_UNSPECIFIED;
+    case 1:
+    case "SMS_CONCAT_METHOD_HEADER":
+      return SmsConcatMethod.SMS_CONCAT_METHOD_HEADER;
+    case 2:
+    case "SMS_CONCAT_METHOD_TEXT_PREFIX":
+      return SmsConcatMethod.SMS_CONCAT_METHOD_TEXT_PREFIX;
+    case 3:
+    case "SMS_CONCAT_METHOD_OFF":
+      return SmsConcatMethod.SMS_CONCAT_METHOD_OFF;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SmsConcatMethod.UNRECOGNIZED;
+  }
+}
+
+export function smsConcatMethodToJSON(object: SmsConcatMethod): string {
+  switch (object) {
+    case SmsConcatMethod.SMS_CONCAT_METHOD_UNSPECIFIED:
+      return "SMS_CONCAT_METHOD_UNSPECIFIED";
+    case SmsConcatMethod.SMS_CONCAT_METHOD_HEADER:
+      return "SMS_CONCAT_METHOD_HEADER";
+    case SmsConcatMethod.SMS_CONCAT_METHOD_TEXT_PREFIX:
+      return "SMS_CONCAT_METHOD_TEXT_PREFIX";
+    case SmsConcatMethod.SMS_CONCAT_METHOD_OFF:
+      return "SMS_CONCAT_METHOD_OFF";
+    case SmsConcatMethod.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum SmsUnencodablePolicy {
+  SMS_UNENCODABLE_POLICY_REJECT = 0,
+  SMS_UNENCODABLE_POLICY_REPLACE = 1,
+  UNRECOGNIZED = -1,
+}
+
+export function smsUnencodablePolicyFromJSON(object: any): SmsUnencodablePolicy {
+  switch (object) {
+    case 0:
+    case "SMS_UNENCODABLE_POLICY_REJECT":
+      return SmsUnencodablePolicy.SMS_UNENCODABLE_POLICY_REJECT;
+    case 1:
+    case "SMS_UNENCODABLE_POLICY_REPLACE":
+      return SmsUnencodablePolicy.SMS_UNENCODABLE_POLICY_REPLACE;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return SmsUnencodablePolicy.UNRECOGNIZED;
+  }
+}
+
+export function smsUnencodablePolicyToJSON(object: SmsUnencodablePolicy): string {
+  switch (object) {
+    case SmsUnencodablePolicy.SMS_UNENCODABLE_POLICY_REJECT:
+      return "SMS_UNENCODABLE_POLICY_REJECT";
+    case SmsUnencodablePolicy.SMS_UNENCODABLE_POLICY_REPLACE:
+      return "SMS_UNENCODABLE_POLICY_REPLACE";
+    case SmsUnencodablePolicy.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** SMS submission accepted by the SMSC. */
 export interface SmsSubmission {
+  options: BearerOptions | undefined;
+  mtEncoding?: number | undefined;
+  mtSegmentsTotal?: number | undefined;
+  mtSegmentsDone: number;
+  mtMessageType: number;
+  moEncoding?: number | undefined;
+  ackOfSmsId?: string | undefined;
+  degraded: boolean;
   /** UUID */
   smsId: string;
   originatingNumber: string;
@@ -39,7 +176,7 @@ export interface SmsSubmission {
     | undefined;
   /**
    * C.S0015-B teleservice ID. Defaults to 0x1002 (WMT) when not set.
-   * 0x1004 (CATPT) selects WAP Push delivery used by MMS M-Notification.ind.
+   * 0x1004 (WAP) selects WAP Push delivery used by MMS M-Notification.ind.
    */
   teleserviceId?:
     | number
@@ -84,6 +221,10 @@ export interface MoSmsFingerprint {
 
 /** Creates an SMS submission for later routing and delivery. */
 export interface CreateSmsSubmissionRequest {
+  options: BearerOptions | undefined;
+  mtMessageType: number;
+  ackOfSmsId?: string | undefined;
+  moEncoding?: number | undefined;
   originatingNumber: string;
   /** set one of the three destination fields */
   destinationNumber?: string | undefined;
@@ -115,6 +256,10 @@ export interface CreateSmsSubmissionResponse {
 
 /** Creates an MO SMS submission or returns a recent matching duplicate. */
 export interface CreateOrGetRecentMoSubmissionRequest {
+  options: BearerOptions | undefined;
+  teleserviceId?: number | undefined;
+  rawUserData?: Uint8Array | undefined;
+  moEncoding?: number | undefined;
   originatingNumber: string;
   destinationNumber: string;
   text: string;
@@ -199,6 +344,12 @@ export interface UpdateDestinationSubscriberRequest {
 }
 
 export interface SubmitMoRequest {
+  rawBearerData: Uint8Array;
+  options: BearerOptions | undefined;
+  encoding?: number | undefined;
+  concat: ConcatPart | undefined;
+  bearerMessageType: number;
+  headerInd: boolean;
   originatingNumber: string;
   destinationNumber: string;
   text: string;
@@ -218,6 +369,7 @@ export interface SubmitMoResponse {
 }
 
 export interface SubmitMtRequest {
+  options: BearerOptions | undefined;
   originatingNumber: string;
   number?: string | undefined;
   esn?: number | undefined;
@@ -247,6 +399,11 @@ export interface DeliveryTarget {
 }
 
 export interface DeliveryCommand {
+  segments: MtSegment[];
+  segmentsDone: number;
+  requestTransportAck: boolean;
+  trafficChannelMinSegments: number;
+  transportAckTimeoutSecs: number;
   smsId: string;
   target: DeliveryTarget | undefined;
   originatingNumber: string;
@@ -260,6 +417,8 @@ export interface DeliveryCommand {
 }
 
 export interface DeliveryOutcome {
+  rejectedEncoding?: number | undefined;
+  segmentsDelivered: number;
   smsId: string;
   result: DeliveryOutcome_Result;
   detail?:
@@ -274,6 +433,7 @@ export enum DeliveryOutcome_Result {
   RESULT_DELIVERED = 1,
   RESULT_NOT_REACHABLE = 2,
   RESULT_FAILED = 3,
+  RESULT_SEGMENT_DELIVERED = 4,
   UNRECOGNIZED = -1,
 }
 
@@ -291,6 +451,9 @@ export function deliveryOutcome_ResultFromJSON(object: any): DeliveryOutcome_Res
     case 3:
     case "RESULT_FAILED":
       return DeliveryOutcome_Result.RESULT_FAILED;
+    case 4:
+    case "RESULT_SEGMENT_DELIVERED":
+      return DeliveryOutcome_Result.RESULT_SEGMENT_DELIVERED;
     case -1:
     case "UNRECOGNIZED":
     default:
@@ -308,14 +471,96 @@ export function deliveryOutcome_ResultToJSON(object: DeliveryOutcome_Result): st
       return "RESULT_NOT_REACHABLE";
     case DeliveryOutcome_Result.RESULT_FAILED:
       return "RESULT_FAILED";
+    case DeliveryOutcome_Result.RESULT_SEGMENT_DELIVERED:
+      return "RESULT_SEGMENT_DELIVERED";
     case DeliveryOutcome_Result.UNRECOGNIZED:
     default:
       return "UNRECOGNIZED";
   }
 }
 
+export interface BearerOptions {
+  textEncoding?: SmsTextEncoding | undefined;
+  concat?: SmsConcatMethod | undefined;
+  unencodable?: SmsUnencodablePolicy | undefined;
+  priority?: number | undefined;
+  privacy?: number | undefined;
+  callbackNumber?: string | undefined;
+  language?: number | undefined;
+  alertPriority?: number | undefined;
+  displayMode?: number | undefined;
+  userAckRequested: boolean;
+  readAckRequested: boolean;
+  deliveryAckRequested: boolean;
+  userResponseCode?: number | undefined;
+  originMessageId?: number | undefined;
+  expiresAt: Date | undefined;
+  notBefore: Date | undefined;
+  messageStatusClass?: number | undefined;
+  messageStatusCode?: number | undefined;
+  headerInd: boolean;
+  categories: CategoryProgram[];
+  categoryEncoding?:
+    | number
+    | undefined;
+  /**
+   * Number of Messages (C.S0015-B 4.5.12), as for a Voice Mail Notification.
+   * Counts above 99 are sent as 99.
+   */
+  numberOfMessages?: number | undefined;
+}
+
+export interface CategoryProgram {
+  operation: number;
+  category: number;
+  language: number;
+  maxMessages: number;
+  alert: number;
+  name: string;
+}
+
+export interface ConcatPart {
+  reference: number;
+  total: number;
+  sequence: number;
+}
+
+export interface MtSegment {
+  teleserviceId: number;
+  bearerData: Uint8Array;
+}
+
+export interface PreviewMtEncodingRequest {
+  text: string;
+  options: BearerOptions | undefined;
+  originatingNumber: string;
+}
+
+export interface PreviewMtEncodingResponse {
+  encoding: number;
+  segments: number;
+  characters: number;
+  degraded: boolean;
+  fieldsPerSegment: number[];
+}
+
+export interface ProgramSmsCategoriesRequest {
+  originatingNumber: string;
+  destinationNumber: string;
+  categories: CategoryProgram[];
+  encoding: number;
+}
+
 function createBaseSmsSubmission(): SmsSubmission {
   return {
+    options: undefined,
+    mtEncoding: undefined,
+    mtSegmentsTotal: undefined,
+    mtSegmentsDone: 0,
+    mtMessageType: 0,
+    moEncoding: undefined,
+    ackOfSmsId: undefined,
+    degraded: false,
     smsId: "",
     originatingNumber: "",
     destinationNumber: undefined,
@@ -337,6 +582,30 @@ function createBaseSmsSubmission(): SmsSubmission {
 
 export const SmsSubmission: MessageFns<SmsSubmission> = {
   encode(message: SmsSubmission, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(138).fork()).join();
+    }
+    if (message.mtEncoding !== undefined) {
+      writer.uint32(144).uint32(message.mtEncoding);
+    }
+    if (message.mtSegmentsTotal !== undefined) {
+      writer.uint32(152).uint32(message.mtSegmentsTotal);
+    }
+    if (message.mtSegmentsDone !== 0) {
+      writer.uint32(160).uint32(message.mtSegmentsDone);
+    }
+    if (message.mtMessageType !== 0) {
+      writer.uint32(168).uint32(message.mtMessageType);
+    }
+    if (message.moEncoding !== undefined) {
+      writer.uint32(176).uint32(message.moEncoding);
+    }
+    if (message.ackOfSmsId !== undefined) {
+      writer.uint32(186).string(message.ackOfSmsId);
+    }
+    if (message.degraded !== false) {
+      writer.uint32(192).bool(message.degraded);
+    }
     if (message.smsId !== "") {
       writer.uint32(10).string(message.smsId);
     }
@@ -395,6 +664,70 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 17: {
+          if (tag !== 138) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
+        case 18: {
+          if (tag !== 144) {
+            break;
+          }
+
+          message.mtEncoding = reader.uint32();
+          continue;
+        }
+        case 19: {
+          if (tag !== 152) {
+            break;
+          }
+
+          message.mtSegmentsTotal = reader.uint32();
+          continue;
+        }
+        case 20: {
+          if (tag !== 160) {
+            break;
+          }
+
+          message.mtSegmentsDone = reader.uint32();
+          continue;
+        }
+        case 21: {
+          if (tag !== 168) {
+            break;
+          }
+
+          message.mtMessageType = reader.uint32();
+          continue;
+        }
+        case 22: {
+          if (tag !== 176) {
+            break;
+          }
+
+          message.moEncoding = reader.uint32();
+          continue;
+        }
+        case 23: {
+          if (tag !== 186) {
+            break;
+          }
+
+          message.ackOfSmsId = reader.string();
+          continue;
+        }
+        case 24: {
+          if (tag !== 192) {
+            break;
+          }
+
+          message.degraded = reader.bool();
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -534,6 +867,38 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
 
   fromJSON(object: any): SmsSubmission {
     return {
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
+      mtEncoding: isSet(object.mtEncoding)
+        ? globalThis.Number(object.mtEncoding)
+        : isSet(object.mt_encoding)
+        ? globalThis.Number(object.mt_encoding)
+        : undefined,
+      mtSegmentsTotal: isSet(object.mtSegmentsTotal)
+        ? globalThis.Number(object.mtSegmentsTotal)
+        : isSet(object.mt_segments_total)
+        ? globalThis.Number(object.mt_segments_total)
+        : undefined,
+      mtSegmentsDone: isSet(object.mtSegmentsDone)
+        ? globalThis.Number(object.mtSegmentsDone)
+        : isSet(object.mt_segments_done)
+        ? globalThis.Number(object.mt_segments_done)
+        : 0,
+      mtMessageType: isSet(object.mtMessageType)
+        ? globalThis.Number(object.mtMessageType)
+        : isSet(object.mt_message_type)
+        ? globalThis.Number(object.mt_message_type)
+        : 0,
+      moEncoding: isSet(object.moEncoding)
+        ? globalThis.Number(object.moEncoding)
+        : isSet(object.mo_encoding)
+        ? globalThis.Number(object.mo_encoding)
+        : undefined,
+      ackOfSmsId: isSet(object.ackOfSmsId)
+        ? globalThis.String(object.ackOfSmsId)
+        : isSet(object.ack_of_sms_id)
+        ? globalThis.String(object.ack_of_sms_id)
+        : undefined,
+      degraded: isSet(object.degraded) ? globalThis.Boolean(object.degraded) : false,
       smsId: isSet(object.smsId)
         ? globalThis.String(object.smsId)
         : isSet(object.sms_id)
@@ -611,6 +976,30 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
 
   toJSON(message: SmsSubmission): unknown {
     const obj: any = {};
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
+    if (message.mtEncoding !== undefined) {
+      obj.mtEncoding = Math.round(message.mtEncoding);
+    }
+    if (message.mtSegmentsTotal !== undefined) {
+      obj.mtSegmentsTotal = Math.round(message.mtSegmentsTotal);
+    }
+    if (message.mtSegmentsDone !== 0) {
+      obj.mtSegmentsDone = Math.round(message.mtSegmentsDone);
+    }
+    if (message.mtMessageType !== 0) {
+      obj.mtMessageType = Math.round(message.mtMessageType);
+    }
+    if (message.moEncoding !== undefined) {
+      obj.moEncoding = Math.round(message.moEncoding);
+    }
+    if (message.ackOfSmsId !== undefined) {
+      obj.ackOfSmsId = message.ackOfSmsId;
+    }
+    if (message.degraded !== false) {
+      obj.degraded = message.degraded;
+    }
     if (message.smsId !== "") {
       obj.smsId = message.smsId;
     }
@@ -667,6 +1056,16 @@ export const SmsSubmission: MessageFns<SmsSubmission> = {
   },
   fromPartial(object: DeepPartial<SmsSubmission>): SmsSubmission {
     const message = createBaseSmsSubmission();
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
+    message.mtEncoding = object.mtEncoding ?? undefined;
+    message.mtSegmentsTotal = object.mtSegmentsTotal ?? undefined;
+    message.mtSegmentsDone = object.mtSegmentsDone ?? 0;
+    message.mtMessageType = object.mtMessageType ?? 0;
+    message.moEncoding = object.moEncoding ?? undefined;
+    message.ackOfSmsId = object.ackOfSmsId ?? undefined;
+    message.degraded = object.degraded ?? false;
     message.smsId = object.smsId ?? "";
     message.originatingNumber = object.originatingNumber ?? "";
     message.destinationNumber = object.destinationNumber ?? undefined;
@@ -1044,6 +1443,10 @@ export const MoSmsFingerprint: MessageFns<MoSmsFingerprint> = {
 
 function createBaseCreateSmsSubmissionRequest(): CreateSmsSubmissionRequest {
   return {
+    options: undefined,
+    mtMessageType: 0,
+    ackOfSmsId: undefined,
+    moEncoding: undefined,
     originatingNumber: "",
     destinationNumber: undefined,
     text: "",
@@ -1060,6 +1463,18 @@ function createBaseCreateSmsSubmissionRequest(): CreateSmsSubmissionRequest {
 
 export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> = {
   encode(message: CreateSmsSubmissionRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(98).fork()).join();
+    }
+    if (message.mtMessageType !== 0) {
+      writer.uint32(104).uint32(message.mtMessageType);
+    }
+    if (message.ackOfSmsId !== undefined) {
+      writer.uint32(114).string(message.ackOfSmsId);
+    }
+    if (message.moEncoding !== undefined) {
+      writer.uint32(120).uint32(message.moEncoding);
+    }
     if (message.originatingNumber !== "") {
       writer.uint32(10).string(message.originatingNumber);
     }
@@ -1103,6 +1518,38 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.mtMessageType = reader.uint32();
+          continue;
+        }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.ackOfSmsId = reader.string();
+          continue;
+        }
+        case 15: {
+          if (tag !== 120) {
+            break;
+          }
+
+          message.moEncoding = reader.uint32();
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -1202,6 +1649,22 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
 
   fromJSON(object: any): CreateSmsSubmissionRequest {
     return {
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
+      mtMessageType: isSet(object.mtMessageType)
+        ? globalThis.Number(object.mtMessageType)
+        : isSet(object.mt_message_type)
+        ? globalThis.Number(object.mt_message_type)
+        : 0,
+      ackOfSmsId: isSet(object.ackOfSmsId)
+        ? globalThis.String(object.ackOfSmsId)
+        : isSet(object.ack_of_sms_id)
+        ? globalThis.String(object.ack_of_sms_id)
+        : undefined,
+      moEncoding: isSet(object.moEncoding)
+        ? globalThis.Number(object.moEncoding)
+        : isSet(object.mo_encoding)
+        ? globalThis.Number(object.mo_encoding)
+        : undefined,
       originatingNumber: isSet(object.originatingNumber)
         ? globalThis.String(object.originatingNumber)
         : isSet(object.originating_number)
@@ -1258,6 +1721,18 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
 
   toJSON(message: CreateSmsSubmissionRequest): unknown {
     const obj: any = {};
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
+    if (message.mtMessageType !== 0) {
+      obj.mtMessageType = Math.round(message.mtMessageType);
+    }
+    if (message.ackOfSmsId !== undefined) {
+      obj.ackOfSmsId = message.ackOfSmsId;
+    }
+    if (message.moEncoding !== undefined) {
+      obj.moEncoding = Math.round(message.moEncoding);
+    }
     if (message.originatingNumber !== "") {
       obj.originatingNumber = message.originatingNumber;
     }
@@ -1299,6 +1774,12 @@ export const CreateSmsSubmissionRequest: MessageFns<CreateSmsSubmissionRequest> 
   },
   fromPartial(object: DeepPartial<CreateSmsSubmissionRequest>): CreateSmsSubmissionRequest {
     const message = createBaseCreateSmsSubmissionRequest();
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
+    message.mtMessageType = object.mtMessageType ?? 0;
+    message.ackOfSmsId = object.ackOfSmsId ?? undefined;
+    message.moEncoding = object.moEncoding ?? undefined;
     message.originatingNumber = object.originatingNumber ?? "";
     message.destinationNumber = object.destinationNumber ?? undefined;
     message.text = object.text ?? "";
@@ -1376,6 +1857,10 @@ export const CreateSmsSubmissionResponse: MessageFns<CreateSmsSubmissionResponse
 
 function createBaseCreateOrGetRecentMoSubmissionRequest(): CreateOrGetRecentMoSubmissionRequest {
   return {
+    options: undefined,
+    teleserviceId: undefined,
+    rawUserData: undefined,
+    moEncoding: undefined,
     originatingNumber: "",
     destinationNumber: "",
     text: "",
@@ -1387,6 +1872,18 @@ function createBaseCreateOrGetRecentMoSubmissionRequest(): CreateOrGetRecentMoSu
 
 export const CreateOrGetRecentMoSubmissionRequest: MessageFns<CreateOrGetRecentMoSubmissionRequest> = {
   encode(message: CreateOrGetRecentMoSubmissionRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(58).fork()).join();
+    }
+    if (message.teleserviceId !== undefined) {
+      writer.uint32(64).uint32(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      writer.uint32(74).bytes(message.rawUserData);
+    }
+    if (message.moEncoding !== undefined) {
+      writer.uint32(80).uint32(message.moEncoding);
+    }
     if (message.originatingNumber !== "") {
       writer.uint32(10).string(message.originatingNumber);
     }
@@ -1415,6 +1912,38 @@ export const CreateOrGetRecentMoSubmissionRequest: MessageFns<CreateOrGetRecentM
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 7: {
+          if (tag !== 58) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.teleserviceId = reader.uint32();
+          continue;
+        }
+        case 9: {
+          if (tag !== 74) {
+            break;
+          }
+
+          message.rawUserData = reader.bytes();
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.moEncoding = reader.uint32();
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -1474,6 +2003,22 @@ export const CreateOrGetRecentMoSubmissionRequest: MessageFns<CreateOrGetRecentM
 
   fromJSON(object: any): CreateOrGetRecentMoSubmissionRequest {
     return {
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
+      teleserviceId: isSet(object.teleserviceId)
+        ? globalThis.Number(object.teleserviceId)
+        : isSet(object.teleservice_id)
+        ? globalThis.Number(object.teleservice_id)
+        : undefined,
+      rawUserData: isSet(object.rawUserData)
+        ? bytesFromBase64(object.rawUserData)
+        : isSet(object.raw_user_data)
+        ? bytesFromBase64(object.raw_user_data)
+        : undefined,
+      moEncoding: isSet(object.moEncoding)
+        ? globalThis.Number(object.moEncoding)
+        : isSet(object.mo_encoding)
+        ? globalThis.Number(object.mo_encoding)
+        : undefined,
       originatingNumber: isSet(object.originatingNumber)
         ? globalThis.String(object.originatingNumber)
         : isSet(object.originating_number)
@@ -1501,6 +2046,18 @@ export const CreateOrGetRecentMoSubmissionRequest: MessageFns<CreateOrGetRecentM
 
   toJSON(message: CreateOrGetRecentMoSubmissionRequest): unknown {
     const obj: any = {};
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
+    if (message.teleserviceId !== undefined) {
+      obj.teleserviceId = Math.round(message.teleserviceId);
+    }
+    if (message.rawUserData !== undefined) {
+      obj.rawUserData = base64FromBytes(message.rawUserData);
+    }
+    if (message.moEncoding !== undefined) {
+      obj.moEncoding = Math.round(message.moEncoding);
+    }
     if (message.originatingNumber !== "") {
       obj.originatingNumber = message.originatingNumber;
     }
@@ -1527,6 +2084,12 @@ export const CreateOrGetRecentMoSubmissionRequest: MessageFns<CreateOrGetRecentM
   },
   fromPartial(object: DeepPartial<CreateOrGetRecentMoSubmissionRequest>): CreateOrGetRecentMoSubmissionRequest {
     const message = createBaseCreateOrGetRecentMoSubmissionRequest();
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
+    message.teleserviceId = object.teleserviceId ?? undefined;
+    message.rawUserData = object.rawUserData ?? undefined;
+    message.moEncoding = object.moEncoding ?? undefined;
     message.originatingNumber = object.originatingNumber ?? "";
     message.destinationNumber = object.destinationNumber ?? "";
     message.text = object.text ?? "";
@@ -2571,6 +3134,12 @@ export const UpdateDestinationSubscriberRequest: MessageFns<UpdateDestinationSub
 
 function createBaseSubmitMoRequest(): SubmitMoRequest {
   return {
+    rawBearerData: new Uint8Array(0),
+    options: undefined,
+    encoding: undefined,
+    concat: undefined,
+    bearerMessageType: 0,
+    headerInd: false,
     originatingNumber: "",
     destinationNumber: "",
     text: "",
@@ -2583,6 +3152,24 @@ function createBaseSubmitMoRequest(): SubmitMoRequest {
 
 export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
   encode(message: SubmitMoRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.rawBearerData.length !== 0) {
+      writer.uint32(106).bytes(message.rawBearerData);
+    }
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(66).fork()).join();
+    }
+    if (message.encoding !== undefined) {
+      writer.uint32(72).uint32(message.encoding);
+    }
+    if (message.concat !== undefined) {
+      ConcatPart.encode(message.concat, writer.uint32(82).fork()).join();
+    }
+    if (message.bearerMessageType !== 0) {
+      writer.uint32(88).uint32(message.bearerMessageType);
+    }
+    if (message.headerInd !== false) {
+      writer.uint32(96).bool(message.headerInd);
+    }
     if (message.originatingNumber !== "") {
       writer.uint32(10).string(message.originatingNumber);
     }
@@ -2614,6 +3201,54 @@ export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.rawBearerData = reader.bytes();
+          continue;
+        }
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.encoding = reader.uint32();
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.concat = ConcatPart.decode(reader, reader.uint32());
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.bearerMessageType = reader.uint32();
+          continue;
+        }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.headerInd = reader.bool();
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -2681,6 +3316,24 @@ export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
 
   fromJSON(object: any): SubmitMoRequest {
     return {
+      rawBearerData: isSet(object.rawBearerData)
+        ? bytesFromBase64(object.rawBearerData)
+        : isSet(object.raw_bearer_data)
+        ? bytesFromBase64(object.raw_bearer_data)
+        : new Uint8Array(0),
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
+      encoding: isSet(object.encoding) ? globalThis.Number(object.encoding) : undefined,
+      concat: isSet(object.concat) ? ConcatPart.fromJSON(object.concat) : undefined,
+      bearerMessageType: isSet(object.bearerMessageType)
+        ? globalThis.Number(object.bearerMessageType)
+        : isSet(object.bearer_message_type)
+        ? globalThis.Number(object.bearer_message_type)
+        : 0,
+      headerInd: isSet(object.headerInd)
+        ? globalThis.Boolean(object.headerInd)
+        : isSet(object.header_ind)
+        ? globalThis.Boolean(object.header_ind)
+        : false,
       originatingNumber: isSet(object.originatingNumber)
         ? globalThis.String(object.originatingNumber)
         : isSet(object.originating_number)
@@ -2713,6 +3366,24 @@ export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
 
   toJSON(message: SubmitMoRequest): unknown {
     const obj: any = {};
+    if (message.rawBearerData.length !== 0) {
+      obj.rawBearerData = base64FromBytes(message.rawBearerData);
+    }
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
+    if (message.encoding !== undefined) {
+      obj.encoding = Math.round(message.encoding);
+    }
+    if (message.concat !== undefined) {
+      obj.concat = ConcatPart.toJSON(message.concat);
+    }
+    if (message.bearerMessageType !== 0) {
+      obj.bearerMessageType = Math.round(message.bearerMessageType);
+    }
+    if (message.headerInd !== false) {
+      obj.headerInd = message.headerInd;
+    }
     if (message.originatingNumber !== "") {
       obj.originatingNumber = message.originatingNumber;
     }
@@ -2742,6 +3413,16 @@ export const SubmitMoRequest: MessageFns<SubmitMoRequest> = {
   },
   fromPartial(object: DeepPartial<SubmitMoRequest>): SubmitMoRequest {
     const message = createBaseSubmitMoRequest();
+    message.rawBearerData = object.rawBearerData ?? new Uint8Array(0);
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
+    message.encoding = object.encoding ?? undefined;
+    message.concat = (object.concat !== undefined && object.concat !== null)
+      ? ConcatPart.fromPartial(object.concat)
+      : undefined;
+    message.bearerMessageType = object.bearerMessageType ?? 0;
+    message.headerInd = object.headerInd ?? false;
     message.originatingNumber = object.originatingNumber ?? "";
     message.destinationNumber = object.destinationNumber ?? "";
     message.text = object.text ?? "";
@@ -2837,6 +3518,7 @@ export const SubmitMoResponse: MessageFns<SubmitMoResponse> = {
 
 function createBaseSubmitMtRequest(): SubmitMtRequest {
   return {
+    options: undefined,
     originatingNumber: "",
     number: undefined,
     esn: undefined,
@@ -2852,6 +3534,9 @@ function createBaseSubmitMtRequest(): SubmitMtRequest {
 
 export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
   encode(message: SubmitMtRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(90).fork()).join();
+    }
     if (message.originatingNumber !== "") {
       writer.uint32(10).string(message.originatingNumber);
     }
@@ -2892,6 +3577,14 @@ export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 11: {
+          if (tag !== 90) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -2983,6 +3676,7 @@ export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
 
   fromJSON(object: any): SubmitMtRequest {
     return {
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
       originatingNumber: isSet(object.originatingNumber)
         ? globalThis.String(object.originatingNumber)
         : isSet(object.originating_number)
@@ -3022,6 +3716,9 @@ export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
 
   toJSON(message: SubmitMtRequest): unknown {
     const obj: any = {};
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
     if (message.originatingNumber !== "") {
       obj.originatingNumber = message.originatingNumber;
     }
@@ -3060,6 +3757,9 @@ export const SubmitMtRequest: MessageFns<SubmitMtRequest> = {
   },
   fromPartial(object: DeepPartial<SubmitMtRequest>): SubmitMtRequest {
     const message = createBaseSubmitMtRequest();
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
     message.originatingNumber = object.originatingNumber ?? "";
     message.number = object.number ?? undefined;
     message.esn = object.esn ?? undefined;
@@ -3236,6 +3936,11 @@ export const DeliveryTarget: MessageFns<DeliveryTarget> = {
 
 function createBaseDeliveryCommand(): DeliveryCommand {
   return {
+    segments: [],
+    segmentsDone: 0,
+    requestTransportAck: false,
+    trafficChannelMinSegments: 0,
+    transportAckTimeoutSecs: 0,
     smsId: "",
     target: undefined,
     originatingNumber: "",
@@ -3248,6 +3953,21 @@ function createBaseDeliveryCommand(): DeliveryCommand {
 
 export const DeliveryCommand: MessageFns<DeliveryCommand> = {
   encode(message: DeliveryCommand, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.segments) {
+      MtSegment.encode(v!, writer.uint32(66).fork()).join();
+    }
+    if (message.segmentsDone !== 0) {
+      writer.uint32(72).uint32(message.segmentsDone);
+    }
+    if (message.requestTransportAck !== false) {
+      writer.uint32(80).bool(message.requestTransportAck);
+    }
+    if (message.trafficChannelMinSegments !== 0) {
+      writer.uint32(88).uint32(message.trafficChannelMinSegments);
+    }
+    if (message.transportAckTimeoutSecs !== 0) {
+      writer.uint32(96).uint64(message.transportAckTimeoutSecs);
+    }
     if (message.smsId !== "") {
       writer.uint32(10).string(message.smsId);
     }
@@ -3279,6 +3999,46 @@ export const DeliveryCommand: MessageFns<DeliveryCommand> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 8: {
+          if (tag !== 66) {
+            break;
+          }
+
+          message.segments.push(MtSegment.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.segmentsDone = reader.uint32();
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.requestTransportAck = reader.bool();
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.trafficChannelMinSegments = reader.uint32();
+          continue;
+        }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.transportAckTimeoutSecs = longToNumber(reader.uint64());
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -3346,6 +4106,29 @@ export const DeliveryCommand: MessageFns<DeliveryCommand> = {
 
   fromJSON(object: any): DeliveryCommand {
     return {
+      segments: globalThis.Array.isArray(object?.segments)
+        ? object.segments.map((e: any) => MtSegment.fromJSON(e))
+        : [],
+      segmentsDone: isSet(object.segmentsDone)
+        ? globalThis.Number(object.segmentsDone)
+        : isSet(object.segments_done)
+        ? globalThis.Number(object.segments_done)
+        : 0,
+      requestTransportAck: isSet(object.requestTransportAck)
+        ? globalThis.Boolean(object.requestTransportAck)
+        : isSet(object.request_transport_ack)
+        ? globalThis.Boolean(object.request_transport_ack)
+        : false,
+      trafficChannelMinSegments: isSet(object.trafficChannelMinSegments)
+        ? globalThis.Number(object.trafficChannelMinSegments)
+        : isSet(object.traffic_channel_min_segments)
+        ? globalThis.Number(object.traffic_channel_min_segments)
+        : 0,
+      transportAckTimeoutSecs: isSet(object.transportAckTimeoutSecs)
+        ? globalThis.Number(object.transportAckTimeoutSecs)
+        : isSet(object.transport_ack_timeout_secs)
+        ? globalThis.Number(object.transport_ack_timeout_secs)
+        : 0,
       smsId: isSet(object.smsId)
         ? globalThis.String(object.smsId)
         : isSet(object.sms_id)
@@ -3378,6 +4161,21 @@ export const DeliveryCommand: MessageFns<DeliveryCommand> = {
 
   toJSON(message: DeliveryCommand): unknown {
     const obj: any = {};
+    if (message.segments?.length) {
+      obj.segments = message.segments.map((e) => MtSegment.toJSON(e));
+    }
+    if (message.segmentsDone !== 0) {
+      obj.segmentsDone = Math.round(message.segmentsDone);
+    }
+    if (message.requestTransportAck !== false) {
+      obj.requestTransportAck = message.requestTransportAck;
+    }
+    if (message.trafficChannelMinSegments !== 0) {
+      obj.trafficChannelMinSegments = Math.round(message.trafficChannelMinSegments);
+    }
+    if (message.transportAckTimeoutSecs !== 0) {
+      obj.transportAckTimeoutSecs = Math.round(message.transportAckTimeoutSecs);
+    }
     if (message.smsId !== "") {
       obj.smsId = message.smsId;
     }
@@ -3407,6 +4205,11 @@ export const DeliveryCommand: MessageFns<DeliveryCommand> = {
   },
   fromPartial(object: DeepPartial<DeliveryCommand>): DeliveryCommand {
     const message = createBaseDeliveryCommand();
+    message.segments = object.segments?.map((e) => MtSegment.fromPartial(e)) || [];
+    message.segmentsDone = object.segmentsDone ?? 0;
+    message.requestTransportAck = object.requestTransportAck ?? false;
+    message.trafficChannelMinSegments = object.trafficChannelMinSegments ?? 0;
+    message.transportAckTimeoutSecs = object.transportAckTimeoutSecs ?? 0;
     message.smsId = object.smsId ?? "";
     message.target = (object.target !== undefined && object.target !== null)
       ? DeliveryTarget.fromPartial(object.target)
@@ -3421,11 +4224,17 @@ export const DeliveryCommand: MessageFns<DeliveryCommand> = {
 };
 
 function createBaseDeliveryOutcome(): DeliveryOutcome {
-  return { smsId: "", result: 0, detail: undefined, attemptId: "" };
+  return { rejectedEncoding: undefined, segmentsDelivered: 0, smsId: "", result: 0, detail: undefined, attemptId: "" };
 }
 
 export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
   encode(message: DeliveryOutcome, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.rejectedEncoding !== undefined) {
+      writer.uint32(48).uint32(message.rejectedEncoding);
+    }
+    if (message.segmentsDelivered !== 0) {
+      writer.uint32(40).uint32(message.segmentsDelivered);
+    }
     if (message.smsId !== "") {
       writer.uint32(10).string(message.smsId);
     }
@@ -3448,6 +4257,22 @@ export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
     while (reader.pos < end) {
       const tag = reader.uint32();
       switch (tag >>> 3) {
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.rejectedEncoding = reader.uint32();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.segmentsDelivered = reader.uint32();
+          continue;
+        }
         case 1: {
           if (tag !== 10) {
             break;
@@ -3491,6 +4316,16 @@ export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
 
   fromJSON(object: any): DeliveryOutcome {
     return {
+      rejectedEncoding: isSet(object.rejectedEncoding)
+        ? globalThis.Number(object.rejectedEncoding)
+        : isSet(object.rejected_encoding)
+        ? globalThis.Number(object.rejected_encoding)
+        : undefined,
+      segmentsDelivered: isSet(object.segmentsDelivered)
+        ? globalThis.Number(object.segmentsDelivered)
+        : isSet(object.segments_delivered)
+        ? globalThis.Number(object.segments_delivered)
+        : 0,
       smsId: isSet(object.smsId)
         ? globalThis.String(object.smsId)
         : isSet(object.sms_id)
@@ -3508,6 +4343,12 @@ export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
 
   toJSON(message: DeliveryOutcome): unknown {
     const obj: any = {};
+    if (message.rejectedEncoding !== undefined) {
+      obj.rejectedEncoding = Math.round(message.rejectedEncoding);
+    }
+    if (message.segmentsDelivered !== 0) {
+      obj.segmentsDelivered = Math.round(message.segmentsDelivered);
+    }
     if (message.smsId !== "") {
       obj.smsId = message.smsId;
     }
@@ -3528,10 +4369,1173 @@ export const DeliveryOutcome: MessageFns<DeliveryOutcome> = {
   },
   fromPartial(object: DeepPartial<DeliveryOutcome>): DeliveryOutcome {
     const message = createBaseDeliveryOutcome();
+    message.rejectedEncoding = object.rejectedEncoding ?? undefined;
+    message.segmentsDelivered = object.segmentsDelivered ?? 0;
     message.smsId = object.smsId ?? "";
     message.result = object.result ?? 0;
     message.detail = object.detail ?? undefined;
     message.attemptId = object.attemptId ?? "";
+    return message;
+  },
+};
+
+function createBaseBearerOptions(): BearerOptions {
+  return {
+    textEncoding: undefined,
+    concat: undefined,
+    unencodable: undefined,
+    priority: undefined,
+    privacy: undefined,
+    callbackNumber: undefined,
+    language: undefined,
+    alertPriority: undefined,
+    displayMode: undefined,
+    userAckRequested: false,
+    readAckRequested: false,
+    deliveryAckRequested: false,
+    userResponseCode: undefined,
+    originMessageId: undefined,
+    expiresAt: undefined,
+    notBefore: undefined,
+    messageStatusClass: undefined,
+    messageStatusCode: undefined,
+    headerInd: false,
+    categories: [],
+    categoryEncoding: undefined,
+    numberOfMessages: undefined,
+  };
+}
+
+export const BearerOptions: MessageFns<BearerOptions> = {
+  encode(message: BearerOptions, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.textEncoding !== undefined) {
+      writer.uint32(152).int32(message.textEncoding);
+    }
+    if (message.concat !== undefined) {
+      writer.uint32(160).int32(message.concat);
+    }
+    if (message.unencodable !== undefined) {
+      writer.uint32(168).int32(message.unencodable);
+    }
+    if (message.priority !== undefined) {
+      writer.uint32(8).uint32(message.priority);
+    }
+    if (message.privacy !== undefined) {
+      writer.uint32(16).uint32(message.privacy);
+    }
+    if (message.callbackNumber !== undefined) {
+      writer.uint32(26).string(message.callbackNumber);
+    }
+    if (message.language !== undefined) {
+      writer.uint32(32).uint32(message.language);
+    }
+    if (message.alertPriority !== undefined) {
+      writer.uint32(40).uint32(message.alertPriority);
+    }
+    if (message.displayMode !== undefined) {
+      writer.uint32(48).uint32(message.displayMode);
+    }
+    if (message.userAckRequested !== false) {
+      writer.uint32(56).bool(message.userAckRequested);
+    }
+    if (message.readAckRequested !== false) {
+      writer.uint32(64).bool(message.readAckRequested);
+    }
+    if (message.deliveryAckRequested !== false) {
+      writer.uint32(72).bool(message.deliveryAckRequested);
+    }
+    if (message.userResponseCode !== undefined) {
+      writer.uint32(80).uint32(message.userResponseCode);
+    }
+    if (message.originMessageId !== undefined) {
+      writer.uint32(88).uint32(message.originMessageId);
+    }
+    if (message.expiresAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.expiresAt), writer.uint32(98).fork()).join();
+    }
+    if (message.notBefore !== undefined) {
+      Timestamp.encode(toTimestamp(message.notBefore), writer.uint32(106).fork()).join();
+    }
+    if (message.messageStatusClass !== undefined) {
+      writer.uint32(112).uint32(message.messageStatusClass);
+    }
+    if (message.messageStatusCode !== undefined) {
+      writer.uint32(120).uint32(message.messageStatusCode);
+    }
+    if (message.headerInd !== false) {
+      writer.uint32(128).bool(message.headerInd);
+    }
+    for (const v of message.categories) {
+      CategoryProgram.encode(v!, writer.uint32(138).fork()).join();
+    }
+    if (message.categoryEncoding !== undefined) {
+      writer.uint32(144).uint32(message.categoryEncoding);
+    }
+    if (message.numberOfMessages !== undefined) {
+      writer.uint32(176).uint32(message.numberOfMessages);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): BearerOptions {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseBearerOptions();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 19: {
+          if (tag !== 152) {
+            break;
+          }
+
+          message.textEncoding = reader.int32() as any;
+          continue;
+        }
+        case 20: {
+          if (tag !== 160) {
+            break;
+          }
+
+          message.concat = reader.int32() as any;
+          continue;
+        }
+        case 21: {
+          if (tag !== 168) {
+            break;
+          }
+
+          message.unencodable = reader.int32() as any;
+          continue;
+        }
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.priority = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.privacy = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.callbackNumber = reader.string();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.language = reader.uint32();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.alertPriority = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.displayMode = reader.uint32();
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.userAckRequested = reader.bool();
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.readAckRequested = reader.bool();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.deliveryAckRequested = reader.bool();
+          continue;
+        }
+        case 10: {
+          if (tag !== 80) {
+            break;
+          }
+
+          message.userResponseCode = reader.uint32();
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.originMessageId = reader.uint32();
+          continue;
+        }
+        case 12: {
+          if (tag !== 98) {
+            break;
+          }
+
+          message.expiresAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 13: {
+          if (tag !== 106) {
+            break;
+          }
+
+          message.notBefore = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 14: {
+          if (tag !== 112) {
+            break;
+          }
+
+          message.messageStatusClass = reader.uint32();
+          continue;
+        }
+        case 15: {
+          if (tag !== 120) {
+            break;
+          }
+
+          message.messageStatusCode = reader.uint32();
+          continue;
+        }
+        case 16: {
+          if (tag !== 128) {
+            break;
+          }
+
+          message.headerInd = reader.bool();
+          continue;
+        }
+        case 17: {
+          if (tag !== 138) {
+            break;
+          }
+
+          message.categories.push(CategoryProgram.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 18: {
+          if (tag !== 144) {
+            break;
+          }
+
+          message.categoryEncoding = reader.uint32();
+          continue;
+        }
+        case 22: {
+          if (tag !== 176) {
+            break;
+          }
+
+          message.numberOfMessages = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): BearerOptions {
+    return {
+      textEncoding: isSet(object.textEncoding)
+        ? smsTextEncodingFromJSON(object.textEncoding)
+        : isSet(object.text_encoding)
+        ? smsTextEncodingFromJSON(object.text_encoding)
+        : undefined,
+      concat: isSet(object.concat) ? smsConcatMethodFromJSON(object.concat) : undefined,
+      unencodable: isSet(object.unencodable) ? smsUnencodablePolicyFromJSON(object.unencodable) : undefined,
+      priority: isSet(object.priority) ? globalThis.Number(object.priority) : undefined,
+      privacy: isSet(object.privacy) ? globalThis.Number(object.privacy) : undefined,
+      callbackNumber: isSet(object.callbackNumber)
+        ? globalThis.String(object.callbackNumber)
+        : isSet(object.callback_number)
+        ? globalThis.String(object.callback_number)
+        : undefined,
+      language: isSet(object.language) ? globalThis.Number(object.language) : undefined,
+      alertPriority: isSet(object.alertPriority)
+        ? globalThis.Number(object.alertPriority)
+        : isSet(object.alert_priority)
+        ? globalThis.Number(object.alert_priority)
+        : undefined,
+      displayMode: isSet(object.displayMode)
+        ? globalThis.Number(object.displayMode)
+        : isSet(object.display_mode)
+        ? globalThis.Number(object.display_mode)
+        : undefined,
+      userAckRequested: isSet(object.userAckRequested)
+        ? globalThis.Boolean(object.userAckRequested)
+        : isSet(object.user_ack_requested)
+        ? globalThis.Boolean(object.user_ack_requested)
+        : false,
+      readAckRequested: isSet(object.readAckRequested)
+        ? globalThis.Boolean(object.readAckRequested)
+        : isSet(object.read_ack_requested)
+        ? globalThis.Boolean(object.read_ack_requested)
+        : false,
+      deliveryAckRequested: isSet(object.deliveryAckRequested)
+        ? globalThis.Boolean(object.deliveryAckRequested)
+        : isSet(object.delivery_ack_requested)
+        ? globalThis.Boolean(object.delivery_ack_requested)
+        : false,
+      userResponseCode: isSet(object.userResponseCode)
+        ? globalThis.Number(object.userResponseCode)
+        : isSet(object.user_response_code)
+        ? globalThis.Number(object.user_response_code)
+        : undefined,
+      originMessageId: isSet(object.originMessageId)
+        ? globalThis.Number(object.originMessageId)
+        : isSet(object.origin_message_id)
+        ? globalThis.Number(object.origin_message_id)
+        : undefined,
+      expiresAt: isSet(object.expiresAt)
+        ? fromJsonTimestamp(object.expiresAt)
+        : isSet(object.expires_at)
+        ? fromJsonTimestamp(object.expires_at)
+        : undefined,
+      notBefore: isSet(object.notBefore)
+        ? fromJsonTimestamp(object.notBefore)
+        : isSet(object.not_before)
+        ? fromJsonTimestamp(object.not_before)
+        : undefined,
+      messageStatusClass: isSet(object.messageStatusClass)
+        ? globalThis.Number(object.messageStatusClass)
+        : isSet(object.message_status_class)
+        ? globalThis.Number(object.message_status_class)
+        : undefined,
+      messageStatusCode: isSet(object.messageStatusCode)
+        ? globalThis.Number(object.messageStatusCode)
+        : isSet(object.message_status_code)
+        ? globalThis.Number(object.message_status_code)
+        : undefined,
+      headerInd: isSet(object.headerInd)
+        ? globalThis.Boolean(object.headerInd)
+        : isSet(object.header_ind)
+        ? globalThis.Boolean(object.header_ind)
+        : false,
+      categories: globalThis.Array.isArray(object?.categories)
+        ? object.categories.map((e: any) => CategoryProgram.fromJSON(e))
+        : [],
+      categoryEncoding: isSet(object.categoryEncoding)
+        ? globalThis.Number(object.categoryEncoding)
+        : isSet(object.category_encoding)
+        ? globalThis.Number(object.category_encoding)
+        : undefined,
+      numberOfMessages: isSet(object.numberOfMessages)
+        ? globalThis.Number(object.numberOfMessages)
+        : isSet(object.number_of_messages)
+        ? globalThis.Number(object.number_of_messages)
+        : undefined,
+    };
+  },
+
+  toJSON(message: BearerOptions): unknown {
+    const obj: any = {};
+    if (message.textEncoding !== undefined) {
+      obj.textEncoding = smsTextEncodingToJSON(message.textEncoding);
+    }
+    if (message.concat !== undefined) {
+      obj.concat = smsConcatMethodToJSON(message.concat);
+    }
+    if (message.unencodable !== undefined) {
+      obj.unencodable = smsUnencodablePolicyToJSON(message.unencodable);
+    }
+    if (message.priority !== undefined) {
+      obj.priority = Math.round(message.priority);
+    }
+    if (message.privacy !== undefined) {
+      obj.privacy = Math.round(message.privacy);
+    }
+    if (message.callbackNumber !== undefined) {
+      obj.callbackNumber = message.callbackNumber;
+    }
+    if (message.language !== undefined) {
+      obj.language = Math.round(message.language);
+    }
+    if (message.alertPriority !== undefined) {
+      obj.alertPriority = Math.round(message.alertPriority);
+    }
+    if (message.displayMode !== undefined) {
+      obj.displayMode = Math.round(message.displayMode);
+    }
+    if (message.userAckRequested !== false) {
+      obj.userAckRequested = message.userAckRequested;
+    }
+    if (message.readAckRequested !== false) {
+      obj.readAckRequested = message.readAckRequested;
+    }
+    if (message.deliveryAckRequested !== false) {
+      obj.deliveryAckRequested = message.deliveryAckRequested;
+    }
+    if (message.userResponseCode !== undefined) {
+      obj.userResponseCode = Math.round(message.userResponseCode);
+    }
+    if (message.originMessageId !== undefined) {
+      obj.originMessageId = Math.round(message.originMessageId);
+    }
+    if (message.expiresAt !== undefined) {
+      obj.expiresAt = message.expiresAt.toISOString();
+    }
+    if (message.notBefore !== undefined) {
+      obj.notBefore = message.notBefore.toISOString();
+    }
+    if (message.messageStatusClass !== undefined) {
+      obj.messageStatusClass = Math.round(message.messageStatusClass);
+    }
+    if (message.messageStatusCode !== undefined) {
+      obj.messageStatusCode = Math.round(message.messageStatusCode);
+    }
+    if (message.headerInd !== false) {
+      obj.headerInd = message.headerInd;
+    }
+    if (message.categories?.length) {
+      obj.categories = message.categories.map((e) => CategoryProgram.toJSON(e));
+    }
+    if (message.categoryEncoding !== undefined) {
+      obj.categoryEncoding = Math.round(message.categoryEncoding);
+    }
+    if (message.numberOfMessages !== undefined) {
+      obj.numberOfMessages = Math.round(message.numberOfMessages);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<BearerOptions>): BearerOptions {
+    return BearerOptions.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<BearerOptions>): BearerOptions {
+    const message = createBaseBearerOptions();
+    message.textEncoding = object.textEncoding ?? undefined;
+    message.concat = object.concat ?? undefined;
+    message.unencodable = object.unencodable ?? undefined;
+    message.priority = object.priority ?? undefined;
+    message.privacy = object.privacy ?? undefined;
+    message.callbackNumber = object.callbackNumber ?? undefined;
+    message.language = object.language ?? undefined;
+    message.alertPriority = object.alertPriority ?? undefined;
+    message.displayMode = object.displayMode ?? undefined;
+    message.userAckRequested = object.userAckRequested ?? false;
+    message.readAckRequested = object.readAckRequested ?? false;
+    message.deliveryAckRequested = object.deliveryAckRequested ?? false;
+    message.userResponseCode = object.userResponseCode ?? undefined;
+    message.originMessageId = object.originMessageId ?? undefined;
+    message.expiresAt = object.expiresAt ?? undefined;
+    message.notBefore = object.notBefore ?? undefined;
+    message.messageStatusClass = object.messageStatusClass ?? undefined;
+    message.messageStatusCode = object.messageStatusCode ?? undefined;
+    message.headerInd = object.headerInd ?? false;
+    message.categories = object.categories?.map((e) => CategoryProgram.fromPartial(e)) || [];
+    message.categoryEncoding = object.categoryEncoding ?? undefined;
+    message.numberOfMessages = object.numberOfMessages ?? undefined;
+    return message;
+  },
+};
+
+function createBaseCategoryProgram(): CategoryProgram {
+  return { operation: 0, category: 0, language: 0, maxMessages: 0, alert: 0, name: "" };
+}
+
+export const CategoryProgram: MessageFns<CategoryProgram> = {
+  encode(message: CategoryProgram, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.operation !== 0) {
+      writer.uint32(8).uint32(message.operation);
+    }
+    if (message.category !== 0) {
+      writer.uint32(16).uint32(message.category);
+    }
+    if (message.language !== 0) {
+      writer.uint32(24).uint32(message.language);
+    }
+    if (message.maxMessages !== 0) {
+      writer.uint32(32).uint32(message.maxMessages);
+    }
+    if (message.alert !== 0) {
+      writer.uint32(40).uint32(message.alert);
+    }
+    if (message.name !== "") {
+      writer.uint32(50).string(message.name);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CategoryProgram {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCategoryProgram();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.operation = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.category = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.language = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.maxMessages = reader.uint32();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.alert = reader.uint32();
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.name = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CategoryProgram {
+    return {
+      operation: isSet(object.operation) ? globalThis.Number(object.operation) : 0,
+      category: isSet(object.category) ? globalThis.Number(object.category) : 0,
+      language: isSet(object.language) ? globalThis.Number(object.language) : 0,
+      maxMessages: isSet(object.maxMessages)
+        ? globalThis.Number(object.maxMessages)
+        : isSet(object.max_messages)
+        ? globalThis.Number(object.max_messages)
+        : 0,
+      alert: isSet(object.alert) ? globalThis.Number(object.alert) : 0,
+      name: isSet(object.name) ? globalThis.String(object.name) : "",
+    };
+  },
+
+  toJSON(message: CategoryProgram): unknown {
+    const obj: any = {};
+    if (message.operation !== 0) {
+      obj.operation = Math.round(message.operation);
+    }
+    if (message.category !== 0) {
+      obj.category = Math.round(message.category);
+    }
+    if (message.language !== 0) {
+      obj.language = Math.round(message.language);
+    }
+    if (message.maxMessages !== 0) {
+      obj.maxMessages = Math.round(message.maxMessages);
+    }
+    if (message.alert !== 0) {
+      obj.alert = Math.round(message.alert);
+    }
+    if (message.name !== "") {
+      obj.name = message.name;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<CategoryProgram>): CategoryProgram {
+    return CategoryProgram.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<CategoryProgram>): CategoryProgram {
+    const message = createBaseCategoryProgram();
+    message.operation = object.operation ?? 0;
+    message.category = object.category ?? 0;
+    message.language = object.language ?? 0;
+    message.maxMessages = object.maxMessages ?? 0;
+    message.alert = object.alert ?? 0;
+    message.name = object.name ?? "";
+    return message;
+  },
+};
+
+function createBaseConcatPart(): ConcatPart {
+  return { reference: 0, total: 0, sequence: 0 };
+}
+
+export const ConcatPart: MessageFns<ConcatPart> = {
+  encode(message: ConcatPart, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.reference !== 0) {
+      writer.uint32(8).uint32(message.reference);
+    }
+    if (message.total !== 0) {
+      writer.uint32(16).uint32(message.total);
+    }
+    if (message.sequence !== 0) {
+      writer.uint32(24).uint32(message.sequence);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ConcatPart {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseConcatPart();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.reference = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.total = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.sequence = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): ConcatPart {
+    return {
+      reference: isSet(object.reference) ? globalThis.Number(object.reference) : 0,
+      total: isSet(object.total) ? globalThis.Number(object.total) : 0,
+      sequence: isSet(object.sequence) ? globalThis.Number(object.sequence) : 0,
+    };
+  },
+
+  toJSON(message: ConcatPart): unknown {
+    const obj: any = {};
+    if (message.reference !== 0) {
+      obj.reference = Math.round(message.reference);
+    }
+    if (message.total !== 0) {
+      obj.total = Math.round(message.total);
+    }
+    if (message.sequence !== 0) {
+      obj.sequence = Math.round(message.sequence);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<ConcatPart>): ConcatPart {
+    return ConcatPart.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<ConcatPart>): ConcatPart {
+    const message = createBaseConcatPart();
+    message.reference = object.reference ?? 0;
+    message.total = object.total ?? 0;
+    message.sequence = object.sequence ?? 0;
+    return message;
+  },
+};
+
+function createBaseMtSegment(): MtSegment {
+  return { teleserviceId: 0, bearerData: new Uint8Array(0) };
+}
+
+export const MtSegment: MessageFns<MtSegment> = {
+  encode(message: MtSegment, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.teleserviceId !== 0) {
+      writer.uint32(8).uint32(message.teleserviceId);
+    }
+    if (message.bearerData.length !== 0) {
+      writer.uint32(18).bytes(message.bearerData);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): MtSegment {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseMtSegment();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.teleserviceId = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.bearerData = reader.bytes();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): MtSegment {
+    return {
+      teleserviceId: isSet(object.teleserviceId)
+        ? globalThis.Number(object.teleserviceId)
+        : isSet(object.teleservice_id)
+        ? globalThis.Number(object.teleservice_id)
+        : 0,
+      bearerData: isSet(object.bearerData)
+        ? bytesFromBase64(object.bearerData)
+        : isSet(object.bearer_data)
+        ? bytesFromBase64(object.bearer_data)
+        : new Uint8Array(0),
+    };
+  },
+
+  toJSON(message: MtSegment): unknown {
+    const obj: any = {};
+    if (message.teleserviceId !== 0) {
+      obj.teleserviceId = Math.round(message.teleserviceId);
+    }
+    if (message.bearerData.length !== 0) {
+      obj.bearerData = base64FromBytes(message.bearerData);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<MtSegment>): MtSegment {
+    return MtSegment.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<MtSegment>): MtSegment {
+    const message = createBaseMtSegment();
+    message.teleserviceId = object.teleserviceId ?? 0;
+    message.bearerData = object.bearerData ?? new Uint8Array(0);
+    return message;
+  },
+};
+
+function createBasePreviewMtEncodingRequest(): PreviewMtEncodingRequest {
+  return { text: "", options: undefined, originatingNumber: "" };
+}
+
+export const PreviewMtEncodingRequest: MessageFns<PreviewMtEncodingRequest> = {
+  encode(message: PreviewMtEncodingRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.text !== "") {
+      writer.uint32(10).string(message.text);
+    }
+    if (message.options !== undefined) {
+      BearerOptions.encode(message.options, writer.uint32(42).fork()).join();
+    }
+    if (message.originatingNumber !== "") {
+      writer.uint32(50).string(message.originatingNumber);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PreviewMtEncodingRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBasePreviewMtEncodingRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.text = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 42) {
+            break;
+          }
+
+          message.options = BearerOptions.decode(reader, reader.uint32());
+          continue;
+        }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.originatingNumber = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): PreviewMtEncodingRequest {
+    return {
+      text: isSet(object.text) ? globalThis.String(object.text) : "",
+      options: isSet(object.options) ? BearerOptions.fromJSON(object.options) : undefined,
+      originatingNumber: isSet(object.originatingNumber)
+        ? globalThis.String(object.originatingNumber)
+        : isSet(object.originating_number)
+        ? globalThis.String(object.originating_number)
+        : "",
+    };
+  },
+
+  toJSON(message: PreviewMtEncodingRequest): unknown {
+    const obj: any = {};
+    if (message.text !== "") {
+      obj.text = message.text;
+    }
+    if (message.options !== undefined) {
+      obj.options = BearerOptions.toJSON(message.options);
+    }
+    if (message.originatingNumber !== "") {
+      obj.originatingNumber = message.originatingNumber;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<PreviewMtEncodingRequest>): PreviewMtEncodingRequest {
+    return PreviewMtEncodingRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<PreviewMtEncodingRequest>): PreviewMtEncodingRequest {
+    const message = createBasePreviewMtEncodingRequest();
+    message.text = object.text ?? "";
+    message.options = (object.options !== undefined && object.options !== null)
+      ? BearerOptions.fromPartial(object.options)
+      : undefined;
+    message.originatingNumber = object.originatingNumber ?? "";
+    return message;
+  },
+};
+
+function createBasePreviewMtEncodingResponse(): PreviewMtEncodingResponse {
+  return { encoding: 0, segments: 0, characters: 0, degraded: false, fieldsPerSegment: [] };
+}
+
+export const PreviewMtEncodingResponse: MessageFns<PreviewMtEncodingResponse> = {
+  encode(message: PreviewMtEncodingResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.encoding !== 0) {
+      writer.uint32(8).uint32(message.encoding);
+    }
+    if (message.segments !== 0) {
+      writer.uint32(16).uint32(message.segments);
+    }
+    if (message.characters !== 0) {
+      writer.uint32(24).uint32(message.characters);
+    }
+    if (message.degraded !== false) {
+      writer.uint32(32).bool(message.degraded);
+    }
+    writer.uint32(42).fork();
+    for (const v of message.fieldsPerSegment) {
+      writer.uint32(v);
+    }
+    writer.join();
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): PreviewMtEncodingResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBasePreviewMtEncodingResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.encoding = reader.uint32();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.segments = reader.uint32();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.characters = reader.uint32();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.degraded = reader.bool();
+          continue;
+        }
+        case 5: {
+          if (tag === 40) {
+            message.fieldsPerSegment.push(reader.uint32());
+
+            continue;
+          }
+
+          if (tag === 42) {
+            const end2 = reader.uint32() + reader.pos;
+            while (reader.pos < end2) {
+              message.fieldsPerSegment.push(reader.uint32());
+            }
+
+            continue;
+          }
+
+          break;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): PreviewMtEncodingResponse {
+    return {
+      encoding: isSet(object.encoding) ? globalThis.Number(object.encoding) : 0,
+      segments: isSet(object.segments) ? globalThis.Number(object.segments) : 0,
+      characters: isSet(object.characters) ? globalThis.Number(object.characters) : 0,
+      degraded: isSet(object.degraded) ? globalThis.Boolean(object.degraded) : false,
+      fieldsPerSegment: globalThis.Array.isArray(object?.fieldsPerSegment)
+        ? object.fieldsPerSegment.map((e: any) => globalThis.Number(e))
+        : globalThis.Array.isArray(object?.fields_per_segment)
+        ? object.fields_per_segment.map((e: any) => globalThis.Number(e))
+        : [],
+    };
+  },
+
+  toJSON(message: PreviewMtEncodingResponse): unknown {
+    const obj: any = {};
+    if (message.encoding !== 0) {
+      obj.encoding = Math.round(message.encoding);
+    }
+    if (message.segments !== 0) {
+      obj.segments = Math.round(message.segments);
+    }
+    if (message.characters !== 0) {
+      obj.characters = Math.round(message.characters);
+    }
+    if (message.degraded !== false) {
+      obj.degraded = message.degraded;
+    }
+    if (message.fieldsPerSegment?.length) {
+      obj.fieldsPerSegment = message.fieldsPerSegment.map((e) => Math.round(e));
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<PreviewMtEncodingResponse>): PreviewMtEncodingResponse {
+    return PreviewMtEncodingResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<PreviewMtEncodingResponse>): PreviewMtEncodingResponse {
+    const message = createBasePreviewMtEncodingResponse();
+    message.encoding = object.encoding ?? 0;
+    message.segments = object.segments ?? 0;
+    message.characters = object.characters ?? 0;
+    message.degraded = object.degraded ?? false;
+    message.fieldsPerSegment = object.fieldsPerSegment?.map((e) => e) || [];
+    return message;
+  },
+};
+
+function createBaseProgramSmsCategoriesRequest(): ProgramSmsCategoriesRequest {
+  return { originatingNumber: "", destinationNumber: "", categories: [], encoding: 0 };
+}
+
+export const ProgramSmsCategoriesRequest: MessageFns<ProgramSmsCategoriesRequest> = {
+  encode(message: ProgramSmsCategoriesRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.originatingNumber !== "") {
+      writer.uint32(10).string(message.originatingNumber);
+    }
+    if (message.destinationNumber !== "") {
+      writer.uint32(18).string(message.destinationNumber);
+    }
+    for (const v of message.categories) {
+      CategoryProgram.encode(v!, writer.uint32(26).fork()).join();
+    }
+    if (message.encoding !== 0) {
+      writer.uint32(32).uint32(message.encoding);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ProgramSmsCategoriesRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseProgramSmsCategoriesRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.originatingNumber = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.destinationNumber = reader.string();
+          continue;
+        }
+        case 3: {
+          if (tag !== 26) {
+            break;
+          }
+
+          message.categories.push(CategoryProgram.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.encoding = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): ProgramSmsCategoriesRequest {
+    return {
+      originatingNumber: isSet(object.originatingNumber)
+        ? globalThis.String(object.originatingNumber)
+        : isSet(object.originating_number)
+        ? globalThis.String(object.originating_number)
+        : "",
+      destinationNumber: isSet(object.destinationNumber)
+        ? globalThis.String(object.destinationNumber)
+        : isSet(object.destination_number)
+        ? globalThis.String(object.destination_number)
+        : "",
+      categories: globalThis.Array.isArray(object?.categories)
+        ? object.categories.map((e: any) => CategoryProgram.fromJSON(e))
+        : [],
+      encoding: isSet(object.encoding) ? globalThis.Number(object.encoding) : 0,
+    };
+  },
+
+  toJSON(message: ProgramSmsCategoriesRequest): unknown {
+    const obj: any = {};
+    if (message.originatingNumber !== "") {
+      obj.originatingNumber = message.originatingNumber;
+    }
+    if (message.destinationNumber !== "") {
+      obj.destinationNumber = message.destinationNumber;
+    }
+    if (message.categories?.length) {
+      obj.categories = message.categories.map((e) => CategoryProgram.toJSON(e));
+    }
+    if (message.encoding !== 0) {
+      obj.encoding = Math.round(message.encoding);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<ProgramSmsCategoriesRequest>): ProgramSmsCategoriesRequest {
+    return ProgramSmsCategoriesRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<ProgramSmsCategoriesRequest>): ProgramSmsCategoriesRequest {
+    const message = createBaseProgramSmsCategoriesRequest();
+    message.originatingNumber = object.originatingNumber ?? "";
+    message.destinationNumber = object.destinationNumber ?? "";
+    message.categories = object.categories?.map((e) => CategoryProgram.fromPartial(e)) || [];
+    message.encoding = object.encoding ?? 0;
     return message;
   },
 };
@@ -3542,6 +5546,22 @@ export const SmscServiceDefinition = {
   name: "SmscService",
   fullName: "smsc.v1.SmscService",
   methods: {
+    previewMtEncoding: {
+      name: "PreviewMtEncoding",
+      requestType: PreviewMtEncodingRequest as typeof PreviewMtEncodingRequest,
+      requestStream: false,
+      responseType: PreviewMtEncodingResponse as typeof PreviewMtEncodingResponse,
+      responseStream: false,
+      options: {},
+    },
+    programSmsCategories: {
+      name: "ProgramSmsCategories",
+      requestType: ProgramSmsCategoriesRequest as typeof ProgramSmsCategoriesRequest,
+      requestStream: false,
+      responseType: SubmitMtResponse as typeof SubmitMtResponse,
+      responseStream: false,
+      options: {},
+    },
     /** Accepts a new SMS submission. */
     createSmsSubmission: {
       name: "CreateSmsSubmission",
@@ -3642,6 +5662,14 @@ export const SmscServiceDefinition = {
 } as const;
 
 export interface SmscServiceImplementation<CallContextExt = {}> {
+  previewMtEncoding(
+    request: PreviewMtEncodingRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<PreviewMtEncodingResponse>>;
+  programSmsCategories(
+    request: ProgramSmsCategoriesRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<SubmitMtResponse>>;
   /** Accepts a new SMS submission. */
   createSmsSubmission(
     request: CreateSmsSubmissionRequest,
@@ -3691,6 +5719,14 @@ export interface SmscServiceImplementation<CallContextExt = {}> {
 }
 
 export interface SmscServiceClient<CallOptionsExt = {}> {
+  previewMtEncoding(
+    request: DeepPartial<PreviewMtEncodingRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<PreviewMtEncodingResponse>;
+  programSmsCategories(
+    request: DeepPartial<ProgramSmsCategoriesRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<SubmitMtResponse>;
   /** Accepts a new SMS submission. */
   createSmsSubmission(
     request: DeepPartial<CreateSmsSubmissionRequest>,

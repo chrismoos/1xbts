@@ -156,6 +156,13 @@ pub(super) fn synthesize_block(
     state.synth_fpch_us += t0.elapsed().as_micros() as u64;
 
     let t0 = Instant::now();
+    state.scratch_qpch.clear();
+    if let Some(qpch) = state.qpch.as_ref() {
+        qpch.next_block_into(&mut state.scratch_qpch, block_size, frame_system_time);
+    }
+    state.synth_qpch_us += t0.elapsed().as_micros() as u64;
+
+    let t0 = Instant::now();
     let snap_start = Instant::now();
     snapshot_traffic_channels_into(
         &mut state.tx_pool,
@@ -195,7 +202,7 @@ pub(super) fn synthesize_block(
     let sync_amp = runtime.downlink.sync.power_fraction.sqrt() * tx_scale;
     let paging_amp = runtime.downlink.paging.power_fraction.sqrt() * tx_scale;
     traffic_amplitudes(
-        runtime.downlink.traffic.power_fraction,
+        runtime.downlink.traffic_power_fraction(),
         runtime.downlink.traffic.max_channel_power_fraction,
         &state.scratch_tc_blocks,
         &mut state.scratch_tc_amps,
@@ -211,6 +218,7 @@ pub(super) fn synthesize_block(
     let pilot_block = &state.scratch_pilot;
     let sync_block = &state.scratch_sync;
     let paging_block = &state.scratch_paging;
+    let qpch_block = &state.scratch_qpch;
     let tc_blocks = &state.scratch_tc_blocks;
     let tc_amps = &state.scratch_tc_amps;
 
@@ -222,6 +230,12 @@ pub(super) fn synthesize_block(
         let mut im = pilot_block[x].im * pilot_amp
             + sync_block[x].im * sync_amp
             + paging_block[x].im * paging_amp;
+        // QPCH symbol amplitudes are relative to the pilot (C.S0005-E
+        // 3.7.2.3.2.13 QPCH_POWER_LEVEL_PAGE).
+        if let Some(q) = qpch_block.get(x) {
+            re += q.re * pilot_amp;
+            im += q.im * pilot_amp;
+        }
 
         for ((_, active, tc_samples), amp) in tc_blocks.iter().zip(tc_amps) {
             if !active {

@@ -24,6 +24,10 @@
       "contact_user": null,
       "expires_secs": 300,
       "allow_unauthenticated": false
+    },
+    "message_waiting": {
+      "enabled": false,
+      "allowed_sources": []
     }
   },
   "rtp": {

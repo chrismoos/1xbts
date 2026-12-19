@@ -495,6 +495,7 @@ impl BaseStationService for BscServiceImpl {
                     imsi_11_12_digits: cdma_common::paging::imsi_11_12_to_digits(params.imsi_11_12)
                         .unwrap_or_default(),
                     in_service: entry.is_in_service(),
+                    reg_prd: params.reg_prd.map(u32::from),
                 }
             })
             .collect();
@@ -731,6 +732,7 @@ pub(crate) fn to_proto_access_event(e: &AccessChannelEvent) -> proto::AccessEven
         Some(AccessMessage::DataBurst(m)) => {
             let decoded_sms = if m.burst_type == 3 {
                 cdma_common::sms::decode_mo_sms(&m.fields).map(|d| proto::DecodedSms {
+                    bearer: Some(Box::new(sms_bearer_detail(&d.bearer))),
                     teleservice_id: d.teleservice_id as u32,
                     destination_number: d.destination_number,
                     originating_number: String::new(), // resolved by BSC, not available here
@@ -738,6 +740,8 @@ pub(crate) fn to_proto_access_event(e: &AccessChannelEvent) -> proto::AccessEven
                     message_id: d.message_id as u32,
                     text: d.text,
                     user_data: d.user_data,
+                    service_category: None,
+                    cmas: None,
                 })
             } else {
                 None
@@ -811,6 +815,13 @@ pub(crate) fn to_proto_access_event(e: &AccessChannelEvent) -> proto::AccessEven
                 },
             ))
         }
+        Some(AccessMessage::FlashWithInfo(m)) => Some(proto::access_event::Body::FlashWithInfo(
+            proto::AccessFlashWithInfo {
+                extended: m.is_extended(),
+                con_ref: m.con_ref.map(u32::from),
+                records: m.records.iter().map(reverse_info_record).collect(),
+            },
+        )),
         Some(AccessMessage::HandoffCompletion(m)) => Some(
             proto::access_event::Body::HandoffCompletion(proto::AccessHandoffCompletion {
                 last_hdm_seq: u32::from(m.last_hdm_seq),
@@ -1017,6 +1028,7 @@ pub(crate) fn to_proto_traffic_event(ev: &TrafficEvent) -> proto::TrafficEvent {
     } else if let Some(db) = ev.data_burst.as_ref() {
         let decoded_sms = if db.burst_type == 3 {
             cdma_common::sms::decode_mt_sms(&db.fields).map(|d| proto::DecodedSms {
+                bearer: Some(Box::new(sms_bearer_detail(&d.bearer))),
                 teleservice_id: d.teleservice_id as u32,
                 destination_number: String::new(),
                 originating_number: d.originating_number,
@@ -1032,6 +1044,8 @@ pub(crate) fn to_proto_traffic_event(ev: &TrafficEvent) -> proto::TrafficEvent {
                     d.text
                 },
                 user_data: d.user_data,
+                service_category: d.service_category.map(u32::from),
+                cmas: d.cmas.as_ref().map(decoded_cmas),
             })
         } else {
             None
@@ -1046,64 +1060,22 @@ pub(crate) fn to_proto_traffic_event(ev: &TrafficEvent) -> proto::TrafficEvent {
             },
         ))
     } else if let Some(awim) = ev.alert_with_info.as_ref() {
-        let signal_info = awim.signal_info.as_ref().map(|sig| {
-            let signal_type_name = match sig.signal_type {
-                0x00 => "Tone Signal",
-                0x01 => "IS-54B Alerting",
-                0x02 => "IS-54B ISDN Alerting",
-                0x03 => "IS-54B IS-CP Alerting",
-                _ => "Unknown",
-            };
-            let alert_pitch_name = match sig.alert_pitch {
-                0x00 => "Medium",
-                0x01 => "High",
-                0x02 => "Low",
-                _ => "Reserved",
-            };
-            let signal_name = match (sig.signal_type, sig.signal) {
-                (0x01, 0x00) => "Normal Ringback",
-                (0x01, 0x01) => "Intergroup Ringback",
-                (0x01, 0x02) => "Special/Priority Ringback",
-                (0x01, 0x03) => "No Ringback",
-                (0x00, 0x00) => "Dial Tone",
-                (0x00, 0x01) => "Ringback Tone",
-                (0x00, 0x02) => "Intercept Tone",
-                (0x00, 0x03) => "Abbreviated Intercept",
-                (0x00, 0x04) => "Reorder Tone",
-                (0x00, 0x3F) => "Tones Off",
-                _ => "Unknown",
-            };
-            proto::TrafficSignalInfoRecord {
-                signal_type: sig.signal_type as u32,
-                alert_pitch: sig.alert_pitch as u32,
-                signal: sig.signal as u32,
-                signal_type_name: signal_type_name.to_string(),
-                alert_pitch_name: alert_pitch_name.to_string(),
-                signal_name: signal_name.to_string(),
-            }
-        });
-        let calling_party =
-            awim.calling_party
-                .as_ref()
-                .map(|cpn| proto::TrafficCallingPartyRecord {
-                    number_type: cpn.number_type as u32,
-                    number_plan: cpn.number_plan as u32,
-                    presentation_indicator: cpn.presentation_indicator as u32,
-                    screening_indicator: cpn.screening_indicator as u32,
-                    digits: cpn.digits.clone(),
-                });
-        let mut num_records = 0u32;
-        if awim.signal_info.is_some() {
-            num_records += 1;
-        }
-        if awim.calling_party.is_some() {
-            num_records += 1;
-        }
+        let signal_info = awim.signal().as_ref().map(signal_info_record);
+        let calling_party = awim
+            .calling_party()
+            .map(|cpn| proto::TrafficCallingPartyRecord {
+                number_type: cpn.number_type as u32,
+                number_plan: cpn.number_plan as u32,
+                presentation_indicator: cpn.presentation_indicator as u32,
+                screening_indicator: cpn.screening_indicator as u32,
+                digits: cpn.digits,
+            });
         Some(proto::traffic_event::Body::AlertWithInfo(
             proto::TrafficAlertWithInfo {
-                num_info_records: num_records,
+                num_info_records: awim.records.0.len() as u32,
                 signal_info,
                 calling_party,
+                records: awim.records.0.iter().map(forward_info_record).collect(),
             },
         ))
     } else if let Some(ref message) = ev.handoff_direction {
@@ -1129,6 +1101,24 @@ pub(crate) fn to_proto_traffic_event(ev: &TrafficEvent) -> proto::TrafficEvent {
                     .collect(),
                 fpc_subchan_gain: universal.then_some(u32::from(message.fpc_subchan_gain)),
                 rev_fch_gating_mode: universal.then_some(message.rev_fch_gating_mode),
+            },
+        ))
+    } else if let Some(ref message) = ev.flash_with_info {
+        Some(proto::traffic_event::Body::FlashWithInfo(
+            proto::TrafficFlashWithInfo {
+                records: message.records.iter().map(forward_info_record).collect(),
+            },
+        ))
+    } else if let Some(ref message) = ev.send_burst_dtmf {
+        Some(proto::traffic_event::Body::SendBurstDtmf(
+            proto::TrafficSendBurstDtmf {
+                dtmf_on_ms: message.dtmf_on_length.to_ms(),
+                dtmf_off_ms: message.dtmf_off_length.to_ms(),
+                digits: message
+                    .digits
+                    .iter()
+                    .map(|&digit| cdma_common::access::bdtmfm_digit_char(digit))
+                    .collect(),
             },
         ))
     } else if let Some(ref message) = ev.neighbor_list_update {
@@ -1189,6 +1179,9 @@ fn ms_address_to_proto(addr: &MsAddress) -> proto::PagingAddress {
                 imsi_m_s2: *imsi_m_s2 as u32,
             })),
         },
+        MsAddress::Broadcast { bc_addr } => proto::PagingAddress {
+            addr: Some(proto::paging_address::Addr::Broadcast(bc_addr.clone())),
+        },
     }
 }
 
@@ -1218,6 +1211,7 @@ fn ms_address_to_mobile_forward_proto(addr: &MsAddress) -> proto::MobileForwardA
                 },
             )),
         },
+        MsAddress::Broadcast { .. } => proto::MobileForwardAddress { addr: None },
     }
 }
 
@@ -1375,11 +1369,13 @@ fn to_proto_paging_event(ev: &PagingEvent) -> proto::PagingEvent {
                             special_service: *special_service,
                             service_option: service_option.map(|v| v as u32),
                         }),
-                        GeneralPageRecord::Broadcast { bc_addr } => {
-                            proto::page_record::Record::Broadcast(proto::PageRecordBroadcast {
-                                bc_addr: *bc_addr as u32,
-                            })
-                        }
+                        GeneralPageRecord::Broadcast {
+                            burst_type,
+                            bc_addr,
+                        } => proto::page_record::Record::Broadcast(proto::PageRecordBroadcast {
+                            burst_type: u32::from(*burst_type),
+                            bc_addr: bc_addr.clone(),
+                        }),
                     };
                     proto::PageRecord {
                         record: Some(record),
@@ -1419,6 +1415,7 @@ fn to_proto_paging_event(ev: &PagingEvent) -> proto::PagingEvent {
         PagingChannelMessage::DataBurst(m) => {
             let decoded_sms = if m.burst_type == 3 {
                 cdma_common::sms::decode_mt_sms(&m.fields).map(|d| proto::DecodedSms {
+                    bearer: Some(Box::new(sms_bearer_detail(&d.bearer))),
                     teleservice_id: d.teleservice_id as u32,
                     destination_number: String::new(),
                     originating_number: d.originating_number,
@@ -1434,6 +1431,8 @@ fn to_proto_paging_event(ev: &PagingEvent) -> proto::PagingEvent {
                         d.text
                     },
                     user_data: d.user_data,
+                    service_category: d.service_category.map(u32::from),
+                    cmas: d.cmas.as_ref().map(decoded_cmas),
                 })
             } else {
                 None
@@ -1448,18 +1447,107 @@ fn to_proto_paging_event(ev: &PagingEvent) -> proto::PagingEvent {
                 },
             ))
         }
-        PagingChannelMessage::FeatureNotification(_) => None,
+        PagingChannelMessage::FeatureNotification(m) => Some(
+            proto::paging_event::Body::FeatureNotification(proto::PagingFeatureNotification {
+                release: m.release,
+                records: m.records.iter().map(forward_info_record).collect(),
+            }),
+        ),
         PagingChannelMessage::ExtendedNeighborList(_) => None,
         PagingChannelMessage::StatusRequest(_) => None,
-        PagingChannelMessage::ServiceRedirection(_) => None,
-        PagingChannelMessage::GlobalServiceRedirection(_) => None,
+        PagingChannelMessage::ServiceRedirection(m) => Some(
+            proto::paging_event::Body::ServiceRedirection(proto::PagingServiceRedirection {
+                return_if_fail: m.return_if_fail,
+                delete_tmsi: m.delete_tmsi,
+                ndss: m.redirect_type,
+                record_type: u32::from(m.record_type),
+                target: m
+                    .redirection_record()
+                    .ok()
+                    .as_ref()
+                    .and_then(redirection_target),
+            }),
+        ),
+        PagingChannelMessage::GlobalServiceRedirection(m) => {
+            Some(proto::paging_event::Body::GlobalServiceRedirection(
+                proto::PagingGlobalServiceRedirection {
+                    extended: false,
+                    redirect_accolc: u32::from(m.redirect_accolc),
+                    return_if_fail: m.return_if_fail,
+                    delete_tmsi: m.delete_tmsi,
+                    excl_p_rev_ms: m.excl_p_rev_ms,
+                    record_type: u32::from(m.record_type),
+                    target: m
+                        .redirection_record()
+                        .ok()
+                        .as_ref()
+                        .and_then(redirection_target),
+                    additional_targets: Vec::new(),
+                },
+            ))
+        }
         PagingChannelMessage::TmsiAssignment(_) => None,
         PagingChannelMessage::Paca(_) => None,
-        PagingChannelMessage::GeneralNeighborList(_) => None,
+        PagingChannelMessage::GeneralNeighborList(m) => Some(
+            proto::paging_event::Body::GeneralNeighborList(proto::PagingGeneralNeighborList {
+                pilot_pn: m.pilot_pn as u32,
+                pilot_inc: m.pilot_inc as u32,
+                nghbr_srch_mode: m.nghbr_srch_mode as u32,
+                neighbors: m
+                    .neighbors
+                    .iter()
+                    .map(|n| proto::PagingGeneralNeighbor {
+                        pilot_pn: n.nghbr_pn.unwrap_or_default() as u32,
+                        nghbr_config: n.nghbr_config.unwrap_or_default() as u32,
+                        search_priority: n.search_priority.map(u32::from),
+                        search_window: n.srch_win_nghbr.map(u32::from),
+                        band_class: n.nghbr_band.map(u32::from),
+                        channel: n.nghbr_freq.map(u32::from),
+                    })
+                    .collect(),
+            }),
+        ),
         PagingChannelMessage::UserZoneIdentification(_) => None,
         PagingChannelMessage::PrivateNeighborList(_) => None,
-        PagingChannelMessage::ExtendedGlobalServiceRedirection(_) => None,
-        PagingChannelMessage::ExtendedCdmaChannelList(_) => None,
+        PagingChannelMessage::ExtendedGlobalServiceRedirection(m) => {
+            Some(proto::paging_event::Body::GlobalServiceRedirection(
+                proto::PagingGlobalServiceRedirection {
+                    extended: true,
+                    redirect_accolc: u32::from(m.primary.redirect_accolc),
+                    return_if_fail: m.return_if_fail,
+                    delete_tmsi: m.primary.delete_tmsi,
+                    excl_p_rev_ms: false,
+                    record_type: redirection_record_type(&m.primary.record),
+                    target: redirection_target(&m.primary.record),
+                    additional_targets: m
+                        .additional_records
+                        .iter()
+                        .filter_map(|target| redirection_target(&target.record))
+                        .collect(),
+                },
+            ))
+        }
+        PagingChannelMessage::ExtendedCdmaChannelList(m) => {
+            Some(proto::paging_event::Body::ExtendedCdmaChannelList(
+                proto::PagingExtendedCdmaChannelList {
+                    pilot_pn: m.pilot_pn as u32,
+                    band_class: m.cdma_band as u32,
+                    channels: m.cdma_freqs.iter().map(|c| *c as u32).collect(),
+                    additional_bands: m
+                        .additional_bands
+                        .iter()
+                        .map(|band| proto::PagingBandChannels {
+                            band_class: band.add_cdma_band as u32,
+                            channels: band
+                                .frequencies
+                                .iter()
+                                .map(|f| f.add_cdma_freq as u32)
+                                .collect(),
+                        })
+                        .collect(),
+                },
+            ))
+        }
         PagingChannelMessage::UserZoneReject(_) => None,
         PagingChannelMessage::Ansi41SystemParameters(_) => None,
         PagingChannelMessage::McRrParameters(_) => None,
@@ -1526,6 +1614,34 @@ fn to_proto_paging_event(ev: &PagingEvent) -> proto::PagingEvent {
                     tx_pwr_limit: None,
                     pilots: Vec::new(),
                     sdu_hex: Some(bitstream_to_hex(&m.to_sdu())),
+                },
+            ))
+        }
+        PagingChannelMessage::ExtendedChannelAssignment(m)
+            if m.assign_mode
+                == cdma_common::lac::paging_messages::ECAM_ASSIGN_MODE_PAGING_CHANNEL =>
+        {
+            let assignment = m.paging_channel_assignment().and_then(Result::ok);
+            let band_and_freq = assignment.as_ref().and_then(|a| a.band_class_and_freq);
+            Some(proto::paging_event::Body::ChannelAssignment(
+                proto::PagingChannelAssignment {
+                    assign_mode: m.assign_mode as u32,
+                    assign_mode_name: format!(
+                        "ECAM paging channel assignment, PN {}",
+                        assignment
+                            .as_ref()
+                            .map(|a| a
+                                .pilot_pns
+                                .iter()
+                                .map(u16::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", "))
+                            .unwrap_or_default()
+                    ),
+                    freq_incl: band_and_freq.is_some(),
+                    band_class: band_and_freq.map(|(band, _)| band as u32),
+                    cdma_freq: band_and_freq.map(|(_, freq)| freq as u32),
+                    ..Default::default()
                 },
             ))
         }
@@ -2706,4 +2822,292 @@ fn to_proto_soft_handoff_event(
         }
     }
     event
+}
+
+fn decoded_cmas(cmas: &cdma_common::cmas::CmasMessage) -> proto::DecodedCmas {
+    let category = cmas.category.as_ref();
+    let identifier = cmas.identifier.as_ref();
+    proto::DecodedCmas {
+        identifier: identifier.map(|i| u32::from(i.identifier)),
+        category: category.map(|c| u32::from(c.category)),
+        response_type: category.map(|c| u32::from(c.response_type)),
+        severity: category.map(|c| u32::from(c.severity)),
+        urgency: category.map(|c| u32::from(c.urgency)),
+        certainty: category.map(|c| u32::from(c.certainty)),
+        expires: identifier
+            .map(|i| {
+                let e = i.expires;
+                format!(
+                    "{:02}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    e.year, e.month, e.day, e.hours, e.minutes, e.seconds
+                )
+            })
+            .unwrap_or_default(),
+        language: identifier.map(|i| u32::from(i.language)),
+    }
+}
+
+fn signal_info_record(
+    sig: &cdma_common::lac::paging_messages::SignalInfoRecord,
+) -> proto::TrafficSignalInfoRecord {
+    let signal_type_name = match sig.signal_type {
+        0x00 => "Tone Signal",
+        0x01 => "IS-54B Alerting",
+        0x02 => "IS-54B ISDN Alerting",
+        0x03 => "IS-54B IS-CP Alerting",
+        _ => "Unknown",
+    };
+    let alert_pitch_name = match sig.alert_pitch {
+        0x00 => "Medium",
+        0x01 => "High",
+        0x02 => "Low",
+        _ => "Reserved",
+    };
+    let signal_name = match (sig.signal_type, sig.signal) {
+        (0x01, 0x00) => "Normal Ringback",
+        (0x01, 0x01) => "Intergroup Ringback",
+        (0x01, 0x02) => "Special/Priority Ringback",
+        (0x01, 0x03) => "No Ringback",
+        (0x00, 0x00) => "Dial Tone",
+        (0x00, 0x01) => "Ringback Tone",
+        (0x00, 0x02) => "Intercept Tone",
+        (0x00, 0x03) => "Abbreviated Intercept",
+        (0x00, 0x04) => "Reorder Tone",
+        (0x00, 0x05) => "Abbreviated Reorder",
+        (0x00, 0x06) => "Busy Tone",
+        (0x00, 0x07) => "Confirm Tone",
+        (0x00, 0x09) => "Call Waiting Tone",
+        (0x00, 0x0A) => "Pip Tone",
+        (0x00, 0x3F) => "Tones Off",
+        _ => "Unknown",
+    };
+    proto::TrafficSignalInfoRecord {
+        signal_type: sig.signal_type as u32,
+        alert_pitch: sig.alert_pitch as u32,
+        signal: sig.signal as u32,
+        signal_type_name: signal_type_name.to_string(),
+        alert_pitch_name: alert_pitch_name.to_string(),
+        signal_name: signal_name.to_string(),
+    }
+}
+
+fn calling_party_record(
+    record: &cdma_common::lac::paging_messages::PartyNumberRecord,
+) -> proto::TrafficCallingPartyRecord {
+    proto::TrafficCallingPartyRecord {
+        number_type: u32::from(record.number_type),
+        number_plan: u32::from(record.number_plan),
+        presentation_indicator: u32::from(record.presentation_indicator.unwrap_or(0)),
+        screening_indicator: u32::from(record.screening_indicator.unwrap_or(0)),
+        digits: record.digits.clone(),
+    }
+}
+
+/// Decodes a forward record by the forward types of C.S0005-E Table 3.7.5-1.
+fn redirection_target(
+    record: &cdma_common::lac::paging_messages::ExtendedRedirectionRecord,
+) -> Option<proto::RedirectionTarget> {
+    match record {
+        cdma_common::lac::paging_messages::ExtendedRedirectionRecord::Cdma {
+            band_class,
+            expected_sid,
+            expected_nid,
+            cdma_chans,
+            ..
+        } => Some(proto::RedirectionTarget {
+            band_class: u32::from(*band_class),
+            expected_sid: u32::from(*expected_sid),
+            expected_nid: u32::from(*expected_nid),
+            channels: cdma_chans.iter().map(|chan| u32::from(*chan)).collect(),
+        }),
+        _ => None,
+    }
+}
+
+/// RECORD_TYPE of a redirection record (C.S0005-E Table 3.7.2.3.2.16-2).
+fn redirection_record_type(
+    record: &cdma_common::lac::paging_messages::ExtendedRedirectionRecord,
+) -> u32 {
+    use cdma_common::lac::paging_messages::ExtendedRedirectionRecord;
+    match record {
+        ExtendedRedirectionRecord::NdssOff => 0,
+        ExtendedRedirectionRecord::Cdma { .. } => 2,
+        ExtendedRedirectionRecord::Ds41(_) => 5,
+    }
+}
+
+fn forward_info_record(
+    record: &cdma_common::lac::paging_messages::InformationRecord,
+) -> proto::InfoRecord {
+    use cdma_common::lac::paging_messages::InfoRecordType;
+    use proto::info_record::Decoded;
+    let decoded = match InfoRecordType::from_wire(record.record_type) {
+        Some(InfoRecordType::Signal) => record
+            .signal_info()
+            .ok()
+            .flatten()
+            .map(|sig| Decoded::Signal(signal_info_record(&sig))),
+        Some(InfoRecordType::CallingPartyNumber) => {
+            cdma_common::lac::paging_messages::CallingPartyNumberRecord::decode_content_bytes(
+                &record.data,
+            )
+            .ok()
+            .map(|cpn| {
+                Decoded::CallingParty(proto::TrafficCallingPartyRecord {
+                    number_type: u32::from(cpn.number_type),
+                    number_plan: u32::from(cpn.number_plan),
+                    presentation_indicator: u32::from(cpn.presentation_indicator),
+                    screening_indicator: u32::from(cpn.screening_indicator),
+                    digits: cpn.digits,
+                })
+            })
+        }
+        Some(InfoRecordType::CallWaitingIndicator) => record
+            .call_waiting_indicator_info()
+            .ok()
+            .flatten()
+            .map(|cwi| Decoded::CallWaitingIndicator(cwi.call_waiting)),
+        Some(InfoRecordType::Display) => record.display_text().ok().flatten().map(Decoded::Display),
+        Some(InfoRecordType::ExtendedDisplay) => {
+            cdma_common::lac::paging_messages::AlertWithInformationMessage::from_records(vec![
+                record.clone(),
+            ])
+            .display_text()
+            .map(Decoded::Display)
+        }
+        Some(InfoRecordType::RedirectingNumber) => {
+            record.party_number_info().ok().flatten().map(|number| {
+                Decoded::Redirecting(proto::TrafficRedirectingRecord {
+                    redirection_reason: number.redirection_reason.map(u32::from),
+                    number: Some(calling_party_record(&number)),
+                })
+            })
+        }
+        Some(InfoRecordType::MessageWaiting) => record
+            .message_waiting_info()
+            .ok()
+            .flatten()
+            .map(|mw| Decoded::MessageWaiting(u32::from(mw.msg_count))),
+        _ => None,
+    };
+    proto::InfoRecord {
+        record_type: u32::from(record.record_type),
+        content: record.data.clone(),
+        decoded,
+    }
+}
+
+/// Decodes a reverse record by the reverse types of C.S0005-E Table 2.7.4-1.
+fn reverse_info_record(record: &cdma_common::access::AccessInfoRecord) -> proto::InfoRecord {
+    use cdma_common::lac::info_records::{
+        ReverseInfoRecordType, decode_keypad_facility, decode_reverse_called_party_number,
+    };
+    use proto::info_record::Decoded;
+    let decoded = match ReverseInfoRecordType::from_wire(record.record_type) {
+        Some(ReverseInfoRecordType::KeypadFacility) => decode_keypad_facility(&record.data)
+            .ok()
+            .map(Decoded::KeypadFacility),
+        Some(ReverseInfoRecordType::CalledPartyNumber) => {
+            decode_reverse_called_party_number(&record.data)
+                .ok()
+                .map(|number| Decoded::CalledParty(calling_party_record(&number)))
+        }
+        _ => None,
+    };
+    proto::InfoRecord {
+        record_type: u32::from(record.record_type),
+        content: record.data.clone(),
+        decoded,
+    }
+}
+
+fn sms_bearer_detail(bearer: &cdma_common::sms::BearerData) -> proto::SmsBearerDetail {
+    let timestamp = |value: Option<cdma_common::sms::bearer::SmsTimestamp>| {
+        value
+            .and_then(|value| value.datetime().ok())
+            .map(|value| value.format("%Y-%m-%d %H:%M:%S").to_string())
+    };
+    let concat = bearer
+        .user_data
+        .as_ref()
+        .filter(|_| bearer.header_ind)
+        .and_then(|data| cdma_common::sms::udh::UserDataHeader::decode(&data.chari).ok())
+        .and_then(|(header, _)| header.concat().ok().flatten())
+        .map(|part| proto::SmsConcatPart {
+            reference: u32::from(part.reference),
+            total: u32::from(part.total),
+            sequence: u32::from(part.sequence),
+        });
+    proto::SmsBearerDetail {
+        encoding: bearer
+            .user_data
+            .as_ref()
+            .map(|data| u32::from(data.encoding.code())),
+        header_ind: bearer.header_ind,
+        concat,
+        timestamp: timestamp(bearer.timestamp),
+        priority: bearer.priority.map(|value| value as u32),
+        privacy: bearer.privacy.map(|value| value as u32),
+        user_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.user_ack),
+        delivery_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.delivery_ack),
+        read_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.read_ack),
+        report_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.report),
+        callback_number: bearer
+            .callback_number
+            .as_ref()
+            .map(|value| value.digits.clone()),
+        language: bearer.language.map(u32::from),
+        alert_priority: bearer.alert_priority.map(|value| value as u32),
+        display_mode: bearer.display_mode.map(|value| value as u32),
+        message_status_class: bearer
+            .message_status
+            .map(|value| u32::from(value.error_class)),
+        message_status_code: bearer.message_status.map(|value| u32::from(value.code)),
+        user_response_code: bearer.user_response_code.map(u32::from),
+        number_of_messages: bearer.number_of_messages.map(u32::from),
+        validity_absolute: timestamp(bearer.validity_absolute),
+        validity_relative: bearer.validity_relative.map(u32::from),
+        deferred_absolute: timestamp(bearer.deferred_absolute),
+        deferred_relative: bearer.deferred_relative.map(u32::from),
+        deposit_index: bearer.deposit_index.map(u32::from),
+        tp_failure_cause: bearer.tp_failure_cause.map(u32::from),
+        categories: bearer
+            .category_program_data
+            .as_ref()
+            .map(|value| {
+                value
+                    .categories
+                    .iter()
+                    .map(|entry| proto::SmsCategoryProgram {
+                        operation: u32::from(entry.operation),
+                        category: u32::from(entry.category),
+                        language: u32::from(entry.language),
+                        max_messages: u32::from(entry.max_messages),
+                        alert: u32::from(entry.alert),
+                        name: entry.name.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        category_results: bearer
+            .category_program_results
+            .iter()
+            .map(|entry| proto::SmsCategoryResult {
+                category: u32::from(entry.category),
+                result: u32::from(entry.result),
+            })
+            .collect(),
+    }
 }

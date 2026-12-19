@@ -7,6 +7,7 @@ use crate::{
         fpch::{self, ForwardPagingChannel},
         fsch::{self, ForwardSyncChannel},
         pilot::ForwardPilotChannel,
+        qpch::{ForwardQuickPagingChannel, QpchConfig},
     },
     lac::{Layer2Lac, MessageControlStatusBlock},
     mac::{
@@ -22,7 +23,7 @@ use crate::{
 
 use super::{
     Config, PagingWalshChannel, PilotWalshChannel, SyncWalshChannel, TxLoopState,
-    settings::BtsRuntimeSettings,
+    settings::{BtsRuntimeSettings, QuickPagingChannelSettings},
 };
 
 pub(super) fn build_channels(
@@ -69,6 +70,31 @@ pub(super) fn build_channels(
     Ok((pch, fsch, fpch))
 }
 
+pub(super) fn build_quick_paging_channel(
+    runtime: &BtsRuntimeSettings,
+    plans: super::handle::QpchPlanQueue,
+) -> Option<super::QpchWalshChannel> {
+    let settings = &runtime.downlink.quick_paging;
+    if !settings.enabled {
+        return None;
+    }
+    let rate = settings.indicator_rate()?;
+    Some(WalshChannel::new(
+        WalshGenerator::new::<128>(super::settings::QPCH_WALSH_CODE_128, 1),
+        ForwardQuickPagingChannel::new(
+            QpchConfig {
+                rate,
+                page_amplitude: QuickPagingChannelSettings::amplitude(settings.power_level_page_db),
+                config_amplitude: QuickPagingChannelSettings::amplitude(
+                    settings.power_level_config_db,
+                ),
+                chip_rate_hz: runtime.chip_rate_hz as u64,
+            },
+            plans,
+        ),
+    ))
+}
+
 pub(super) fn handle_sync_frame(
     config: &Config,
     runtime: &BtsRuntimeSettings,
@@ -92,7 +118,7 @@ pub(super) fn handle_sync_frame(
     }
 
     if state.current_sync_pdu.is_none() {
-        let max_size = runtime.downlink.sync.availability_max_size_bits;
+        let max_size = runtime.downlink.sync.availability_bits();
         let pch_num = runtime.downlink.paging.paging_channel_number;
         let resolved = resolve_timezone_cached(state, &config.timezone, &config.overhead);
         let mut tmpl = template.clone();
@@ -108,7 +134,7 @@ pub(super) fn handle_sync_frame(
         .as_mut()
         .expect("sync PDU must be available at sync frame boundary");
 
-    let max_size = runtime.downlink.sync.availability_max_size_bits;
+    let max_size = runtime.downlink.sync.availability_bits();
     let frag = pdu.get_fragment(max_size);
     let dr = DataRequest {
         channel_type: mac::types::ChannelType::FSync,
@@ -147,7 +173,7 @@ pub(super) fn handle_paging_frame(
     hw_tick: u64,
 ) -> Result<(), Error> {
     let paging_frame_bits =
-        runtime.downlink.paging.availability_max_size_bits * state.paging_fragments_per_frame;
+        runtime.downlink.paging.availability_bits() * state.paging_fragments_per_frame;
     state.paging_requested_fragments += state.paging_fragments_per_frame;
     let mac_fragment = config
         .mac_layer
@@ -235,7 +261,7 @@ pub(super) fn send_availability_indications(
             .mac_layer
             .send_mac_message(MacMessage::AvailabilityIndication(AvailabilityIndication {
                 channel_type: mac::types::ChannelType::FSync,
-                max_size: runtime.downlink.sync.availability_max_size_bits,
+                max_size: runtime.downlink.sync.availability_bits(),
                 system_time: frame_system_time,
                 sync_superframe_start: true,
                 chip_cursor,
@@ -256,7 +282,7 @@ pub(super) fn send_paging_frame_availability(
         .mac_layer
         .send_mac_message(MacMessage::AvailabilityIndication(AvailabilityIndication {
             channel_type: mac::types::ChannelType::FPch,
-            max_size: runtime.downlink.paging.availability_max_size_bits
+            max_size: runtime.downlink.paging.availability_bits()
                 * state.paging_fragments_per_frame,
             system_time: frame_system_time,
             sync_superframe_start: false,

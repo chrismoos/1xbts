@@ -17,6 +17,12 @@ use tonic::transport::{Channel, Endpoint};
 // Module layout mirrors the proto package hierarchy so tonic-generated
 // cross-package references (`crate::events::v1::...`, `crate::bsc::v1::...`)
 // resolve.
+pub mod smsc {
+    pub mod v1 {
+        tonic::include_proto!("smsc.v1");
+    }
+}
+
 pub mod events {
     pub mod v1 {
         tonic::include_proto!("events.v1");
@@ -51,12 +57,6 @@ const TELESERVICE_WAP: u32 = 0x1004;
 /// WSP connectionless push port. Destination port handsets listen on for
 /// WAP Push (Service Indication / MMS notification).
 const DEFAULT_WSP_DST_PORT: u16 = 0x0B84;
-
-/// Maximum single-segment payload in the bearer-data User Data subparameter.
-/// F-PCH Data Bursts and the C.S0015-B PARAMETER_LEN byte both cap the
-/// user-data sub-parameter at 255 octets; we reserve some headroom for the
-/// MSG_ENCODING/NUM_FIELDS bit prefix and round down.
-const MAX_USER_DATA_BYTES: usize = 240;
 
 // WAP-259 §6.5 defines the unsegmented WDP header as seven octets.
 const WDP_HEADER_LEN: usize = 7;
@@ -249,13 +249,6 @@ async fn handle_sendsms(
             Err(e) => return kannel_error(&e),
         };
         let framed = build_wdp_user_data(src_port, dst_port, &data_bytes);
-        if framed.len() > MAX_USER_DATA_BYTES {
-            return kannel_error(&format!(
-                "Framed WAP Push payload {} bytes exceeds single-segment limit {}",
-                framed.len(),
-                MAX_USER_DATA_BYTES,
-            ));
-        }
         (String::new(), Some(framed), Some(TELESERVICE_WAP))
     } else if coding == 0 || coding == 2 {
         let text_bytes = params.text.unwrap_or_default();
@@ -288,6 +281,7 @@ async fn handle_sendsms(
         ),
         teleservice_id,
         raw_user_data,
+        options: None,
     };
 
     let mut client = state.msc.clone();
@@ -347,8 +341,7 @@ fn mms_notification_transaction_id(push: &[u8]) -> Option<&str> {
     None
 }
 
-/// Build the User Data subparameter octet payload for a single-segment
-/// WAP Push per WAP-259 §6.5.1/§6.5.2.
+/// WAP-259 §6.5.1/§6.5.2 port framing. The SMSC segments the datagram for delivery.
 fn build_wdp_user_data(src_port: u16, dst_port: u16, data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(7 + data.len());
     out.push(0x00); // MSG_TYPE = WDP
@@ -491,6 +484,13 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn set_message_waiting(
+            &self,
+            _: Request<msc_management::v1::SetMessageWaitingRequest>,
+        ) -> Result<Response<msc_management::v1::SetMessageWaitingResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_base_stations(
             &self,
             _: Request<()>,
@@ -522,6 +522,30 @@ mod tests {
             &self,
             _: Request<msc_management::v1::ListAdmissionEventsRequest>,
         ) -> Result<Response<msc_management::v1::AdmissionEventList>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn send_broadcast(
+            &self,
+            _: Request<msc_management::v1::SendBroadcastRequest>,
+        ) -> Result<Response<msc_management::v1::SendBroadcastResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn cancel_broadcast(
+            &self,
+            _: Request<msc_management::v1::CancelBroadcastRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn list_broadcasts(
+            &self,
+            _: Request<()>,
+        ) -> Result<Response<msc_management::v1::BroadcastList>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn send_cmas_alert(
+            &self,
+            _: Request<msc_management::v1::SendCmasAlertRequest>,
+        ) -> Result<Response<msc_management::v1::SendBroadcastResponse>, Status> {
             Err(Status::unimplemented(""))
         }
     }
@@ -567,6 +591,13 @@ mod tests {
                 ) -> Result<Response<()>, Status> {
                     self.0.release_call(request).await
                 }
+                async fn set_message_waiting(
+                    &self,
+                    request: Request<msc_management::v1::SetMessageWaitingRequest>,
+                ) -> Result<Response<msc_management::v1::SetMessageWaitingResponse>, Status>
+                {
+                    self.0.set_message_waiting(request).await
+                }
                 async fn list_base_stations(
                     &self,
                     request: Request<()>,
@@ -599,6 +630,32 @@ mod tests {
                 ) -> Result<Response<msc_management::v1::AdmissionEventList>, Status>
                 {
                     self.0.list_admission_events(request).await
+                }
+                async fn send_broadcast(
+                    &self,
+                    request: Request<msc_management::v1::SendBroadcastRequest>,
+                ) -> Result<Response<msc_management::v1::SendBroadcastResponse>, Status>
+                {
+                    self.0.send_broadcast(request).await
+                }
+                async fn cancel_broadcast(
+                    &self,
+                    request: Request<msc_management::v1::CancelBroadcastRequest>,
+                ) -> Result<Response<()>, Status> {
+                    self.0.cancel_broadcast(request).await
+                }
+                async fn list_broadcasts(
+                    &self,
+                    request: Request<()>,
+                ) -> Result<Response<msc_management::v1::BroadcastList>, Status> {
+                    self.0.list_broadcasts(request).await
+                }
+                async fn send_cmas_alert(
+                    &self,
+                    request: Request<msc_management::v1::SendCmasAlertRequest>,
+                ) -> Result<Response<msc_management::v1::SendBroadcastResponse>, Status>
+                {
+                    self.0.send_cmas_alert(request).await
                 }
             }
             let _ = Server::builder()

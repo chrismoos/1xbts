@@ -4,7 +4,7 @@
 
 use cdma_common::lac::paging_messages::{
     ExtendedNeighborRecord, GeneralNeighborListMessage, GeneralNeighborPilotInfo,
-    GeneralNeighborRecord,
+    GeneralNeighborRecord, PagingMessageKind,
 };
 use log::{info, warn};
 
@@ -151,6 +151,10 @@ impl ManagedOverheadState {
         let mut general_neighbor_list = None;
         if let Some(list) = &self.current.neighbors {
             let defaults = &mut paging.message_defaults;
+            // Managed neighbors replace the configured General Neighbor List.
+            defaults
+                .schedule
+                .retain(|kind| *kind != PagingMessageKind::GeneralNeighborList);
             let is_same_carrier = |n: &ManagedNeighbor| {
                 n.band_class == self.own_band_class && n.cdma_channel == self.own_cdma_channel
             };

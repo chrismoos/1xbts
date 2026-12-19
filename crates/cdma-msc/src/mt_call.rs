@@ -9,9 +9,11 @@ use std::sync::Arc;
 use log::{info, warn};
 
 use cdma_common::consts::SERVICE_OPTION_REJECTED;
-use cdma_common::lac::paging_messages::CallingPartyNumberRecord;
+use cdma_hlr::model::ServiceProfile;
+
+use crate::caller_identity::{CallerIdentity, alert_records};
 use cdma_hlr::repository::HlrRepository;
-use cdma_ios::{EncodedA1Message, MsInformationRecord, MsInformationRecords, VoiceBearerManager};
+use cdma_ios::{EncodedA1Message, VoiceBearerManager};
 
 use crate::call_control::{CallId, MscCallController};
 use crate::circuit::{CircuitService, CircuitSession, MscVoiceLeg};
@@ -23,9 +25,11 @@ use crate::runtime::MscA1Endpoint;
 pub(crate) struct MtCallService {
     /// Locally-staged MT call plans, keyed by A1 Tag.
     pub(crate) mt_plans: HashMap<u32, MtCallPlan>,
-    /// Caller-ID digits per active MT call. Outlives `mt_plans`; read at
-    /// AssignmentComplete to build the AWI calling-party record.
-    pub(crate) caller_numbers: HashMap<CallId, String>,
+    /// Caller identity per active MT call. Outlives `mt_plans` because the
+    /// alert after Assignment Complete reads it.
+    pub(crate) callers: HashMap<CallId, CallerIdentity>,
+    /// MT calls that recall a held or waiting party, alerted distinctively.
+    pub(crate) recalls: std::collections::HashSet<CallId>,
 }
 
 fn resolve_assignment_service_option(
@@ -46,13 +50,15 @@ impl MtCallService {
     pub(crate) fn new() -> Self {
         Self {
             mt_plans: HashMap::new(),
-            caller_numbers: HashMap::new(),
+            callers: HashMap::new(),
+            recalls: std::collections::HashSet::new(),
         }
     }
 
     pub(crate) fn cleanup_call(&mut self, call_id: CallId) {
         self.mt_plans.remove(&(call_id.0 as u32));
-        self.caller_numbers.remove(&call_id);
+        self.callers.remove(&call_id);
+        self.recalls.remove(&call_id);
     }
 
     pub(crate) async fn send_assignment_request_for_paging_response(
@@ -76,14 +82,27 @@ impl MtCallService {
         } else {
             self.mt_plans.remove(&tag_val)
         };
-        let caller_number = if secondary_leg {
-            mo_call.mo_calling_numbers.get(&call_id).cloned()
+        let caller = if secondary_leg {
+            mo_call.caller_identity(call_id)
         } else {
-            mt_plan.as_ref().and_then(|p| p.caller_number.clone())
+            mt_plan.as_ref().and_then(|p| p.caller.clone())
         };
-        if let Some(digits) = caller_number.as_ref() {
-            self.caller_numbers.insert(call_id, digits.clone());
+        if let Some(caller) = caller.as_ref() {
+            self.callers.insert(call_id, caller.clone());
         }
+        let callee_profile = match mt_plan.as_ref() {
+            Some(plan) => hlr_repo
+                .get_service_profile(plan.subscriber_id)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!(
+                        "MSC: service profile lookup failed for {}: {error}",
+                        plan.subscriber_id
+                    );
+                    ServiceProfile::default()
+                }),
+            None => ServiceProfile::default(),
+        };
         let audio_file = mt_plan.as_ref().and_then(|p| p.audio_file.clone());
         let requested_service_option =
             mt_plan
@@ -187,8 +206,13 @@ impl MtCallService {
                 },
             );
         }
-        let ms_information_records =
-            build_calling_party_ms_information_records(caller_number.as_deref(), hlr_repo).await;
+        let mut ms_information_records =
+            alert_records(caller.as_ref(), &callee_profile, hlr_repo).await;
+        if self.recalls.contains(&call_id) {
+            ms_information_records = Some(crate::supplementary::with_recall_alert(
+                ms_information_records,
+            ));
+        }
         let assignment_request = cdma_ios::AssignmentRequestMessage {
             channel_type: crate::runtime::assignment_channel_type(service_option),
             circuit_identity_code: if packet_data { None } else { Some(cic) },
@@ -292,45 +316,4 @@ mod tests {
             SERVICE_OPTION_QCELP13
         );
     }
-}
-
-/// Build the A1 MS Information Records IE (IOS-A.S0014-D §4.2.55) carrying
-/// the AWIM Calling Party Number record (C.S0005-E §3.7.5.3). If the caller
-/// has a subscriber row in HLR, use their configured NUMBER_TYPE /
-/// NUMBER_PLAN; otherwise fall back to network-specific / ISDN-E.164.
-pub(crate) async fn build_calling_party_ms_information_records(
-    caller_number: Option<&str>,
-    hlr_repo: &Arc<dyn HlrRepository>,
-) -> Option<MsInformationRecords> {
-    const CALLING_PARTY_NUMBER_RECORD_TYPE: u8 = 0x03;
-    let digits: String = caller_number?
-        .chars()
-        .filter(|ch| ch.is_ascii_digit())
-        .take(15)
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let (number_type, number_plan, screening_indicator) =
-        match hlr_repo.get_subscriber_by_phone_number(&digits).await {
-            Ok(Some(r)) => (r.subscriber.number_type, r.subscriber.number_plan, 3),
-            Ok(None) => (Default::default(), Default::default(), 1),
-            Err(e) => {
-                warn!("MSC: HLR lookup for AWIM caller {:?} failed: {}", digits, e);
-                (Default::default(), Default::default(), 1)
-            }
-        };
-    let record = CallingPartyNumberRecord {
-        number_type: number_type.to_wire(),
-        number_plan: number_plan.to_wire(),
-        presentation_indicator: 0,
-        screening_indicator,
-        digits,
-    };
-    Some(MsInformationRecords {
-        records: vec![MsInformationRecord {
-            record_type: CALLING_PARTY_NUMBER_RECORD_TYPE,
-            content: record.encode_content_bytes(),
-        }],
-    })
 }

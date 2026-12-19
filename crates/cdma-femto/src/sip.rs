@@ -4094,6 +4094,7 @@ mod tests {
                 data: vec![1, 2, 3],
             },
             tag: Some(Tag(1)),
+            cell_identifier_list: None,
             slot_cycle_index: None,
         };
         let encoded = EncodedA1Message::from_message(&Message::new(
@@ -4589,6 +4590,7 @@ mod tests {
                 data: vec![0x01],
             },
             tag: Some(Tag(1)),
+            cell_identifier_list: None,
             slot_cycle_index: None,
         };
         let encoded = EncodedA1Message::from_message(&Message::new(
@@ -5914,6 +5916,7 @@ mod tests {
                     data: vec![0x01, 0x02, 0x03],
                 },
                 tag: Some(Tag(48)),
+                cell_identifier_list: None,
                 slot_cycle_index: None,
             };
             let encoded = EncodedA1Message::from_message(&Message::new(

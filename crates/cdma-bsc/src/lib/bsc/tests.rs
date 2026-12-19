@@ -2135,14 +2135,13 @@ async fn legacy_service_option_negotiation_sends_one_accept_order_after_bs_ack()
     );
 }
 
-#[tokio::test]
-async fn assigned_channel_preamble_sends_bs_ack_even_if_mobile_state_drifted() {
+async fn bsc_with_assigned_voice_channel() -> (Bsc, broadcast::Receiver<TrafficEvent>, u8) {
     use std::sync::Arc;
     let traffic_channels: TrafficChannelPool = Arc::new(ChannelRegistry::new());
     let walsh_allocator = Arc::new(Mutex::new(WalshAllocator::new()));
     let traffic_rx_pool = Arc::new(Mutex::new(Vec::new()));
     let traffic_rx_removals = Arc::new(Mutex::new(Vec::new()));
-    let (traffic_tx, mut traffic_rx) = broadcast::channel(32);
+    let (traffic_tx, traffic_rx) = broadcast::channel(32);
 
     let mut bsc = Bsc::new(Config {
         bts: test_registry(
@@ -2214,7 +2213,12 @@ async fn assigned_channel_preamble_sends_bs_ack_even_if_mobile_state_drifted() {
             .channel_state,
         ChannelState::Assigned { .. }
     ));
+    (bsc, traffic_rx, walsh_code)
+}
 
+#[tokio::test]
+async fn assigned_channel_preamble_sends_bs_ack_even_if_mobile_state_drifted() {
+    let (mut bsc, mut traffic_rx, walsh_code) = bsc_with_assigned_voice_channel().await;
     bsc.mobiles[0].set_state(MsState::Registered);
 
     let mut preamble = test_access_event();
@@ -2240,6 +2244,76 @@ async fn assigned_channel_preamble_sends_bs_ack_even_if_mobile_state_drifted() {
     assert_eq!(ack_event.mcsb.message_id, MessageId::Order);
     assert_eq!(ack_event.mcsb.ack_seq, DEFAULT_TRAFFIC_ACK_SEQ);
     assert!(ack_event.mcsb.ack_req);
+}
+
+#[tokio::test]
+async fn clear_command_before_acquisition_releases_once_the_mobile_arrives() {
+    const CALL_ID: u64 = 4242;
+    const RELEASE_ORDER: u8 = 0b010101;
+    let (mut bsc, mut traffic_rx, walsh_code) = bsc_with_assigned_voice_channel().await;
+    bsc.mobiles
+        .update_tc(TEST_CELL, walsh_code, |_, tc| tc.a1_call_id = Some(CALL_ID));
+    bsc.handle_a1_clear_command(
+        Some(CALL_ID),
+        cdma_ios::ClearCommandMessage {
+            cause: cdma_ios::Cause(0x16),
+            cause_layer3: None,
+        },
+    );
+    assert!(
+        traffic_rx.try_recv().is_err(),
+        "no Release Order before the mobile reaches the channel"
+    );
+    assert!(bsc.mobiles[0].traffic_channel().unwrap().is_assigned());
+
+    let mut preamble = test_access_event();
+    preamble.message_id = MessageId::GeneralExtension;
+    preamble.msg_type_name = "Preamble".to_string();
+    preamble.traffic_walsh_code = Some(walsh_code);
+    preamble.is_preamble_only = true;
+    bsc.inject_access_event(preamble).await;
+
+    let release = traffic_rx
+        .try_recv()
+        .expect("preamble should release the cleared call");
+    assert_eq!(release.mcsb.message_id, MessageId::Order);
+    assert_eq!(release.order.as_ref().map(|o| o.order), Some(RELEASE_ORDER));
+    assert!(bsc.mobiles[0].traffic_channel().unwrap().is_releasing());
+}
+
+#[tokio::test]
+async fn sms_goes_on_the_traffic_channel_even_if_mobile_state_drifted() {
+    let (mut bsc, mut traffic_rx, walsh_code) = bsc_with_assigned_voice_channel().await;
+    let mut preamble = test_access_event();
+    preamble.message_id = MessageId::GeneralExtension;
+    preamble.msg_type_name = "Preamble".to_string();
+    preamble.traffic_walsh_code = Some(walsh_code);
+    preamble.is_preamble_only = true;
+    bsc.inject_access_event(preamble).await;
+    while traffic_rx.try_recv().is_ok() {}
+    bsc.mobiles[0].set_state(MsState::Paged);
+
+    bsc.inject_sms_request(SmsRequest {
+        originating_number: "5551234".to_string(),
+        text: "during a call".to_string(),
+        target_address: Some("ESN:0x12345678".to_string()),
+        target_subscriber_id: None,
+        timeout_ms: Some(60_000),
+        destination_number: None,
+        sms_id: None,
+        delivery_attempt_id: None,
+        a1_tag: None,
+        raw_payload: None,
+    });
+
+    assert!(
+        !bsc.paging.has_pending_page(),
+        "the mobile must not be paged"
+    );
+    let burst = traffic_rx
+        .try_recv()
+        .expect("SMS should be sent on the traffic channel");
+    assert_eq!(burst.mcsb.message_id, MessageId::DataBurst);
 }
 
 #[tokio::test]
@@ -2603,6 +2677,7 @@ impl SmscRepository for FakeSmscRepository {
             raw_user_data: options.raw_user_data.map(<[u8]>::to_vec),
             from_interconnect: false,
             message_idempotency_key: None,
+            metadata: Default::default(),
         };
         self.submissions
             .lock()
@@ -2618,6 +2693,7 @@ impl SmscRepository for FakeSmscRepository {
         originating_subscriber_id: Option<Uuid>,
         destination_subscriber_id: Option<Uuid>,
         _fingerprint: &MoSmsFingerprint,
+        _options: cdma_smsc::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String> {
         let cutoff = chrono::Utc::now() - chrono::Duration::minutes(10);
         if let Some(existing) = self
@@ -2655,6 +2731,7 @@ impl SmscRepository for FakeSmscRepository {
             raw_user_data: None,
             from_interconnect: false,
             message_idempotency_key: None,
+            metadata: Default::default(),
         };
         self.submissions
             .lock()
@@ -3058,6 +3135,7 @@ fn test_sms_submission(sms_id: Uuid, state: SmsState, destination_number: &str) 
         raw_user_data: None,
         from_interconnect: false,
         message_idempotency_key: None,
+        metadata: Default::default(),
     }
 }
 
@@ -3085,6 +3163,7 @@ fn test_sms_submission_for_esn(
         raw_user_data: None,
         from_interconnect: false,
         message_idempotency_key: None,
+        metadata: Default::default(),
     }
 }
 
@@ -9641,5 +9720,911 @@ fn packet_imsi_uses_serving_cell_overhead_and_preserves_explicit_digits() {
             bsc.derive_registration_imsi(&event),
             Some(format!("31203{short}"))
         );
+    }
+}
+
+fn broadcast_test_bsc(
+    base_ids: &[u16],
+    msc: Arc<crate::bsc::test_utils::RecordingMscClient>,
+) -> (Bsc, Vec<Arc<CapturingBtsClient>>) {
+    let registry = BtsRegistry::new();
+    let mut clients = Vec::new();
+    for base_id in base_ids {
+        let overhead = OverheadParameters {
+            base_id: *base_id,
+            ..OverheadParameters::default()
+        };
+        let entry = registry
+            .enroll(BtsCellParams::from_overhead(overhead), None, None)
+            .expect("distinct cells enroll");
+        let client = Arc::new(CapturingBtsClient::default());
+        entry.set_control(client.clone() as Arc<dyn BtsControlClient>);
+        clients.push(client);
+    }
+    let bsc = Bsc::new(Config {
+        bts: registry,
+        traffic_assignment: TrafficAssignmentConfig::default(),
+        access_event_rx: None,
+        cell_detach_rx: None,
+        access_event_broadcast: None,
+        sms_request_rx: None,
+        sms_request_tx: None,
+        data_request_rx: None,
+        data_request_tx: None,
+        power_override_request_rx: None,
+        power_override_request_tx: None,
+        mobiles_tx: None,
+        paging_broadcast: None,
+        traffic_broadcast: None,
+        hlr_repo: None,
+        msc_client: msc,
+        traffic_retry: TrafficRetryConfig::default(),
+        voice_timeouts: Default::default(),
+        pcf_client: None,
+        mobile_idle_timeout_s: 0,
+        bts_paging_state: None,
+        node_id: "bsc-test".to_string(),
+        msc_voice_bearer: None,
+    });
+    (bsc, clients)
+}
+
+fn broadcast_page(
+    tag: u32,
+    cells: Option<cdma_ios::CellIdentifierList>,
+) -> (cdma_ios::AddsPageMessage, cdma_ios::BroadcastAddress) {
+    let address = cdma_ios::BroadcastAddress {
+        priority: 3,
+        message_id: 5,
+        zone_id: 0,
+        service: cdma_common::sms_broadcast::service_category::CMAS_EXTREME,
+        language: 1,
+    };
+    let page = cdma_ios::AddsPageMessage {
+        mobile_identity: cdma_ios::MobileIdentity::BroadcastAddress(address),
+        adds_user_part: cdma_ios::AddsUserPart {
+            burst_type: cdma_common::consts::BURST_TYPE_SMS,
+            data: vec![0x01, 0x01, 0x02, 0x10, 0x01],
+        },
+        tag: Some(cdma_ios::Tag(tag)),
+        cell_identifier_list: cells,
+        slot_cycle_index: None,
+    };
+    (page, address)
+}
+
+async fn settle_spawned_acks() {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn broadcast_adds_page_reaches_every_cell_and_is_acknowledged() {
+    let msc = Arc::new(crate::bsc::test_utils::RecordingMscClient::new());
+    let (mut bsc, clients) = broadcast_test_bsc(&[11, 12], msc.clone());
+    let (page, address) = broadcast_page(77, None);
+
+    bsc.handle_broadcast_page(page, address);
+    settle_spawned_acks().await;
+
+    for client in &clients {
+        let messages = client.pch_messages.lock();
+        assert_eq!(messages.len(), 1);
+        let pch = &messages[0];
+        assert!(matches!(
+            pch.mobile_identities.as_slice(),
+            [cdma_abis::control::typed::MobileIdentity::BroadcastAddress(a)]
+                if a.message_id == 5 && a.service == address.service
+        ));
+        assert!(pch.layer2_ack_request_results.is_none());
+        let aim = pch.air_interface_message.as_ref().expect("air message");
+        assert_eq!(
+            Some(aim.message_type),
+            MessageId::DataBurst.wire_type(WireChannel::ForwardCommon)
+        );
+    }
+    let acks = msc.adds_page_acks();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].tag, Some(cdma_ios::Tag(77)));
+    assert_eq!(acks[0].cause, None);
+    assert_eq!(
+        acks[0].mobile_identity,
+        cdma_ios::MobileIdentity::BroadcastAddress(address)
+    );
+}
+
+#[tokio::test]
+async fn broadcast_reaches_a_mobile_on_a_traffic_channel() {
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel(SERVICE_OPTION_QCELP13).await;
+    while traffic_rx.try_recv().is_ok() {}
+    let (page, address) = broadcast_page(82, None);
+    let payload = page.adds_user_part.data.clone();
+
+    bsc.handle_broadcast_page(page, address);
+
+    let bursts: Vec<_> = std::iter::from_fn(|| traffic_rx.try_recv().ok())
+        .filter(|event| event.walsh_code == walsh_code)
+        .filter_map(|event| event.data_burst)
+        .collect();
+    assert_eq!(bursts.len(), 1);
+    assert_eq!(bursts[0].burst_type, cdma_common::consts::BURST_TYPE_SMS);
+    assert_eq!(bursts[0].fields, payload);
+}
+
+#[tokio::test]
+async fn broadcast_cell_identifier_list_limits_the_cells() {
+    let msc = Arc::new(crate::bsc::test_utils::RecordingMscClient::new());
+    let (mut bsc, clients) = broadcast_test_bsc(&[11, 12], msc.clone());
+    let list = cdma_ios::CellIdentifierList::Cells(vec![cdma_ios::CellId {
+        cell: 12,
+        sector: 1,
+    }]);
+    let (page, address) = broadcast_page(78, Some(list));
+
+    bsc.handle_broadcast_page(page, address);
+    settle_spawned_acks().await;
+
+    assert!(clients[0].pch_messages.lock().is_empty());
+    assert_eq!(clients[1].pch_messages.lock().len(), 1);
+    assert_eq!(msc.adds_page_acks()[0].cause, None);
+}
+
+#[tokio::test]
+async fn broadcast_retransmission_is_acknowledged_without_a_second_send() {
+    let msc = Arc::new(crate::bsc::test_utils::RecordingMscClient::new());
+    let (mut bsc, clients) = broadcast_test_bsc(&[11], msc.clone());
+
+    let (page, address) = broadcast_page(79, None);
+    bsc.handle_broadcast_page(page.clone(), address);
+    bsc.handle_broadcast_page(page, address);
+    settle_spawned_acks().await;
+
+    assert_eq!(clients[0].pch_messages.lock().len(), 1);
+    let acks = msc.adds_page_acks();
+    assert_eq!(acks.len(), 2);
+    assert!(acks.iter().all(|ack| ack.cause.is_none()));
+}
+
+#[tokio::test]
+async fn broadcast_without_a_matching_cell_is_refused_with_a_cause() {
+    let msc = Arc::new(crate::bsc::test_utils::RecordingMscClient::new());
+    let (mut bsc, clients) = broadcast_test_bsc(&[11], msc.clone());
+    let list = cdma_ios::CellIdentifierList::Cells(vec![cdma_ios::CellId {
+        cell: 40,
+        sector: 1,
+    }]);
+    let (page, address) = broadcast_page(80, Some(list));
+
+    bsc.handle_broadcast_page(page, address);
+    settle_spawned_acks().await;
+
+    assert!(clients[0].pch_messages.lock().is_empty());
+    let acks = msc.adds_page_acks();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0].cause, Some(cdma_ios::Cause(0x21)));
+}
+
+fn traffic_flash_event(walsh_code: u8, msg_seq: u8, keypad: &str) -> AccessChannelEvent {
+    let mut event = test_access_event();
+    event.message_id = MessageId::FlashWithInfo;
+    event.msg_type_name = "Flash With Information Message".to_string();
+    event.msg_seq = Some(msg_seq);
+    event.ack_req = true;
+    event.traffic_walsh_code = Some(walsh_code);
+    event.order_code = None;
+    let records = if keypad.is_empty() {
+        Vec::new()
+    } else {
+        vec![cdma_common::access::AccessInfoRecord {
+            record_type: cdma_common::lac::info_records::ReverseInfoRecordType::KeypadFacility
+                as u8,
+            data: keypad.as_bytes().to_vec(),
+        }]
+    };
+    event.decoded_l3 = Some(AccessMessage::FlashWithInfo(
+        cdma_common::access::FlashWithInfoMessage {
+            header: AccessMessageHeader {
+                pd: 1,
+                message_id: MessageId::FlashWithInfo,
+            },
+            con_ref: None,
+            records,
+            remaining_bits: 0,
+        },
+    ));
+    event
+}
+
+async fn no_a1_of_type(
+    endpoint: &crate::a1_edge::InProcessMscEndpoint,
+    message_type: cdma_ios::MessageType,
+) -> bool {
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_millis(200), endpoint.recv_from_bsc()).await
+    {
+        if message.message_type() == message_type {
+            return false;
+        }
+    }
+    true
+}
+
+#[tokio::test]
+async fn reverse_flash_is_relayed_once_to_the_msc() {
+    const CALL_ID: u64 = 91;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles
+        .update_tc(cell, walsh_code, |_, tc| tc.a1_call_id = Some(CALL_ID));
+    while traffic_rx.try_recv().is_ok() {}
+
+    bsc.inject_access_event(traffic_flash_event(walsh_code, 3, "5551234"))
+        .await;
+    let flash = next_a1_from_bsc(&msc_endpoint, cdma_ios::MessageType::FlashWithInformation).await;
+    assert_eq!(flash.call_id(), Some(CALL_ID));
+    let flash =
+        cdma_ios::FlashWithInformationMessage::decode(&flash.decode().unwrap().payload).unwrap();
+    let records = flash.ms_information_records.expect("records relayed");
+    assert_eq!(records.records.len(), 1);
+    assert_eq!(records.records[0].record_type, 0x03);
+    assert_eq!(records.records[0].content, b"5551234");
+
+    bsc.inject_access_event(traffic_flash_event(walsh_code, 3, "5551234"))
+        .await;
+    assert!(
+        no_a1_of_type(&msc_endpoint, cdma_ios::MessageType::FlashWithInformation).await,
+        "a duplicate MSG_SEQ is not relayed again"
+    );
+
+    bsc.inject_access_event(traffic_flash_event(walsh_code, 4, ""))
+        .await;
+    let bare = next_a1_from_bsc(&msc_endpoint, cdma_ios::MessageType::FlashWithInformation).await;
+    let bare =
+        cdma_ios::FlashWithInformationMessage::decode(&bare.decode().unwrap().payload).unwrap();
+    assert_eq!(bare, cdma_ios::FlashWithInformationMessage::default());
+}
+
+fn call_waiting_flash(tag: Option<u32>) -> cdma_ios::FlashWithInformationMessage {
+    cdma_ios::FlashWithInformationMessage {
+        tag: tag.map(cdma_ios::Tag),
+        ms_information_records: Some(cdma_ios::MsInformationRecords {
+            records: vec![cdma_ios::MsInformationRecord {
+                record_type: 0x05,
+                content: vec![0x02, 0x40],
+            }],
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn forward_flash_is_acknowledged_after_the_layer_2_ack() {
+    const CALL_ID: u64 = 92;
+    const TAG: u32 = 0x8000_0007;
+    const MS_ACK_ORDER: u8 = 0b010000;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles
+        .update_tc(cell, walsh_code, |_, tc| tc.a1_call_id = Some(CALL_ID));
+    while traffic_rx.try_recv().is_ok() {}
+
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::FlashWithInformation,
+            call_waiting_flash(Some(TAG)).encode().unwrap(),
+        ),
+        Some(CALL_ID),
+    ))
+    .await;
+    let fwim = traffic_rx.try_recv().expect("FWIM on F-TCH");
+    assert_eq!(fwim.mcsb.message_id, MessageId::FlashWithInfo);
+    assert!(fwim.mcsb.ack_req);
+    assert_eq!(
+        fwim.flash_with_info.as_ref().map(|m| m.records.len()),
+        Some(1)
+    );
+
+    let mut ack = traffic_order_event(walsh_code, 1, MS_ACK_ORDER, vec![]);
+    ack.valid_ack = true;
+    ack.ack_seq = Some(fwim.mcsb.msg_seq);
+    bsc.inject_access_event(ack).await;
+    let reply = next_a1_from_bsc(
+        &msc_endpoint,
+        cdma_ios::MessageType::FlashWithInformationAck,
+    )
+    .await;
+    let reply =
+        cdma_ios::FlashWithInformationAckMessage::decode(&reply.decode().unwrap().payload).unwrap();
+    assert_eq!(reply.tag, cdma_ios::Tag(TAG));
+    assert!(bsc.pending_forward_flash.is_empty());
+}
+
+#[tokio::test]
+async fn feature_notification_reaches_a_mobile_on_a_traffic_channel_as_a_flash() {
+    const IMSI: &str = "310990071372140";
+    const TAG: u32 = 0x56;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    bsc.mobiles[0].imsi = Some(IMSI.to_string());
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    while traffic_rx.try_recv().is_ok() {}
+    let waiting = cdma_common::lac::paging_messages::InformationRecord::message_waiting(
+        cdma_common::lac::paging_messages::MessageWaitingRecord { msg_count: 4 },
+    );
+    let records = cdma_common::lac::InfoRecordList(vec![waiting.clone()]);
+
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::FeatureNotification,
+            cdma_ios::FeatureNotificationMessage {
+                mobile_identity: cdma_ios::MobileIdentity::Imsi(IMSI.to_string()),
+                tag: Some(cdma_ios::Tag(TAG)),
+                cell_identifier_list: None,
+                slot_cycle_index: None,
+                ms_information_records: cdma_ios::info_records::ms_information_records(&records),
+                is2000_mobile_capabilities: None,
+                protocol_revision: None,
+            }
+            .encode()
+            .unwrap(),
+        ),
+    ))
+    .await;
+
+    let flash = std::iter::from_fn(|| traffic_rx.try_recv().ok())
+        .find_map(|event| event.flash_with_info)
+        .expect("FWIM on F-TCH");
+    assert_eq!(flash.records.0, vec![waiting]);
+    let msg_seq = bsc.pending_forward_flash[&(cell, walsh_code)][0].msg_seq;
+
+    bsc.complete_forward_flash(cell, walsh_code, msg_seq);
+    let ack = next_a1_from_bsc(&msc_endpoint, cdma_ios::MessageType::FeatureNotificationAck).await;
+    let ack =
+        cdma_ios::FeatureNotificationAckMessage::decode(&ack.decode().unwrap().payload).unwrap();
+    assert_eq!(ack.tag, cdma_ios::Tag(TAG));
+    assert_eq!(
+        ack.mobile_identity,
+        cdma_ios::MobileIdentity::Imsi(IMSI.to_string())
+    );
+}
+
+#[tokio::test]
+async fn unacknowledged_forward_flash_is_retransmitted_then_dropped() {
+    const CALL_ID: u64 = 93;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles
+        .update_tc(cell, walsh_code, |_, tc| tc.a1_call_id = Some(CALL_ID));
+    while traffic_rx.try_recv().is_ok() {}
+
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::FlashWithInformation,
+            call_waiting_flash(Some(5)).encode().unwrap(),
+        ),
+        Some(CALL_ID),
+    ))
+    .await;
+    traffic_rx.try_recv().expect("FWIM on F-TCH");
+    let pending = &bsc.pending_forward_flash[&(cell, walsh_code)][0];
+    let (msg_seq, first_deadline) = (pending.msg_seq, pending.deadline);
+
+    let max_retries = bsc.config.traffic_retry.max_retries;
+    let mut now = first_deadline;
+    for attempt in 1..=max_retries {
+        bsc.retransmit_forward_flashes(now);
+        let entry = &bsc.pending_forward_flash[&(cell, walsh_code)][0];
+        assert_eq!((entry.attempts, entry.msg_seq), (attempt, msg_seq));
+        now = entry.deadline;
+    }
+    bsc.retransmit_forward_flashes(now);
+    assert!(bsc.pending_forward_flash.is_empty());
+    assert!(
+        no_a1_of_type(
+            &msc_endpoint,
+            cdma_ios::MessageType::FlashWithInformationAck
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn teardown_drops_a_pending_forward_flash_without_an_ack() {
+    const CALL_ID: u64 = 94;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles
+        .update_tc(cell, walsh_code, |_, tc| tc.a1_call_id = Some(CALL_ID));
+    while traffic_rx.try_recv().is_ok() {}
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::FlashWithInformation,
+            call_waiting_flash(Some(6)).encode().unwrap(),
+        ),
+        Some(CALL_ID),
+    ))
+    .await;
+    assert!(!bsc.pending_forward_flash.is_empty());
+    bsc.teardown_traffic_channel(cell, walsh_code).await;
+    assert!(bsc.pending_forward_flash.is_empty());
+    assert!(
+        no_a1_of_type(
+            &msc_endpoint,
+            cdma_ios::MessageType::FlashWithInformationAck
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn forward_telephone_events_become_one_send_burst_dtmf() {
+    const CIRCUIT: u16 = 0x0123;
+    let (msc_client, _msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles
+        .update_tc(cell, walsh_code, |_, tc| tc.msc_circuit_id = Some(CIRCUIT));
+    while traffic_rx.try_recv().is_ok() {}
+
+    let event = |event: u8, duration_samples: u16, end: bool, start_of_event: bool| {
+        cdma_ios::DtmfBearerEvent {
+            circuit_id: CIRCUIT,
+            event,
+            volume: 10,
+            duration_samples,
+            end,
+            start_of_event,
+        }
+    };
+    for digit in [1u8, 2, 3] {
+        bsc.handle_forward_bearer_dtmf(event(digit, 160, false, true));
+        bsc.handle_forward_bearer_dtmf(event(digit, 800, true, false));
+        bsc.handle_forward_bearer_dtmf(event(digit, 800, true, false));
+    }
+    let flush_at = bsc
+        .next_forward_dtmf_deadline()
+        .expect("a burst is pending");
+    bsc.flush_forward_dtmf(flush_at);
+    let burst = traffic_rx.try_recv().expect("BDTMFM on F-TCH");
+    assert_eq!(burst.mcsb.message_id, MessageId::SendBurstDtmf);
+    assert!(burst.mcsb.ack_req);
+    assert_eq!(
+        burst.send_burst_dtmf.as_ref().map(|m| m.digits.clone()),
+        Some(vec![1, 2, 3])
+    );
+    assert!(traffic_rx.try_recv().is_err());
+    assert!(bsc.next_forward_dtmf_deadline().is_none());
+}
+
+#[tokio::test]
+async fn connected_caller_is_realerted_and_its_connect_order_is_relayed() {
+    const CALL_ID: u64 = 95;
+    const MS_CONNECT_ORDER: u8 = 0b011000;
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles.update_tc(cell, walsh_code, |_, tc| {
+        tc.a1_call_id = Some(CALL_ID);
+        tc.voice_leg_role = Some(VoiceLegRole::Caller);
+        tc.mark_voice_connected(true);
+    });
+    while traffic_rx.try_recv().is_ok() {}
+
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::AlertWithInformation,
+            cdma_ios::AlertWithInformationMessage {
+                ms_information_records: None,
+            }
+            .encode()
+            .unwrap(),
+        ),
+        Some(CALL_ID),
+    ))
+    .await;
+    let alert = traffic_rx.try_recv().expect("AWIM on F-TCH");
+    assert!(alert.alert_with_info.is_some());
+    assert!(
+        bsc.mobiles
+            .get_traffic_channel(cell, walsh_code)
+            .unwrap()
+            .is_waiting_for_mt_connect_order()
+    );
+
+    bsc.inject_access_event(traffic_order_event(walsh_code, 1, MS_CONNECT_ORDER, vec![]))
+        .await;
+    let connect = next_a1_from_bsc(&msc_endpoint, cdma_ios::MessageType::Connect).await;
+    assert_eq!(connect.call_id(), Some(CALL_ID));
+    assert!(
+        bsc.mobiles
+            .get_traffic_channel(cell, walsh_code)
+            .unwrap()
+            .is_voice_connected()
+    );
+}
+
+#[tokio::test]
+async fn callee_alert_records_reach_the_mobile_unchanged() {
+    use cdma_common::lac::paging_messages::{
+        CallingPartyNumberRecord, InfoRecordType, InformationRecord, display_tag,
+    };
+    const CALL_ID: u64 = 96;
+    let (msc_client, _msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(8);
+    let (mut bsc, mut traffic_rx, walsh_code) =
+        test_bsc_with_active_traffic_channel_and_msc_client(
+            SERVICE_OPTION_QCELP13,
+            Arc::new(msc_client),
+        )
+        .await;
+    let cell = bsc.mobiles[0].serving_cell.unwrap();
+    bsc.mobiles.update_tc(cell, walsh_code, |_, tc| {
+        tc.a1_call_id = Some(CALL_ID);
+        tc.voice_leg_role = Some(VoiceLegRole::Callee);
+    });
+    while traffic_rx.try_recv().is_ok() {}
+
+    let calling = InformationRecord {
+        record_type: InfoRecordType::CallingPartyNumber as u8,
+        data: CallingPartyNumberRecord {
+            number_type: 0,
+            number_plan: 0,
+            presentation_indicator: 0,
+            screening_indicator: 3,
+            digits: "5551212".to_string(),
+        }
+        .encode_content_bytes(),
+    };
+    let name =
+        InformationRecord::extended_display_text(display_tag::CALLING_PARTY_NAME, "Ada").unwrap();
+    let records = cdma_common::lac::InfoRecordList(vec![calling.clone(), name.clone()]);
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message_for_call(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::AlertWithInformation,
+            cdma_ios::AlertWithInformationMessage {
+                ms_information_records: cdma_ios::info_records::ms_information_records(&records),
+            }
+            .encode()
+            .unwrap(),
+        ),
+        Some(CALL_ID),
+    ))
+    .await;
+    let alert = traffic_rx
+        .try_recv()
+        .expect("AWIM on F-TCH")
+        .alert_with_info
+        .expect("AWIM body");
+    assert_eq!(alert.records.0.len(), 3);
+    assert_eq!(alert.records.0[0].record_type, InfoRecordType::Signal as u8);
+    assert_eq!(alert.records.0[1..], [calling, name]);
+    assert_eq!(alert.display_text().as_deref(), Some("Ada"));
+}
+
+#[tokio::test]
+async fn feature_notification_is_sent_on_the_paging_channel_and_acked_to_the_msc() {
+    const IMSI: &str = "310005551230001";
+    const TAG: u32 = 0x55;
+    let bts_client = Arc::new(CapturingBtsClient::default());
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(4);
+    let msc: Arc<dyn crate::a1_edge::MscClient> = Arc::new(msc_client);
+    let mut bsc = test_bsc_with_max_slot_cycle_index(2);
+    bsc.config
+        .bts
+        .resolve(None)
+        .expect("one enrolled cell")
+        .set_control(bts_client.clone() as Arc<dyn BtsControlClient>);
+    bsc.config.msc_client = msc.clone();
+    bsc.a1.msc_client = msc;
+
+    let records = cdma_common::lac::InfoRecordList(vec![
+        cdma_common::lac::paging_messages::InformationRecord::message_waiting(
+            cdma_common::lac::paging_messages::MessageWaitingRecord { msg_count: 3 },
+        ),
+    ]);
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::FeatureNotification,
+            cdma_ios::FeatureNotificationMessage {
+                mobile_identity: cdma_ios::MobileIdentity::Imsi(IMSI.to_string()),
+                tag: Some(cdma_ios::Tag(TAG)),
+                cell_identifier_list: None,
+                slot_cycle_index: None,
+                ms_information_records: cdma_ios::info_records::ms_information_records(&records),
+                is2000_mobile_capabilities: None,
+                protocol_revision: None,
+            }
+            .encode()
+            .unwrap(),
+        ),
+    ))
+    .await;
+
+    let correlation_id = {
+        let messages = bts_client.pch_messages.lock();
+        assert_eq!(messages.len(), 1);
+        let aim = messages[0].air_interface_message.as_ref().unwrap();
+        assert_eq!(
+            MessageId::from_wire(
+                cdma_common::lac::message_types::WireChannel::ForwardCommon,
+                aim.message_type,
+            ),
+            Some(MessageId::FeatureNotification)
+        );
+        assert!(messages[0].layer2_ack_request_results.is_some());
+        messages[0].correlation_id.unwrap().0
+    };
+
+    bsc.handle_pch_transfer_ack(PchTransferAckEvent {
+        correlation_id: Some(correlation_id),
+        cause: None,
+        bts_l2_termination: None,
+    })
+    .await;
+    assert!(
+        bsc.pending_feature_notifications
+            .contains_key(&correlation_id)
+    );
+
+    bsc.handle_pch_transfer_ack(PchTransferAckEvent {
+        correlation_id: Some(correlation_id),
+        cause: None,
+        bts_l2_termination: Some(true),
+    })
+    .await;
+    let ack = next_a1_from_bsc(&msc_endpoint, cdma_ios::MessageType::FeatureNotificationAck).await;
+    let ack =
+        cdma_ios::FeatureNotificationAckMessage::decode(&ack.decode().unwrap().payload).unwrap();
+    assert_eq!(ack.tag, cdma_ios::Tag(TAG));
+    assert_eq!(
+        ack.mobile_identity,
+        cdma_ios::MobileIdentity::Imsi(IMSI.to_string())
+    );
+    assert!(bsc.pending_feature_notifications.is_empty());
+}
+
+#[tokio::test]
+async fn service_redirection_is_sent_on_the_paging_channel_and_the_mobile_leaves_on_ack() {
+    const IMSI: &str = "311480000000001";
+    let bts_client = Arc::new(CapturingBtsClient::default());
+    let mut bsc = test_bsc_with_max_slot_cycle_index(2);
+    bsc.config
+        .bts
+        .resolve(None)
+        .expect("one enrolled cell")
+        .set_control(bts_client.clone() as Arc<dyn BtsControlClient>);
+    let addr = cdma_common::lac::paging_messages::MsAddress::Esn(0x8000_0001);
+    bsc.mobiles.push(MobileStation::new_for_test(
+        addr.clone(),
+        Some(0x8000_0001),
+        Some(IMSI.to_string()),
+        6,
+        MsState::Registered,
+        2,
+        None,
+    ));
+    let record = cdma_common::lac::paging_messages::ExtendedRedirectionRecord::Cdma {
+        band_class: 1,
+        expected_sid: 0,
+        expected_nid: 65535,
+        cdma_chans: vec![75],
+        redirect_subclasses: None,
+    };
+    let (record_type, record_octets) = record.to_parts().unwrap();
+    bsc.handle_incoming_a1_message(crate::a1_edge::EncodedA1Message::from_message(
+        &cdma_ios::Message::new(
+            cdma_ios::MessageType::ServiceRedirection,
+            cdma_ios::ServiceRedirectionMessage {
+                redirection_record: cdma_ios::Is2000RedirectionRecord {
+                    record_type,
+                    record: record_octets,
+                },
+                info: cdma_ios::ServiceRedirectionInfo {
+                    return_if_fail: true,
+                    ..Default::default()
+                },
+                mobile_identity: cdma_ios::MobileIdentity::Imsi(IMSI.to_string()),
+                mobile_identity_esn: None,
+                protocol_revision: None,
+            }
+            .encode()
+            .unwrap(),
+        ),
+    ))
+    .await;
+
+    let correlation_id = {
+        let messages = bts_client.pch_messages.lock();
+        assert_eq!(messages.len(), 1);
+        let aim = messages[0].air_interface_message.as_ref().unwrap();
+        assert_eq!(
+            MessageId::from_wire(
+                cdma_common::lac::message_types::WireChannel::ForwardCommon,
+                aim.message_type,
+            ),
+            Some(MessageId::ServiceRedirection)
+        );
+        messages[0].correlation_id.unwrap().0
+    };
+    assert_eq!(
+        bsc.mobiles.get(&addr).unwrap().registration_status,
+        super::mobiles::RegistrationStatus::Redirected
+    );
+    bsc.handle_pch_transfer_ack(PchTransferAckEvent {
+        correlation_id: Some(correlation_id),
+        cause: None,
+        bts_l2_termination: Some(true),
+    })
+    .await;
+    assert!(bsc.mobiles.get(&addr).is_none());
+    assert!(bsc.pending_service_redirections.is_empty());
+}
+
+#[tokio::test]
+async fn a_full_cell_sends_the_origination_to_the_overflow_carrier() {
+    const CALL_ID: u64 = 7070;
+    const VOICE_SO: u16 = 3;
+    let bts_client = Arc::new(CapturingBtsClient::default());
+    let (msc_client, msc_endpoint) = crate::a1_edge::InProcessMscClient::pair(4);
+    let mut bsc = Bsc::new(Config {
+        bts: test_registry(
+            OverheadParameters::default(),
+            Some(bts_client.clone() as Arc<dyn BtsControlClient>),
+        ),
+        traffic_assignment: TrafficAssignmentConfig {
+            overflow_carrier: Some(crate::config::OverflowCarrierConfig {
+                band_class: 1,
+                channel: 75,
+                pilot_pns: vec![12],
+            }),
+            ..TrafficAssignmentConfig::default()
+        },
+        access_event_rx: None,
+        cell_detach_rx: None,
+        access_event_broadcast: None,
+        sms_request_rx: None,
+        sms_request_tx: None,
+        data_request_rx: None,
+        data_request_tx: None,
+        power_override_request_rx: None,
+        power_override_request_tx: None,
+        mobiles_tx: None,
+        paging_broadcast: None,
+        traffic_broadcast: None,
+        hlr_repo: None,
+        msc_client: Arc::new(msc_client),
+        traffic_retry: TrafficRetryConfig::default(),
+        voice_timeouts: Default::default(),
+        pcf_client: None,
+        mobile_idle_timeout_s: 0,
+        bts_paging_state: None,
+        node_id: "bsc-overflow-test".to_string(),
+        msc_voice_bearer: None,
+    });
+    let addr = cdma_common::lac::paging_messages::MsAddress::Esn(0x8000_0002);
+    bsc.mobiles.push(MobileStation::new_for_test(
+        addr.clone(),
+        Some(0x8000_0002),
+        Some("310005000000002".to_string()),
+        6,
+        MsState::Registered,
+        2,
+        None,
+    ));
+    bsc.a1.push_pending_assignment(
+        CALL_ID,
+        super::a1::PendingA1Assignment {
+            fwd_address: addr,
+            ack_msg_seq: 0,
+            requested_tx_time: None,
+            tx_deadline: None,
+            kind: PendingA1AssignmentKind::Voice {
+                session_id: uuid::Uuid::new_v4(),
+                leg_role: VoiceLegRole::Caller,
+                renegotiate_from_so: None,
+            },
+            bind_existing_traffic: false,
+        },
+    );
+    bsc.handle_incoming_a1_message(test_assignment_request_message(CALL_ID, 1, VOICE_SO))
+        .await;
+
+    {
+        let messages = bts_client.pch_messages.lock();
+        let aim = messages
+            .iter()
+            .filter_map(|m| m.air_interface_message.as_ref())
+            .find(|aim| {
+                MessageId::from_wire(
+                    cdma_common::lac::message_types::WireChannel::ForwardCommon,
+                    aim.message_type,
+                ) == Some(MessageId::ExtChannelAssignment)
+            })
+            .expect("overflow ECAM on the paging channel");
+        assert!(!aim.message.is_empty());
+    }
+    let failure = msc_endpoint
+        .recv_from_bsc()
+        .await
+        .expect("Assignment Failure to the MSC");
+    assert_eq!(failure.call_id(), Some(CALL_ID));
+    let decoded = failure.decode().unwrap();
+    assert_eq!(
+        decoded.message_type,
+        cdma_ios::MessageType::AssignmentFailure
+    );
+    let message = cdma_ios::AssignmentFailureMessage::decode(&decoded.payload).unwrap();
+    assert_eq!(message.cause.0, 0x21);
+}
+
+#[tokio::test]
+async fn sms_transport_acknowledgments_and_opaque_payloads_are_relayed_unchanged() {
+    for payload in [
+        cdma_common::sms::encode_sms_cause_code(7, 0),
+        vec![0xff, 0, 1],
+    ] {
+        let (mut bsc, endpoint, _) = cold_meid_bsc();
+        let decoded = bsc
+            .decode_reverse_sms(&payload, "1000", None, "access")
+            .unwrap();
+        assert!(decoded.reply_seq.is_none());
+        let mut event = registration_event();
+        event.scm = None;
+        event.mob_p_rev = None;
+        event.message_id = MessageId::DataBurst;
+        event.burst_type = Some(cdma_common::consts::BURST_TYPE_SMS);
+        event.data_burst_fields = Some(payload.clone());
+        bsc.inject_access_event(event.clone()).await;
+        process_identity_wakeup(&mut bsc).await;
+        bsc.inject_access_event(meid_access_response(&event)).await;
+        process_identity_wakeup(&mut bsc).await;
+        let encoded = tokio::time::timeout(Duration::from_secs(1), endpoint.recv_from_bsc())
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded = encoded.decode().unwrap();
+        assert_eq!(decoded.message_type, cdma_ios::MessageType::AddsTransfer);
+        let transfer = cdma_ios::AddsTransferMessage::decode(&decoded.payload).unwrap();
+        assert_eq!(transfer.adds_user_part.data, payload);
     }
 }

@@ -48,6 +48,7 @@ const MO_DEDUP_HASH_SEED: i64 = 0;
 /// ID and an opaque User Data byte payload (used for WAP Push notifications).
 #[derive(Debug, Clone, Default)]
 pub struct CreateSubmissionOptions<'a> {
+    pub metadata: Option<&'a crate::model::SmsMetadata>,
     pub message_idempotency_key: Option<&'a str>,
     /// C.S0015-B teleservice ID. `None` selects WMT (0x1002).
     pub teleservice_id: Option<u16>,
@@ -60,6 +61,54 @@ pub struct CreateSubmissionOptions<'a> {
 
 #[async_trait]
 pub trait SmscRepository: Send + Sync {
+    async fn original_submit_id(
+        &self,
+        _sender: &str,
+        _recipient: &str,
+        _recipient_subscriber_id: Option<Uuid>,
+        _delivered_message_id: u16,
+        _kind: cdma_common::sms::MessageType,
+    ) -> Result<Option<u16>, cdma_common::error::Error> {
+        Ok(None)
+    }
+
+    async fn record_segment_progress(
+        &self,
+        _sms_id: Uuid,
+        _attempt_id: Uuid,
+        _segments: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
+        Err("SMS progress storage is unavailable".into())
+    }
+
+    async fn expire_due(
+        &self,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<SmsSubmission>, cdma_common::error::Error> {
+        Ok(Vec::new())
+    }
+
+    async fn accept_part(
+        &self,
+        _part: crate::reassembly::ReassemblyPart,
+    ) -> Result<crate::reassembly::Intake, cdma_common::error::Error> {
+        Err("Multipart SMS storage is unavailable".into())
+    }
+    async fn flush_reassembly(
+        &self,
+        _older_than: DateTime<Utc>,
+    ) -> Result<Vec<SmsSubmission>, cdma_common::error::Error> {
+        Ok(Vec::new())
+    }
+
+    async fn save_metadata(
+        &self,
+        _sms_id: Uuid,
+        _metadata: &crate::model::SmsMetadata,
+    ) -> Result<(), cdma_common::error::Error> {
+        Err("SMS metadata storage is unavailable".into())
+    }
+
     /// Claims the submission and creates its attempt atomically.
     async fn claim_delivery(
         &self,
@@ -70,6 +119,17 @@ pub trait SmscRepository: Send + Sync {
     }
 
     /// Updates the submission and attempt atomically. Rejects stale outcomes.
+    async fn finish_delivery_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        outcome: DeliveryCompletion,
+        _segments_delivered: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
+        self.finish_delivery(sms_id, attempt_id, outcome)
+            .await
+            .map_err(Into::into)
+    }
     async fn finish_delivery(
         &self,
         _sms_id: Uuid,
@@ -97,6 +157,7 @@ pub trait SmscRepository: Send + Sync {
         originating_subscriber_id: Option<Uuid>,
         destination_subscriber_id: Option<Uuid>,
         fingerprint: &MoSmsFingerprint,
+        options: crate::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String>;
 
     async fn update_submission_state(
@@ -185,6 +246,28 @@ fn timestamp_to_datetime(ts: Option<prost_types::Timestamp>) -> Result<DateTime<
 }
 
 fn submission_from_proto(value: proto::SmsSubmission) -> Result<SmsSubmission, String> {
+    let mut metadata = crate::options::metadata_from_options(value.options.as_ref())
+        .map_err(|error| error.to_string())?;
+    metadata.mt_encoding = value
+        .mt_encoding
+        .map(|value| u8::try_from(value).map_err(|error| error.to_string()))
+        .transpose()?;
+    metadata.mo_encoding = value
+        .mo_encoding
+        .map(|value| u8::try_from(value).map_err(|error| error.to_string()))
+        .transpose()?;
+    metadata.mt_segments_total = value.mt_segments_total;
+    metadata.mt_segments_done = value.mt_segments_done;
+    metadata.mt_message_type = if value.mt_message_type == 0 {
+        1
+    } else {
+        u8::try_from(value.mt_message_type).map_err(|error| error.to_string())?
+    };
+    metadata.ack_of_sms_id = value
+        .ack_of_sms_id
+        .map(|value| Uuid::parse_str(&value).map_err(|error| error.to_string()))
+        .transpose()?;
+    metadata.degraded = value.degraded;
     Ok(SmsSubmission {
         message_idempotency_key: value.message_idempotency_key,
         sms_id: Uuid::parse_str(&value.sms_id).map_err(|e| format!("invalid sms_id: {e}"))?,
@@ -216,6 +299,7 @@ fn submission_from_proto(value: proto::SmsSubmission) -> Result<SmsSubmission, S
             .transpose()?,
         raw_user_data: value.raw_user_data,
         from_interconnect: value.from_interconnect,
+        metadata,
     })
 }
 
@@ -281,6 +365,16 @@ impl SmscRepository for GrpcSmscRepository {
                 destination_imsi,
                 teleservice_id: options.teleservice_id.map(u32::from),
                 raw_user_data: options.raw_user_data.map(<[u8]>::to_vec),
+                options: options.metadata.map(crate::options::options_to_proto),
+                mt_message_type: options
+                    .metadata
+                    .map_or(1, |metadata| u32::from(metadata.mt_message_type)),
+                ack_of_sms_id: options
+                    .metadata
+                    .and_then(|metadata| metadata.ack_of_sms_id.map(|id| id.to_string())),
+                mo_encoding: options
+                    .metadata
+                    .and_then(|metadata| metadata.mo_encoding.map(u32::from)),
                 from_interconnect: options.from_interconnect,
                 message_idempotency_key: options.message_idempotency_key.map(str::to_owned),
             })
@@ -302,6 +396,7 @@ impl SmscRepository for GrpcSmscRepository {
         originating_subscriber_id: Option<Uuid>,
         destination_subscriber_id: Option<Uuid>,
         fingerprint: &MoSmsFingerprint,
+        options: crate::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String> {
         let mut client = self.client();
         let response = client
@@ -311,6 +406,12 @@ impl SmscRepository for GrpcSmscRepository {
                 text: text.to_string(),
                 originating_subscriber_id: originating_subscriber_id.map(|id| id.to_string()),
                 destination_subscriber_id: destination_subscriber_id.map(|id| id.to_string()),
+                options: options.metadata.map(crate::options::options_to_proto),
+                teleservice_id: options.teleservice_id.map(u32::from),
+                raw_user_data: options.raw_user_data.map(<[u8]>::to_vec),
+                mo_encoding: options
+                    .metadata
+                    .and_then(|metadata| metadata.mo_encoding.map(u32::from)),
                 fingerprint: Some(proto::MoSmsFingerprint {
                     teleservice_id: u32::from(fingerprint.teleservice_id),
                     message_type: u32::from(fingerprint.message_type),
@@ -487,10 +588,11 @@ const SUBMISSION_COLUMNS: &str = "sms_id, originating_number, \
     originating_subscriber_id, destination_subscriber_id, text, \
     mo_teleservice_id, mo_message_type, mo_message_id, \
     state, failure_reason, created_at, updated_at, \
-    teleservice_id, raw_user_data, from_interconnect, message_idempotency_key";
+    teleservice_id, raw_user_data, from_interconnect, message_idempotency_key, metadata";
 
 #[derive(sqlx::FromRow)]
 struct SmsSubmissionRow {
+    pub metadata: serde_json::Value,
     pub message_idempotency_key: Option<String>,
     pub sms_id: Uuid,
     pub originating_number: String,
@@ -524,6 +626,7 @@ impl SmsSubmissionRow {
             .map(|v| u16::try_from(v).map_err(|_| "teleservice_id out of range".to_string()))
             .transpose()?;
         Ok(SmsSubmission {
+            metadata: serde_json::from_value(self.metadata).map_err(|error| error.to_string())?,
             sms_id: self.sms_id,
             message_idempotency_key: self.message_idempotency_key,
             originating_number: self.originating_number,
@@ -578,12 +681,13 @@ impl SmsDeliveryAttemptRow {
 }
 
 pub struct PostgresSmscRepository {
-    pool: PgPool,
+    pub(super) events: Option<cdma_events::EventPublisher>,
+    pub(super) pool: PgPool,
 }
 
 impl PostgresSmscRepository {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, events: None }
     }
 
     pub async fn connect_from_config(config: &crate::SmscNodeConfig) -> Result<Self, String> {
@@ -632,6 +736,120 @@ fn format_postgres_connect_error(component: &str, error: &sqlx::Error) -> String
 
 #[async_trait]
 impl SmscRepository for PostgresSmscRepository {
+    async fn original_submit_id(
+        &self,
+        sender: &str,
+        recipient: &str,
+        recipient_subscriber_id: Option<Uuid>,
+        delivered_message_id: u16,
+        kind: cdma_common::sms::MessageType,
+    ) -> Result<Option<u16>, cdma_common::error::Error> {
+        let requested_option = match kind {
+            cdma_common::sms::MessageType::UserAck => "user_ack_requested",
+            cdma_common::sms::MessageType::ReadAck => "read_ack_requested",
+            _ => return Ok(None),
+        };
+        let original = sqlx::query_scalar::<_, i32>(
+            "SELECT (s.metadata->'options'->>'origin_message_id')::integer FROM smsc.sms_submissions s \
+             WHERE s.originating_number=$1 AND (s.destination_number=$2 OR s.destination_subscriber_id=$3) \
+             AND (s.metadata->>'mt_message_type')::integer=1 \
+             AND s.metadata->'options'->>'origin_message_id' IS NOT NULL \
+             AND (s.metadata->'options'->>$4)::boolean IS TRUE \
+             AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.metadata->'mt_segments') segment WHERE (segment->>'message_id')::integer=$5) \
+             ORDER BY s.created_at DESC LIMIT 1"
+        ).bind(sender).bind(recipient).bind(recipient_subscriber_id).bind(requested_option).bind(i32::from(delivered_message_id))
+            .fetch_optional(&self.pool).await?;
+        original.map(u16::try_from).transpose().map_err(Into::into)
+    }
+
+    async fn record_segment_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        segments: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
+        let mut tx = self.pool.begin().await?;
+        let Some(value) = sqlx::query_scalar::<_,serde_json::Value>("SELECT metadata FROM smsc.sms_submissions WHERE sms_id=$1 AND state='paging' FOR UPDATE")
+            .bind(sms_id).fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let Some(previous) = sqlx::query_scalar::<_,i32>("SELECT segments_delivered FROM smsc.sms_delivery_attempts WHERE sms_id=$1 AND sms_delivery_attempt_id=$2 AND state='paging' AND attempt_number=(SELECT MAX(attempt_number) FROM smsc.sms_delivery_attempts WHERE sms_id=$1) FOR UPDATE")
+            .bind(sms_id).bind(attempt_id).fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let previous = u32::try_from(previous)?;
+        if segments <= previous {
+            return Ok(false);
+        }
+        let mut metadata: crate::model::SmsMetadata = serde_json::from_value(value)?;
+        metadata.mt_segments_done = metadata
+            .mt_segments_done
+            .checked_add(segments - previous)
+            .ok_or("SMS progress overflow")?;
+        if metadata
+            .mt_segments_total
+            .is_some_and(|total| metadata.mt_segments_done > total)
+        {
+            return Err("SMS progress exceeds total".into());
+        }
+        sqlx::query("UPDATE smsc.sms_delivery_attempts SET segments_delivered=$3,updated_at=NOW() WHERE sms_id=$1 AND sms_delivery_attempt_id=$2")
+            .bind(sms_id).bind(attempt_id).bind(i32::try_from(segments)?).execute(&mut *tx).await?;
+        sqlx::query("UPDATE smsc.sms_submissions SET metadata=$2,updated_at=NOW() WHERE sms_id=$1")
+            .bind(sms_id)
+            .bind(serde_json::to_value(metadata)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        if let Some(message) = self.get_submission(sms_id).await? {
+            self.publish_sms_event(&message, cdma_events::proto::SmsEventKind::SegmentDelivered);
+        }
+        Ok(true)
+    }
+
+    async fn expire_due(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<SmsSubmission>, cdma_common::error::Error> {
+        let mut tx = self.pool.begin().await?;
+        let rows=sqlx::query_as::<_,SmsSubmissionRow>(&format!("UPDATE smsc.sms_submissions SET state='expired',failure_reason='Message validity expired',updated_at=$1 WHERE sms_id IN (SELECT sms_id FROM smsc.sms_submissions WHERE state IN ('accepted','paging') AND (metadata->>'expires_at')::timestamptz<=$1 ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING {SUBMISSION_COLUMNS}")).bind(now).fetch_all(&mut *tx).await?;
+        let messages = rows
+            .into_iter()
+            .map(|row| row.try_into_submission().map_err(Into::into))
+            .collect::<Result<Vec<_>, cdma_common::error::Error>>()?;
+        for message in &messages {
+            crate::acknowledgment::persist_report(&mut tx, message, &SmsState::Expired).await?;
+            sqlx::query("UPDATE smsc.sms_delivery_attempts SET state='expired',completed_at=$2,updated_at=$2,failure_reason='Message validity expired' WHERE sms_id=$1 AND state='paging'").bind(message.sms_id).bind(now).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        for message in &messages {
+            self.publish_sms_event(message, cdma_events::proto::SmsEventKind::Expired);
+        }
+        Ok(messages)
+    }
+
+    async fn accept_part(
+        &self,
+        part: crate::reassembly::ReassemblyPart,
+    ) -> Result<crate::reassembly::Intake, cdma_common::error::Error> {
+        self.ingest_part(part).await
+    }
+    async fn flush_reassembly(
+        &self,
+        older_than: DateTime<Utc>,
+    ) -> Result<Vec<SmsSubmission>, cdma_common::error::Error> {
+        self.flush_parts(older_than).await
+    }
+
+    async fn save_metadata(
+        &self,
+        sms_id: Uuid,
+        metadata: &crate::model::SmsMetadata,
+    ) -> Result<(), cdma_common::error::Error> {
+        sqlx::query("UPDATE smsc.sms_submissions SET metadata=$2 WHERE sms_id=$1")
+            .bind(sms_id)
+            .bind(serde_json::to_value(metadata).map_err(|error| error.to_string())?)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     async fn claim_delivery(
         &self,
         sms_id: Uuid,
@@ -640,7 +858,7 @@ impl SmscRepository for PostgresSmscRepository {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         let claimed = sqlx::query_scalar::<_, Uuid>(
             "UPDATE sms_submissions SET state='paging', updated_at=NOW() \
-             WHERE sms_id=$1 AND state='accepted' RETURNING sms_id",
+             WHERE sms_id=$1 AND state='accepted' AND COALESCE((metadata->>'store_only')::boolean,FALSE)=FALSE AND ((metadata->>'not_before') IS NULL OR (metadata->>'not_before')::timestamptz<=NOW()) AND ((metadata->>'expires_at') IS NULL OR (metadata->>'expires_at')::timestamptz>NOW()) RETURNING sms_id",
         )
         .bind(sms_id)
         .fetch_optional(&mut *tx)
@@ -674,20 +892,65 @@ impl SmscRepository for PostgresSmscRepository {
         attempt_id: Uuid,
         outcome: DeliveryCompletion,
     ) -> Result<bool, String> {
+        self.finish_delivery_progress(sms_id, attempt_id, outcome, 0)
+            .await
+            .map_err(|error| error.to_string())
+    }
+    async fn finish_delivery_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        outcome: DeliveryCompletion,
+        segments_delivered: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let state = sqlx::query_scalar::<_, String>(
-            "SELECT state FROM sms_submissions WHERE sms_id=$1 FOR UPDATE",
+        let row = sqlx::query_as::<_, (String, serde_json::Value)>(
+            "SELECT state, metadata FROM sms_submissions WHERE sms_id=$1 FOR UPDATE",
         )
         .bind(sms_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
-        if state.as_deref() != Some("paging") {
+        let Some((state, value)) = row else {
             return Ok(false);
+        };
+        if state != "paging" {
+            return Ok(false);
+        }
+        let Some(previous) = sqlx::query_scalar::<_, i32>("SELECT segments_delivered FROM smsc.sms_delivery_attempts WHERE sms_id=$1 AND sms_delivery_attempt_id=$2 AND state='paging' AND attempt_number=(SELECT MAX(attempt_number) FROM smsc.sms_delivery_attempts WHERE sms_id=$1) FOR UPDATE")
+            .bind(sms_id).bind(attempt_id).fetch_optional(&mut *tx).await? else { return Ok(false) };
+        let previous = u32::try_from(previous)?;
+        let delivered = matches!(outcome, DeliveryCompletion::Delivered);
+        let mut metadata: crate::model::SmsMetadata =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        let progress = if delivered && segments_delivered == 0 {
+            metadata
+                .mt_segments_total
+                .unwrap_or(1)
+                .saturating_sub(metadata.mt_segments_done)
+        } else {
+            segments_delivered.saturating_sub(previous)
+        };
+        metadata.mt_segments_done = metadata
+            .mt_segments_done
+            .checked_add(progress)
+            .ok_or("SMS segment progress overflow")?;
+        if metadata
+            .mt_segments_total
+            .is_some_and(|total| metadata.mt_segments_done > total)
+        {
+            return Err("SMS segment progress exceeds total".into());
+        }
+        if delivered
+            && metadata
+                .mt_segments_total
+                .is_some_and(|total| metadata.mt_segments_done != total)
+        {
+            return Err("SMS delivery is incomplete".into());
         }
         let states = outcome.states();
         let updated = sqlx::query(
-            "UPDATE sms_delivery_attempts SET state=$3, failure_reason=$4, \
+            "UPDATE sms_delivery_attempts SET state=$3, failure_reason=$4, segments_delivered=$5, \
              completed_at=NOW(), updated_at=NOW() WHERE sms_id=$1 \
              AND sms_delivery_attempt_id=$2 AND state='paging' \
              AND attempt_number=(SELECT MAX(attempt_number) FROM sms_delivery_attempts WHERE sms_id=$1)",
@@ -696,20 +959,42 @@ impl SmscRepository for PostgresSmscRepository {
         .bind(attempt_id)
         .bind(states.attempt.as_str())
         .bind(&states.reason)
+        .bind(i32::try_from(previous + progress)?)
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
         if updated.rows_affected() == 0 {
             return Ok(false);
         }
-        sqlx::query("UPDATE sms_submissions SET state=$2, failure_reason=$3, updated_at=NOW() WHERE sms_id=$1")
+        sqlx::query("UPDATE sms_submissions SET state=$2, failure_reason=$3, metadata=$4, updated_at=NOW() WHERE sms_id=$1")
             .bind(sms_id)
             .bind(states.submission.as_str())
             .bind(states.reason)
+            .bind(serde_json::to_value(&metadata).map_err(|error|error.to_string())?)
             .execute(&mut *tx)
             .await
             .map_err(|e| e.to_string())?;
+        let original = sqlx::query_as::<_, SmsSubmissionRow>(&format!(
+            "SELECT {SUBMISSION_COLUMNS} FROM smsc.sms_submissions WHERE sms_id=$1"
+        ))
+        .bind(sms_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?
+        .try_into_submission()?;
+        crate::acknowledgment::persist_report(&mut tx, &original, &states.submission)
+            .await
+            .map_err(|error| error.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        if progress > 0 {
+            self.publish_sms_event(
+                &original,
+                cdma_events::proto::SmsEventKind::SegmentDelivered,
+            );
+        }
+        if let Some(kind) = crate::events::terminal_kind(&original) {
+            self.publish_sms_event(&original, kind);
+        }
         Ok(true)
     }
 
@@ -737,9 +1022,9 @@ impl SmscRepository for PostgresSmscRepository {
                 destination_number, destination_esn, destination_imsi,
                 text, originating_subscriber_id, destination_subscriber_id,
                 mo_teleservice_id, mo_message_type, mo_message_id,
-                teleservice_id, raw_user_data, from_interconnect, message_idempotency_key
+                teleservice_id, raw_user_data, from_interconnect, message_idempotency_key, metadata
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9, $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULL, NULL, NULL, $9, $10, $11, $12, $13)
             ON CONFLICT (originating_number, destination_number, destination_esn,
                          destination_imsi, message_idempotency_key)
                 WHERE message_idempotency_key IS NOT NULL
@@ -760,10 +1045,15 @@ impl SmscRepository for PostgresSmscRepository {
         .bind(options.raw_user_data)
         .bind(options.from_interconnect)
         .bind(options.message_idempotency_key)
+        .bind(
+            serde_json::to_value(options.metadata.cloned().unwrap_or_default())
+                .map_err(|error| error.to_string())?,
+        )
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| format!("db error: {}", e))?;
 
+        let created = row.is_some();
         let row = match row {
             Some(row) => row,
             None => sqlx::query_as::<_, SmsSubmissionRow>(&format!(
@@ -783,7 +1073,11 @@ impl SmscRepository for PostgresSmscRepository {
             .await
             .map_err(|e| format!("db error: {e}"))?,
         };
-        row.try_into_submission()
+        let submission = row.try_into_submission()?;
+        if created {
+            self.publish_sms_event(&submission, cdma_events::proto::SmsEventKind::Accepted);
+        }
+        Ok(submission)
     }
 
     async fn create_or_get_recent_mo_submission(
@@ -794,6 +1088,7 @@ impl SmscRepository for PostgresSmscRepository {
         originating_subscriber_id: Option<Uuid>,
         destination_subscriber_id: Option<Uuid>,
         fingerprint: &MoSmsFingerprint,
+        options: crate::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         let key = serde_json::to_string(&(
@@ -804,6 +1099,7 @@ impl SmscRepository for PostgresSmscRepository {
             fingerprint.teleservice_id,
             fingerprint.message_type,
             fingerprint.message_id,
+            options.raw_user_data,
         ))
         .map_err(|e| e.to_string())?;
         // Concurrent retransmissions must share one submission.
@@ -824,6 +1120,7 @@ impl SmscRepository for PostgresSmscRepository {
               AND mo_teleservice_id = $5
               AND mo_message_type = $6
               AND mo_message_id = $7
+              AND raw_user_data IS NOT DISTINCT FROM $8
               AND created_at >= NOW() - INTERVAL '{window} minutes'
             ORDER BY created_at DESC
             LIMIT 1
@@ -839,6 +1136,7 @@ impl SmscRepository for PostgresSmscRepository {
             .bind(fingerprint.teleservice_id as i32)
             .bind(fingerprint.message_type as i32)
             .bind(fingerprint.message_id as i32)
+            .bind(options.raw_user_data)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("db error: {}", e))?;
@@ -856,9 +1154,9 @@ impl SmscRepository for PostgresSmscRepository {
                 destination_number, destination_esn, destination_imsi,
                 text, originating_subscriber_id, destination_subscriber_id,
                 mo_teleservice_id, mo_message_type, mo_message_id,
-                teleservice_id, raw_user_data
+                teleservice_id, raw_user_data, metadata
             )
-            VALUES ($1, $2, $3, NULL, NULL, $4, $5, $6, $7, $8, $9, NULL, NULL)
+            VALUES ($1, $2, $3, NULL, NULL, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING {SUBMISSION_COLUMNS}
             "#,
             SUBMISSION_COLUMNS = SUBMISSION_COLUMNS
@@ -872,12 +1170,25 @@ impl SmscRepository for PostgresSmscRepository {
         .bind(fingerprint.teleservice_id as i32)
         .bind(fingerprint.message_type as i32)
         .bind(fingerprint.message_id as i32)
+        .bind(
+            options
+                .teleservice_id
+                .map(i32::from)
+                .or(Some(i32::from(fingerprint.teleservice_id))),
+        )
+        .bind(options.raw_user_data)
+        .bind(
+            serde_json::to_value(options.metadata.cloned().unwrap_or_default())
+                .map_err(|error| error.to_string())?,
+        )
         .fetch_one(&mut *tx)
         .await
         .map_err(|e| format!("db error: {}", e))?;
 
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok((row.try_into_submission()?, true))
+        let submission = row.try_into_submission()?;
+        self.publish_sms_event(&submission, cdma_events::proto::SmsEventKind::Accepted);
+        Ok((submission, true))
     }
 
     async fn update_submission_state(

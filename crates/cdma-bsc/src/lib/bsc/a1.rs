@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cdma_common::lac::paging_messages::{CallingPartyNumberRecord, MsAddress};
+use cdma_common::lac::paging_messages::MsAddress;
 use log::{debug, info, warn};
 use tokio::spawn;
 
@@ -228,6 +228,18 @@ impl Bsc {
                 };
                 self.handle_a1_adds_page(msg);
             }
+            cdma_ios::MessageType::ServiceRedirection => {
+                match cdma_ios::ServiceRedirectionMessage::decode(&decoded.payload) {
+                    Ok(msg) => self.handle_a1_service_redirection(call_id, msg),
+                    Err(e) => warn!("BSC: failed to decode Service Redirection: {e}"),
+                }
+            }
+            cdma_ios::MessageType::FeatureNotification => {
+                match cdma_ios::FeatureNotificationMessage::decode(&decoded.payload) {
+                    Ok(msg) => self.handle_a1_feature_notification(msg),
+                    Err(e) => warn!("BSC: failed to decode Feature Notification: {e}"),
+                }
+            }
             cdma_ios::MessageType::AddsDeliver => {
                 let msg = match cdma_ios::AddsDeliverMessage::decode(&decoded.payload) {
                     Ok(m) => m,
@@ -251,6 +263,14 @@ impl Bsc {
                     }
                 };
                 self.handle_a1_alert_with_information(call_id, awi);
+            }
+            cdma_ios::MessageType::FlashWithInformation => {
+                match cdma_ios::FlashWithInformationMessage::decode(&decoded.payload) {
+                    Ok(flash) => self.handle_a1_flash_with_information(call_id, flash),
+                    Err(error) => {
+                        warn!("BSC: failed to decode A1 Flash with Information: {}", error)
+                    }
+                }
             }
             cdma_ios::MessageType::Progress => {
                 let progress = match cdma_ios::ProgressMessage::decode(&decoded.payload) {
@@ -436,16 +456,25 @@ impl Bsc {
             .map(|tc| (tc.voice_leg_role, tc.voice_session_id))
             .unwrap_or((None, None));
         let session_kind = session_id.and_then(|id| self.voice.session(id).map(|s| s.kind));
-        let stashed_calling_party = session_id.and_then(|id| {
-            self.voice
-                .session(id)
-                .and_then(|s| s.calling_party_record.clone())
-        });
+        let stashed_records = session_id
+            .and_then(|id| self.voice.session(id))
+            .and_then(|s| s.alert_records.clone());
+        // A.S0014-D 4.2.55: the records reach the mobile unchanged.
+        let msc_records = msg
+            .ms_information_records
+            .as_ref()
+            .map(cdma_ios::info_records::info_record_list);
 
         let bypass_alert_answer = self
             .mobiles
             .get_traffic_channel(cell, walsh_code)
             .is_some_and(|tc| tc.bypass_alert_answer);
+        // A connected mobile of either role is alerted again for a waiting
+        // caller (A.S0013-D 3.6.2), and answers with a Connect Order.
+        let realert = self
+            .mobiles
+            .get_traffic_channel(cell, walsh_code)
+            .is_some_and(|tc| tc.is_voice_connected());
         if leg_role == Some(VoiceLegRole::Callee) && bypass_alert_answer {
             info!(
                 "BSC: walsh={} was assigned with BYPASS_ALERT_ANSWER, answering call_id={} without alerting",
@@ -466,27 +495,27 @@ impl Bsc {
 
         // AWIM uses the default traffic ACK sequence when no reverse message is acknowledged.
         let (send_result, mode, log_label) = match leg_role {
-            Some(VoiceLegRole::Callee) => {
-                // Fall back to the AssignmentRequest-stashed record for senders
-                // that don't populate ms_information_records on AWIM.
-                let calling_party = msg
-                    .ms_information_records
-                    .as_ref()
-                    .and_then(extract_calling_party_number_record)
-                    .or(stashed_calling_party);
-                (
-                    self.send_standard_alert(
-                        cell,
-                        walsh_code,
-                        super::DEFAULT_TRAFFIC_ACK_SEQ,
-                        calling_party,
-                    ),
-                    VoiceAlertMode::WaitForConnectOrder,
-                    "standard alert",
-                )
-            }
+            _ if realert || leg_role == Some(VoiceLegRole::Callee) => (
+                self.send_standard_alert(
+                    cell,
+                    walsh_code,
+                    super::DEFAULT_TRAFFIC_ACK_SEQ,
+                    msc_records.or(stashed_records),
+                ),
+                VoiceAlertMode::WaitForConnectOrder,
+                if realert {
+                    "re-alert"
+                } else {
+                    "standard alert"
+                },
+            ),
             _ => (
-                self.send_alert_with_info(cell, walsh_code, super::DEFAULT_TRAFFIC_ACK_SEQ, None),
+                self.send_alert_with_info(
+                    cell,
+                    walsh_code,
+                    super::DEFAULT_TRAFFIC_ACK_SEQ,
+                    msc_records,
+                ),
                 VoiceAlertMode::WaitForPeerAnswer,
                 "ringback",
             ),
@@ -534,13 +563,17 @@ impl Bsc {
             warn!("BSC: refusing A1 Progress without call correlation");
             return;
         };
-        let Some(signal) = progress.signal else {
+        let records = progress
+            .ms_information_records
+            .as_ref()
+            .map(cdma_ios::info_records::info_record_list);
+        if progress.signal.is_none() && records.is_none() {
             debug!(
-                "BSC: A1 Progress call_id={} has no Signal IE, nothing to forward",
+                "BSC: A1 Progress call_id={} has no Signal IE or records, nothing to forward",
                 call_id
             );
             return;
-        };
+        }
         // Signal IE always targets the Caller leg (the one we instructed to
         // play ringback). Callee AWI carries no Signal IE so it has no
         // network-instructed tone to silence on answer.
@@ -559,17 +592,26 @@ impl Bsc {
             warn!("BSC: A1 Progress for unknown call_id={}, ignoring", call_id);
             return;
         };
-        let signal_info = cdma_common::lac::paging_messages::SignalInfoRecord {
-            signal_type: 0x00, // C.S0005-E §3.7.5.5 SIGNAL_TYPE=Tone
-            alert_pitch: signal.alert_pitch,
-            signal: signal.signal_value,
+        let result = match (records, progress.signal) {
+            (Some(records), _) => self.send_awim(
+                cell,
+                walsh_code,
+                super::DEFAULT_TRAFFIC_ACK_SEQ,
+                cdma_common::lac::paging_messages::AlertWithInformationMessage { records },
+            ),
+            (None, Some(signal)) => self.send_alert_with_info_signal(
+                cell,
+                walsh_code,
+                super::DEFAULT_TRAFFIC_ACK_SEQ,
+                cdma_common::lac::paging_messages::SignalInfoRecord {
+                    signal_type: cdma_common::lac::paging_messages::signal_type::TONE,
+                    alert_pitch: signal.alert_pitch,
+                    signal: signal.signal_value,
+                },
+            ),
+            (None, None) => return,
         };
-        if let Err(error) = self.send_alert_with_info_signal(
-            cell,
-            walsh_code,
-            super::DEFAULT_TRAFFIC_ACK_SEQ,
-            signal_info,
-        ) {
+        if let Err(error) = result {
             warn!(
                 "BSC: failed to forward MSC Progress signal to MS on walsh={}: {}",
                 walsh_code, error
@@ -645,6 +687,11 @@ impl Bsc {
     fn handle_a1_adds_page(&mut self, msg: cdma_ios::AddsPageMessage) {
         let imsi = match &msg.mobile_identity {
             cdma_ios::MobileIdentity::Imsi(imsi) => imsi.clone(),
+            cdma_ios::MobileIdentity::BroadcastAddress(address) => {
+                let address = *address;
+                self.handle_broadcast_page(msg, address);
+                return;
+            }
             other => {
                 warn!(
                     "BSC: ADDS Page has non-IMSI mobile identity {:?} — dropped",
@@ -1067,6 +1114,7 @@ impl Bsc {
                 );
                 return false;
             }
+            cdma_common::lac::paging_messages::MsAddress::Broadcast { .. } => return false,
             cdma_common::lac::paging_messages::MsAddress::ImsiS {
                 imsi_m_s1,
                 imsi_m_s2,
@@ -1223,10 +1271,10 @@ impl Bsc {
             .map(|value| value.0)
             .unwrap_or_else(|| mobile.traffic_service_option_or(3));
 
-        let calling_party = request
+        let alert_records = request
             .ms_information_records
             .as_ref()
-            .and_then(extract_calling_party_number_record);
+            .map(cdma_ios::info_records::info_record_list);
 
         let voice_assignment = match pending.kind {
             PendingA1AssignmentKind::Voice {
@@ -1267,9 +1315,9 @@ impl Bsc {
                 tc.voice_leg_role = Some(leg_role);
                 tc.a1_call_id = Some(call_id);
             });
-            if let Some(record) = calling_party.clone() {
+            if let Some(records) = alert_records.clone() {
                 if let Some(session) = self.voice.session_mut(session_id) {
-                    session.calling_party_record = Some(record);
+                    session.alert_records = Some(records);
                 }
             }
 
@@ -1358,7 +1406,14 @@ impl Bsc {
             )
             .await
         {
-            warn!("BSC: failed to apply A1 Assignment Request: {}", error);
+            if error
+                .downcast_ref::<super::traffic_assignment::NoTrafficChannelAvailable>()
+                .is_some()
+            {
+                self.reject_for_capacity(call_id, &pending.fwd_address);
+            } else {
+                warn!("BSC: failed to apply A1 Assignment Request: {}", error);
+            }
             return;
         }
 
@@ -1395,9 +1450,9 @@ impl Bsc {
                 }
             }
         }
-        if let (Some(record), Some((session_id, _))) = (calling_party, voice_assignment) {
+        if let (Some(records), Some((session_id, _))) = (alert_records, voice_assignment) {
             if let Some(session) = self.voice.session_mut(session_id) {
-                session.calling_party_record = Some(record);
+                session.alert_records = Some(records);
             }
         }
     }
@@ -1474,14 +1529,22 @@ impl Bsc {
             return;
         };
 
-        let already_releasing = self.mobiles.update_tc(cell, walsh_code, |_, tc| {
+        let channel = self.mobiles.update_tc(cell, walsh_code, |_, tc| {
             tc.a1_clear_state = A1ClearState::ClearCommandReceived;
-            tc.is_releasing()
+            (tc.is_releasing(), tc.is_assigned())
         });
-        let Some(already_releasing) = already_releasing else {
+        let Some((already_releasing, awaiting_mobile)) = channel else {
             self.a1.send_clear_complete(call_id, false);
             return;
         };
+        // A Release Order sent before the mobile reaches the traffic channel
+        // is lost, and the mobile stays on the channel until it fades.
+        if awaiting_mobile {
+            info!(
+                "BSC: holding release of walsh={walsh_code} for call_id={call_id} until the mobile reaches the traffic channel"
+            );
+            return;
+        }
 
         if !already_releasing {
             self.begin_voice_release(
@@ -1544,7 +1607,7 @@ impl Bsc {
             subscriber_id,
             imsi,
             audio_file: None,
-            caller_number: None,
+            caller: None,
             service_option,
         };
 
@@ -1611,13 +1674,9 @@ impl Bsc {
     }
 }
 
-/// Pull a Calling Party Number record (`record_type = 0x03`) out of the
-/// IOS-A.S0014-D §4.2.55 MS Information Records IE. Per the spec the BS
-/// transparently re-emits these bytes inside the AWIM SDU on the F-TCH,
-/// so we just decode the C.S0005-E §3.7.5.3 content and stash it.
 /// Build a paging address from a 10–15 digit IMSI for pages to unregistered
 /// MSs. 15 digits → `ImsiClass0` (carries MCC + IMSI_11_12); else `ImsiS`.
-fn synthesize_fwd_address_from_imsi(imsi: &str) -> Option<MsAddress> {
+pub(crate) fn synthesize_fwd_address_from_imsi(imsi: &str) -> Option<MsAddress> {
     let (imsi_m_s1, imsi_m_s2) = cdma_common::paging::imsi_s_from_imsi(imsi)?;
     let digits: String = imsi.chars().filter(|c| c.is_ascii_digit()).collect();
     if digits.len() == 15 {
@@ -1659,23 +1718,6 @@ fn apply_negotiated_bearer_payload_types(
             telephone_event: params.telephone_event_pt(),
         },
     );
-}
-
-fn extract_calling_party_number_record(
-    records: &cdma_ios::MsInformationRecords,
-) -> Option<CallingPartyNumberRecord> {
-    const CALLING_PARTY_NUMBER_RECORD_TYPE: u8 = 0x03;
-    let record = records
-        .records
-        .iter()
-        .find(|r| r.record_type == CALLING_PARTY_NUMBER_RECORD_TYPE)?;
-    match CallingPartyNumberRecord::decode_content_bytes(&record.content) {
-        Ok(decoded) => Some(decoded),
-        Err(e) => {
-            warn!("BSC: failed to decode AWIM Calling Party Number record: {e}");
-            None
-        }
-    }
 }
 
 /// The BSC observes the MEID from the air in printed order, so the bytes are

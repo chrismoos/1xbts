@@ -213,6 +213,51 @@ impl MscRuntime {
         true
     }
 
+    /// Sends Service Redirection when the roamer policy redirects `imsi`.
+    /// Returns true when it was sent and the access must go no further.
+    pub(crate) async fn redirect_roamer(
+        &self,
+        a1: &dyn MscA1Endpoint,
+        node: &BaseStationId,
+        transport_call_id: Option<u64>,
+        imsi: &str,
+        esn: Option<u32>,
+    ) -> bool {
+        let Some(redirection) = self
+            .config
+            .redirect_roamers
+            .redirection_for(imsi, esn, None)
+        else {
+            return false;
+        };
+        let payload = match redirection.encode() {
+            Ok(payload) => payload,
+            Err(error) => {
+                warn!("MSC: failed to encode Service Redirection for {imsi}: {error}");
+                return false;
+            }
+        };
+        if let Err(error) = a1
+            .send_to_node(
+                node,
+                EncodedA1Message::from_message_for_call(
+                    &cdma_ios::Message::new(cdma_ios::MessageType::ServiceRedirection, payload),
+                    transport_call_id,
+                ),
+            )
+            .await
+        {
+            warn!("MSC: failed to send Service Redirection for {imsi}: {error}");
+            return false;
+        }
+        info!(
+            "MSC: redirected roamer {imsi} to band class {} channels {:?}",
+            self.config.redirect_roamers.target.band_class,
+            self.config.redirect_roamers.target.channels
+        );
+        true
+    }
+
     pub(crate) async fn reject_access_for_admission(
         &mut self,
         a1: &dyn MscA1Endpoint,

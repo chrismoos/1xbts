@@ -30,6 +30,11 @@ message TxMetrics {
   uint64 pulse_avg_us = 21;
   uint64 pulse_max_us = 22;
   uint64 finalized_queue_airtime_us = 23;
+  uint64 synth_qpch_us = 24;
+  // Quick Paging Channel slots sent with every indicator on because no plan was ready.
+  uint64 qpch_missed_plans = 25;
+  // Fraction of Paging Channel payload bits that carried messages, 0 to 1.
+  float paging_occupancy = 26;
 }
 
 message TxRadioHealth {
@@ -138,6 +143,7 @@ message AccessEvent {
     AccessAuthChallengeResponse auth_challenge_response = 50;
     AccessPilotStrengthMeasurement pilot_strength_measurement = 51;
     AccessHandoffCompletion handoff_completion = 52;
+    AccessFlashWithInfo flash_with_info = 53;
   }
   optional uint32 traffic_walsh_code = 35;
   bool is_preamble_only = 36;
@@ -341,6 +347,73 @@ message DecodedSms {
   // Raw CHARi byte payload for octet-style MSG_ENCODINGs (0x00 etc.).
   // For teleservice 0x1004 (WAP Push) this is the WSP PDU.
   bytes  user_data = 7;
+  // Set for an SMS Broadcast Message (C.S0015-B §3.4.3.2).
+  optional uint32 service_category = 8;
+  // Set when a broadcast holds a CMAS Message (TIA-1149-0 §3.3).
+  optional DecodedCmas cmas = 9;
+  SmsBearerDetail bearer = 10;
+}
+
+// CMAS Message records (TIA-1149-0 §3.3). Field values are those of
+// TIA-1149-0 Tables 3-4 to 3-8.
+message DecodedCmas {
+  optional uint32 identifier = 1;
+  optional uint32 category = 2;
+  optional uint32 response_type = 3;
+  optional uint32 severity = 4;
+  optional uint32 urgency = 5;
+  optional uint32 certainty = 6;
+  // CMAE_expires as sent: two-digit year, then month, day, hours, minutes and
+  // seconds in UTC.
+  string expires = 7;
+  optional uint32 language = 8;
+}
+
+// C.S0015-B §4.5 bearer subparameters and HEADER_IND.
+message SmsBearerDetail {
+  optional uint32 encoding = 1;
+  bool header_ind = 2;
+  SmsConcatPart concat = 3;
+  optional string timestamp = 4;
+  optional uint32 priority = 5;
+  optional uint32 privacy = 6;
+  bool user_ack_requested = 7;
+  bool delivery_ack_requested = 8;
+  bool read_ack_requested = 9;
+  bool report_requested = 10;
+  optional string callback_number = 11;
+  optional uint32 language = 12;
+  optional uint32 alert_priority = 13;
+  optional uint32 display_mode = 14;
+  optional uint32 message_status_class = 15;
+  optional uint32 message_status_code = 16;
+  optional uint32 user_response_code = 17;
+  optional uint32 number_of_messages = 18;
+  optional string validity_absolute = 19;
+  optional uint32 validity_relative = 20;
+  optional string deferred_absolute = 21;
+  optional uint32 deferred_relative = 22;
+  optional uint32 deposit_index = 23;
+  optional uint32 tp_failure_cause = 24;
+  repeated SmsCategoryProgram categories = 25;
+  repeated SmsCategoryResult category_results = 26;
+}
+message SmsConcatPart {
+  uint32 reference = 1;
+  uint32 total = 2;
+  uint32 sequence = 3;
+}
+message SmsCategoryProgram {
+  uint32 operation = 1;
+  uint32 category = 2;
+  uint32 language = 3;
+  uint32 max_messages = 4;
+  uint32 alert = 5;
+  string name = 6;
+}
+message SmsCategoryResult {
+  uint32 category = 1;
+  uint32 result = 2;
 }
 
 // Service Connect Completion fields decoded from the reverse dedicated channel.
@@ -410,6 +483,8 @@ message PagingAddress {
     uint32 esn = 1;
     ImsiS imsi_s = 2;
     ImsiClass0 imsi_class0 = 3;
+    // ADDR_TYPE '101': BC_ADDR octets (C.S0004-E §3.1.2.2.1.3.2).
+    bytes broadcast = 4;
   }
 }
 
@@ -423,6 +498,49 @@ message ImsiS {
 message ImsiClass0 {
   uint32 imsi_m_s1 = 1;
   uint32 imsi_m_s2 = 2;
+}
+
+// Feature Notification Message (C.S0005-E 3.7.2.3.2.12).
+message PagingFeatureNotification {
+  bool release = 1;
+  repeated InfoRecord records = 2;
+}
+
+// CDMA system a redirection record sends mobiles to (C.S0005-E Table 3.7.2.3.2.16-2).
+message RedirectionTarget {
+  uint32 band_class = 1;
+  // 0 accepts any SID.
+  uint32 expected_sid = 2;
+  // 65535 accepts any NID.
+  uint32 expected_nid = 3;
+  repeated uint32 channels = 4;
+}
+
+// Service Redirection Message (C.S0005-E 3.7.2.3.2.16).
+message PagingServiceRedirection {
+  bool return_if_fail = 1;
+  bool delete_tmsi = 2;
+  // REDIRECT_TYPE is NDSS.
+  bool ndss = 3;
+  uint32 record_type = 4;
+  // Present for a CDMA redirection record.
+  optional RedirectionTarget target = 5;
+}
+
+// Global Service Redirection Message (C.S0005-E 3.7.2.3.2.18) or Extended
+// Global Service Redirection Message (C.S0005-E 3.7.2.3.2.27).
+message PagingGlobalServiceRedirection {
+  bool extended = 1;
+  // REDIRECT_ACCOLC, with the bit for ACCOLC_0 first.
+  uint32 redirect_accolc = 2;
+  bool return_if_fail = 3;
+  bool delete_tmsi = 4;
+  // GSRDM only. Mobiles with MOB_P_REV 6 or higher follow the EGSRDM.
+  bool excl_p_rev_ms = 5;
+  uint32 record_type = 6;
+  optional RedirectionTarget target = 7;
+  // EGSRDM only.
+  repeated RedirectionTarget additional_targets = 8;
 }
 
 // Decoded forward paging-channel transmission event.
@@ -443,6 +561,11 @@ message PagingEvent {
     PagingChannelAssignment channel_assignment = 18;
     ForwardAuthenticationChallenge auth_challenge = 19;
     ForwardSsdUpdate ssd_update = 20;
+    PagingFeatureNotification feature_notification = 21;
+    PagingServiceRedirection service_redirection = 22;
+    PagingGlobalServiceRedirection global_service_redirection = 23;
+    PagingGeneralNeighborList general_neighbor_list = 24;
+    PagingExtendedCdmaChannelList extended_cdma_channel_list = 25;
   }
   // Cell that transmitted the message. Absent for a message the BSC addressed
   // to every in-service cell rather than to one of them.
@@ -476,11 +599,59 @@ message TrafficEvent {
     ForwardSsdUpdate ssd_update = 27;
     TrafficHandoffDirection handoff_direction = 28;
     TrafficNeighborListUpdate neighbor_list_update = 29;
+    TrafficFlashWithInfo flash_with_info = 30;
+    TrafficSendBurstDtmf send_burst_dtmf = 31;
   }
   // Voice call sub-state (e.g. "WaitingServiceConnect", "Alerting", "Connected", "Releasing")
   optional string voice_call_state = 24;
   // Cell carrying the traffic channel the message went out on.
   optional CellId cell = 13;
+}
+
+// One information record of an AWIM, FWIM or FNM, decoded when the type is known.
+message InfoRecord {
+  uint32 record_type = 1;
+  bytes content = 2;
+  oneof decoded {
+    TrafficSignalInfoRecord signal = 10;
+    TrafficCallingPartyRecord calling_party = 11;
+    bool call_waiting_indicator = 12;
+    string keypad_facility = 13;
+    TrafficCallingPartyRecord called_party = 14;
+    // Display record text, or the calling party name of an Extended Display record.
+    string display = 15;
+    TrafficRedirectingRecord redirecting = 16;
+    // Message Waiting record message count.
+    uint32 message_waiting = 17;
+  }
+}
+
+// Redirecting Number record (C.S0005-E 3.7.5.11).
+message TrafficRedirectingRecord {
+  TrafficCallingPartyRecord number = 1;
+  // REDIRECTION_REASON when present.
+  optional uint32 redirection_reason = 2;
+}
+
+// Flash With Information Message on r-dsch (C.S0005-E 2.7.2.3.2.3 and 2.7.2.3.2.33).
+message AccessFlashWithInfo {
+  bool extended = 1;
+  optional uint32 con_ref = 2;
+  repeated InfoRecord records = 3;
+}
+
+// Flash With Information Message on f-dsch (C.S0005-E 3.7.3.3.2.14).
+message TrafficFlashWithInfo {
+  repeated InfoRecord records = 1;
+}
+
+// Send Burst DTMF Message on f-dsch (C.S0005-E 3.7.3.3.2.9).
+message TrafficSendBurstDtmf {
+  // DTMF_ON_LENGTH in milliseconds.
+  uint32 dtmf_on_ms = 1;
+  // DTMF_OFF_LENGTH in milliseconds.
+  uint32 dtmf_off_ms = 2;
+  string digits = 3;
 }
 
 enum HandoffDirectionKind {
@@ -541,6 +712,8 @@ message TrafficAlertWithInfo {
   optional TrafficSignalInfoRecord signal_info = 2;
   // Calling Party Number Record (RECORD_TYPE=0x03)
   optional TrafficCallingPartyRecord calling_party = 3;
+  // Every record in transmit order.
+  repeated InfoRecord records = 4;
 }
 
 message TrafficCallingPartyRecord {
@@ -640,6 +813,39 @@ message PagingCdmaChannelList {
   repeated uint32 channels = 2;
 }
 
+// One neighbor in a General Neighbor List Message.
+message PagingGeneralNeighbor {
+  uint32 pilot_pn = 1;
+  uint32 nghbr_config = 2;
+  optional uint32 search_priority = 3;
+  optional uint32 search_window = 4;
+  // Set only for a neighbor on another band class or channel.
+  optional uint32 band_class = 5;
+  optional uint32 channel = 6;
+}
+
+// General Neighbor List Message broadcast fields.
+message PagingGeneralNeighborList {
+  uint32 pilot_pn = 1;
+  uint32 pilot_inc = 2;
+  uint32 nghbr_srch_mode = 3;
+  repeated PagingGeneralNeighbor neighbors = 4;
+}
+
+// CDMA channels in one band class.
+message PagingBandChannels {
+  uint32 band_class = 1;
+  repeated uint32 channels = 2;
+}
+
+// Extended CDMA Channel List Message broadcast fields.
+message PagingExtendedCdmaChannelList {
+  uint32 pilot_pn = 1;
+  uint32 band_class = 2;
+  repeated uint32 channels = 3;
+  repeated PagingBandChannels additional_bands = 4;
+}
+
 // Extended System Parameters Message broadcast fields.
 message PagingExtendedSystemParameters {
   uint32 pilot_pn = 1;
@@ -703,9 +909,11 @@ message PageRecordTmsi {
   optional uint32 service_option = 4;
 }
 
-// Broadcast page record.
+// Broadcast page record, format 12 (C.S0004-E §3.1.2.2.1.1.2).
 message PageRecordBroadcast {
-  uint32 bc_addr = 1;
+  uint32 burst_type = 1;
+  // BC_ADDR octets. For BURST_TYPE 3 (SMS) these are the C.S0015-B §3.3.1 address.
+  bytes bc_addr = 2;
 }
 
 // Forward paging-channel Order Message summary.
@@ -919,6 +1127,9 @@ message OverheadConfig {
   // (C.S0005 3.7.2.3.2.1). A mobile reports a candidate pilot once it is this
   // much stronger than an Active Set pilot.
   optional uint32 t_comp = 24;
+  // REG_PRD from the System Parameters Message (C.S0005 3.7.2.3.2.1). Zero
+  // means the cell asks for no timer-based registration.
+  optional uint32 reg_prd = 25;
 }
 
 // Configured timezone source for the broadcast LTM_OFF and DAYLT fields.

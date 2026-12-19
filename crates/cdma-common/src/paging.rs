@@ -17,14 +17,155 @@
 /// DECORR = 6 * (HASH_KEY & 0xFFF)
 /// PGSLOT = floor(2048 * ((40503 * (L XOR H XOR DECORR)) mod 2^16) / 2^16)
 pub fn compute_pgslot(imsi_m_s1: u32, imsi_m_s2: u16) -> u16 {
-    let hash_key: u32 = (imsi_m_s1 as u64 + ((imsi_m_s2 as u64) << 24)) as u32;
-    let l = (hash_key & 0xFFFF) as u16;
-    let h = ((hash_key >> 16) & 0xFFFF) as u16;
-    let decorr = (6u32 * (hash_key & 0xFFF)) as u16;
-    let xor_val = l ^ h ^ decorr;
-    let product = 40503u32.wrapping_mul(xor_val as u32) & 0xFFFF;
-    ((2048u32 * product) >> 16) as u16
+    pgslot_for_hash_key(hash_key(imsi_m_s1, imsi_m_s2))
 }
+
+/// PGSLOT (0..2047) for an arbitrary HASH_KEY.
+pub fn pgslot_for_hash_key(key: u32) -> u16 {
+    let decorr = (PGSLOT_DECORR_FACTOR * (key & DECORR_KEY_MASK)) as u16;
+    hash(key, PAGING_SLOTS, decorr) as u16
+}
+
+/// DECORR for PGSLOT is 6 times the low 12 bits of HASH_KEY (C.S0005-E 2.6.7.1).
+const PGSLOT_DECORR_FACTOR: u32 = 6;
+const PAGING_SLOTS: u32 = 2048;
+
+/// HASH_KEY of C.S0005-E 2.6.7.1: IMSI_S1 plus IMSI_S2 shifted left 24
+/// bits, truncated to 32 bits.
+pub fn hash_key(imsi_s1: u32, imsi_s2: u16) -> u32 {
+    (imsi_s1 as u64 + ((imsi_s2 as u64) << 24)) as u32
+}
+
+/// Frames in one Quick Paging Channel slot (C.S0002-E 3.1.3.6).
+pub const QPCH_SLOT_FRAMES: u64 = 4;
+/// A QPCH slot starts 100 ms before the paging slot it announces
+/// (C.S0002-E Figure 3.1.3.1.15-1).
+pub const QPCH_LEAD_FRAMES: u64 = 5;
+/// DECORR of the QPCH position hash advances every 64 frames (C.S0005-E 2.6.7.1).
+const QPCH_DECORR_FRAMES: u64 = 64;
+
+/// Paging indicator data rate on the Quick Paging Channel, QPCH_RATE of the
+/// Extended System Parameters Message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QpchIndicatorRate {
+    Bps4800,
+    Bps9600,
+}
+
+impl QpchIndicatorRate {
+    /// QPCH_RATE field value `0` is 4800 bps and `1` is 9600 bps.
+    pub const fn from_qpch_rate_field(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Bps4800),
+            1 => Some(Self::Bps9600),
+            _ => None,
+        }
+    }
+
+    pub const fn qpch_rate_field(self) -> u8 {
+        match self {
+            Self::Bps4800 => 0,
+            Self::Bps9600 => 1,
+        }
+    }
+
+    pub const fn from_bps(bps: u32) -> Option<Self> {
+        match bps {
+            4800 => Some(Self::Bps4800),
+            9600 => Some(Self::Bps9600),
+            _ => None,
+        }
+    }
+
+    pub const fn indicators_per_slot(self) -> usize {
+        match self {
+            Self::Bps4800 => 384,
+            Self::Bps9600 => 768,
+        }
+    }
+
+    /// Paging indicator positions in each 40 ms half of a slot, N of
+    /// C.S0005-E 2.6.7.1.
+    pub const fn paging_positions(self) -> u32 {
+        match self {
+            Self::Bps4800 => 188,
+            Self::Bps9600 => 376,
+        }
+    }
+
+    /// Indicators at the end of each half that carry broadcast and
+    /// configuration change indicators, C of C.S0005-E 2.6.7.1.
+    pub const fn reserved_per_half(self) -> u32 {
+        match self {
+            Self::Bps4800 => 4,
+            Self::Bps9600 => 8,
+        }
+    }
+
+    /// QPSK symbols at 9600 sps that repeat one indicator.
+    pub const fn symbols_per_indicator(self) -> usize {
+        match self {
+            Self::Bps4800 => 2,
+            Self::Bps9600 => 1,
+        }
+    }
+}
+
+fn qpch_hash_fraction(key: u32, decorr: u16) -> u32 {
+    let l = key & HASH_WORD_MASK;
+    let h = (key >> HASH_WORD_BITS) & HASH_WORD_MASK;
+    HASH_MULTIPLIER.wrapping_mul(l ^ h ^ decorr as u32) & HASH_WORD_MASK
+}
+
+/// Paging indicator positions R1 and R2 of C.S0005-E 2.6.7.1 for the QPCH
+/// slot whose first frame is `slot_start_frame` (system time in 20 ms
+/// frames). R1 lies in the first 40 ms of the slot and R2 in the 20 ms of
+/// the second 40 ms that matches the 20 ms R1 is in.
+pub fn qpch_indicator_positions(
+    imsi_s1: u32,
+    imsi_s2: u16,
+    slot_start_frame: u64,
+    rate: QpchIndicatorRate,
+) -> (u16, u16) {
+    qpch_indicator_positions_for_hash_key(hash_key(imsi_s1, imsi_s2), slot_start_frame, rate)
+}
+
+/// [`qpch_indicator_positions`] for an arbitrary HASH_KEY.
+pub fn qpch_indicator_positions_for_hash_key(
+    key: u32,
+    slot_start_frame: u64,
+    rate: QpchIndicatorRate,
+) -> (u16, u16) {
+    let decorr = slot_start_frame / QPCH_DECORR_FRAMES;
+    let f1 = qpch_hash_fraction(key, decorr as u16);
+    let f2 = qpch_hash_fraction(key, decorr.wrapping_add(1) as u16);
+    let n = rate.paging_positions();
+    let c = rate.reserved_per_half();
+    let half = (n + c) / 2;
+    let r1 = (n * f1) >> HASH_WORD_BITS;
+    let quarter = (2 * r1) / (n + c);
+    let span = if quarter == 0 { half } else { half - c };
+    let r2 = ((span * f2) >> HASH_WORD_BITS) + n + c + quarter * half;
+    (r1 as u16, r2 as u16)
+}
+
+/// QPCH_POWER_LEVEL_PAGE and QPCH_POWER_LEVEL_CONFIG code the indicator level
+/// in 1 dB steps from 5 dB below the Forward Pilot Channel (C.S0005-E
+/// §3.7.2.3.2.13).
+pub fn qpch_power_level_db(field: u8) -> i8 {
+    field.min(QPCH_POWER_LEVEL_FIELD_MAX) as i8 - QPCH_POWER_LEVEL_FIELD_OFFSET_DB
+}
+
+const QPCH_POWER_LEVEL_FIELD_MAX: u8 = 7;
+const QPCH_POWER_LEVEL_FIELD_OFFSET_DB: i8 = 5;
+
+/// Chip at which the QPCH slot that announces the paging slot starting at
+/// `paging_slot_start_chip` begins.
+pub fn qpch_slot_start_chip(paging_slot_start_chip: u64, chip_rate_hz: u64) -> u64 {
+    paging_slot_start_chip.saturating_sub(QPCH_LEAD_FRAMES * chip_rate_hz / FRAMES_PER_SECOND)
+}
+
+const FRAMES_PER_SECOND: u64 = 50;
 
 /// Hash multiplier of C.S0003-E §2.2.1.1.2.2.3.4.
 const HASH_MULTIPLIER: u32 = 40_503;
@@ -297,6 +438,45 @@ pub fn imsi_s_to_digits(imsi_m_s1: u32, imsi_m_s2: u16) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn qpch_positions_stay_in_their_halves() {
+        for rate in [QpchIndicatorRate::Bps4800, QpchIndicatorRate::Bps9600] {
+            let n = rate.paging_positions() as u16;
+            let c = rate.reserved_per_half() as u16;
+            let half = (n + c) / 2;
+            for imsi_s1 in (0..0x00FF_FFFFu32).step_by(65_537) {
+                for frame in [0u64, 63, 64, 1_000_000] {
+                    let (r1, r2) = qpch_indicator_positions(imsi_s1, 0x155, frame, rate);
+                    assert!(r1 < n, "{rate:?} r1={r1}");
+                    let first_quarter = r1 < half;
+                    if first_quarter {
+                        assert!((n + c..n + c + half).contains(&r2), "{rate:?} r2={r2}");
+                    } else {
+                        assert!((n + c + half..2 * n + c).contains(&r2), "{rate:?} r2={r2}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qpch_positions_change_every_64_frames() {
+        let rate = QpchIndicatorRate::Bps9600;
+        let at = |frame| qpch_indicator_positions(0x00_1234, 0x2AB, frame, rate);
+        assert_eq!(at(0), at(63));
+        assert_ne!(at(0), at(64));
+    }
+
+    #[test]
+    fn qpch_slot_starts_100_ms_before_the_paging_slot() {
+        assert_eq!(qpch_slot_start_chip(10 * 24_576, 1_228_800), 5 * 24_576);
+    }
+
+    #[test]
+    fn hash_key_wraps_at_32_bits() {
+        assert_eq!(hash_key(0x00ff_ffff, 0x3ff), 0xffff_ffff);
+    }
+
     use super::*;
     use crate::consts::SR1_CHIP_RATE_HZ;
 

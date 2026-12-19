@@ -223,6 +223,16 @@ impl Engine {
             pilots,
             syncs,
         });
+        if result == "camped" {
+            self.redirect_return = None;
+        } else if let Some(original) = self.redirect_return.take() {
+            // The core keeps the redirection it followed, so the same
+            // redirection on the returned-to system is not followed again.
+            log::info!("cdma-ms: redirection target not acquired, returning");
+            self.power_off();
+            self.set_scan(Some(original));
+            self.power_on();
+        }
     }
 
     pub(super) fn apply_scan_sync(&mut self, params: SyncParameters) {

@@ -1,5 +1,16 @@
 {
+  "events_endpoint": "http://127.0.0.1:17023",
   "grpc_listen_addr": "0.0.0.0:17020",
   "postgres_dsn": "postgres://1xbts:1xbts@localhost:45432/1xbts",
-  "hlr_endpoint": "http://127.0.0.1:17019"
+  "hlr_endpoint": "http://127.0.0.1:17019",
+  "text_options": {
+    "encoding": "auto",
+    "unencodable": "reject",
+    "concat": "text_prefix",
+    "max_segments": 10,
+    "timestamp": "local",
+    "utc_offset_minutes": null,
+    "request_transport_ack": false,
+    "traffic_channel_min_segments": 3
+  }
 }

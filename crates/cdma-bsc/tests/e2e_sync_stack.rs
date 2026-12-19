@@ -756,7 +756,7 @@ fn build_forward_tracking_chain(
                     > {
                         let lc_gen =
                             LongCodeGenerator::new_paging_channel_with_state(1, pilot_pn, lc_state);
-                        let (unrepeat_factor, paging_ch_rate) = match paging_rate {
+                        let (symbol_repeats, paging_ch_rate) = match paging_rate {
                             PagingRate::Rate9600 => (1, PagingChannelRate::Rate9600),
                             PagingRate::Rate4800 => (2, PagingChannelRate::Rate4800),
                         };
@@ -765,7 +765,6 @@ fn build_forward_tracking_chain(
                                 WalshDecoder::new::<64>(1),
                                 WalshDecoder::new::<64>(0),
                             )),
-                            Box::new(Unrepeater::new(unrepeat_factor)),
                             Box::new(
                                 LongCodeDescrambler::new(lc_gen, 64)
                                     .with_bypass(debug.bypass_paging_long_code),
@@ -778,7 +777,7 @@ fn build_forward_tracking_chain(
                                 let rate = paging_ch_rate;
                                 DeinterleaverProcessor::new(
                                     BitReversalInterleaver::new(block_interleaver::SR1_PARAMS_384),
-                                    1,
+                                    symbol_repeats,
                                 )
                                 .with_reset_on_tag("upstream_lock_lost")
                             }),
@@ -3660,7 +3659,7 @@ async fn run_bts_to_wav_to_receiver_pipeline_case(
                 lp_sec: 0,
                 ltm_off: 0,
                 daylt: 0,
-                prat: bts_config.overhead.prat,
+                prat: bts_config.overhead.prat.unwrap_or_default(),
                 cdma_freq,
                 ext_cdma_freq,
                 sr1_bcch_non_td_incl: false,
@@ -4041,7 +4040,7 @@ async fn run_sync_overhead_window_case(
                 lp_sec: 0,
                 ltm_off: 0,
                 daylt: 0,
-                prat: bts_config.overhead.prat,
+                prat: bts_config.overhead.prat.unwrap_or_default(),
                 cdma_freq,
                 ext_cdma_freq,
                 sr1_bcch_non_td_incl: false,
@@ -6874,8 +6873,7 @@ fn build_local_forward_rc1_composite_iq_samples(
     // One active traffic channel at nominal weight takes the per-channel cap.
     let traffic_gain = runtime
         .downlink
-        .traffic
-        .power_fraction
+        .traffic_power_fraction()
         .min(runtime.downlink.traffic.max_channel_power_fraction)
         .sqrt()
         * cdma_bts::bts::RC1_TRAFFIC_INITIAL_WEIGHT;
@@ -7019,8 +7017,7 @@ fn build_local_forward_rc1_composite_iq_samples_with_lc_state(
     // One active traffic channel at nominal weight takes the per-channel cap.
     let traffic_gain = runtime
         .downlink
-        .traffic
-        .power_fraction
+        .traffic_power_fraction()
         .min(runtime.downlink.traffic.max_channel_power_fraction)
         .sqrt()
         * cdma_bts::bts::RC1_TRAFFIC_INITIAL_WEIGHT;

@@ -165,3 +165,138 @@ async fn fake_sdr_delivers_mo_sms_over_hardware_time() {
     assert_eq!(decoded.destination_number, "5559876");
     assert_eq!(decoded.text, "Hi");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fake_sdr_receives_unicode_and_header_concatenated_mt_sms() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    use cdma_common::sms::{BearerData, MessageType, MsgEncoding, SmsAddress, TransportMessage};
+    use cdma_ms::ms::MsEvent;
+    let _serial = FAKE_SDR_SERIAL.lock().await;
+    let esn = 0x4CDC_1D09;
+    let (radio, mut node) = support::boot_fake_sdr(6_000_000, 0, calibration());
+    let ms = MobileStation::start(
+        Box::new(radio),
+        EngineConfig {
+            identity: MsAccessIdentity {
+                esn,
+                imsi_s: 1234567890,
+                meid: Some("A1000012345678".into()),
+                ..Default::default()
+            },
+            sample_rate_hz: support::SAMPLE_RATE_HZ as f64,
+            power_up_delay: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    let (sink, events) = ChannelSink::new();
+    ms.add_event_sink(sink as Arc<dyn EventSink>);
+    ms.power_on();
+    let registered = node.wait_for_mobile(esn, FAKE_SDR_EVENT_TIMEOUT).await;
+    assert!(registered.is_some());
+    tokio::time::timeout(FAKE_SDR_EVENT_TIMEOUT, async {
+        while !node
+            .mobiles
+            .borrow()
+            .iter()
+            .any(|mobile| mobile.esn == Some(esn) && mobile.state == "Registered")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("registration accepted");
+    let target_address = node
+        .mobiles
+        .borrow()
+        .iter()
+        .find(|mobile| mobile.esn == Some(esn))
+        .unwrap()
+        .address
+        .clone();
+    let single = "héllo 你好 😀";
+    let long = "你好😀".repeat(25);
+    let mut payloads = vec![cdma_common::sms::encode_sms_deliver("5550001", single, 1).unwrap()];
+    for bytes in cdma_ms::traffic_tx::encode_multipart_sms_submit("5550001", &long, 42).unwrap() {
+        let TransportMessage::PointToPoint(mut message) = TransportMessage::decode(&bytes).unwrap()
+        else {
+            panic!("SMS transport")
+        };
+        let mut bearer = BearerData::decode(message.bearer_data.as_ref().unwrap()).unwrap();
+        bearer.message_type = Some(MessageType::Deliver);
+        message.bearer_data = Some(bearer.encode().unwrap());
+        message.originating = Some(SmsAddress::new("5550001").unwrap());
+        message.destination = None;
+        message.bearer_reply_seq = None;
+        payloads.push(TransportMessage::PointToPoint(message).encode().unwrap());
+    }
+    assert_eq!(payloads.len(), 3);
+    let mut received = Vec::new();
+    let mut history = Vec::new();
+    for bytes in payloads {
+        node.sms_tx
+            .send(support::SmsRequest {
+                originating_number: "5550001".into(),
+                text: String::new(),
+                target_address: Some(target_address.clone()),
+                target_subscriber_id: None,
+                timeout_ms: None,
+                destination_number: None,
+                sms_id: None,
+                delivery_attempt_id: None,
+                a1_tag: None,
+                raw_payload: Some(bytes),
+            })
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(FAKE_SDR_EVENT_TIMEOUT, async {
+            loop {
+                for event in events.try_iter() {
+                    if matches!(event, MsEvent::SmsReceived { .. }) {
+                        return event;
+                    }
+                    history.push(format!("{event:?}"));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let failed = event.is_err();
+        received.push(event);
+        if failed {
+            break;
+        }
+    }
+    ms.shutdown();
+    node.shutdown().await;
+    let mut joined = String::new();
+    for (index, event) in received.into_iter().enumerate() {
+        let MsEvent::SmsReceived {
+            text,
+            encoding,
+            concat,
+            teleservice_id,
+            originating_number,
+        } = event.unwrap_or_else(|error| {
+            panic!(
+                "MT SMS received over fake SDR: {error}. Events:\n{}",
+                history.join("\n")
+            )
+        })
+        else {
+            unreachable!()
+        };
+        assert_eq!(encoding, Some(MsgEncoding::Unicode.code()));
+        assert_eq!(originating_number, "5550001");
+        if index == 0 {
+            assert_eq!(text, single);
+            assert!(concat.is_none());
+            assert_eq!(teleservice_id, cdma_common::sms::TELESERVICE_WMT);
+        } else {
+            assert_eq!(teleservice_id, cdma_common::sms::TELESERVICE_WEMT);
+            let part = concat.unwrap();
+            assert_eq!((usize::from(part.sequence), part.total), (index, 2));
+            joined.push_str(&text);
+        }
+    }
+    assert_eq!(joined, long);
+}

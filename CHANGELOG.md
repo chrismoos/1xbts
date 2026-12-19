@@ -1,4 +1,10 @@
 # HEAD
+- Added call waiting, three-way calling, call hold and caller name and ID controls (`voice` in `config/msc.json`).
+- Added call forwarding, voicemail through the SIP trunk and a voicemail indicator, set on the subscriber page or with feature codes.
+- Added do not disturb, incoming call blocking and outgoing call limits on the subscriber page.
+- Added the Quick Paging Channel, a 4800 bps paging channel option, service redirection and an overflow carrier.
+- SMS supports Unicode, long messages, delivery reports and per-message encoding controls.
+- Fixed calls and SMS to handsets with an unprogrammed MIN, and SMS to a handset on a call.
 - Redact GPS lat/long from femto-core logs.
 - The UI now uses friendlier URLs for mobiles, base stations, and cells.
 - Added estimated MS distance to the UI.

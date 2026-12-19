@@ -71,6 +71,8 @@ pub struct BtsCellParams {
     /// T_COMP the cell broadcasts, in 0.5 dB units. `None` when the cell did
     /// not report it, which leaves a full Active Set unchanged.
     pub t_comp: Option<u8>,
+    /// REG_PRD the cell broadcasts. `None` when the cell did not report it.
+    pub reg_prd: Option<u8>,
 }
 
 /// MCC wildcard broadcast when no home MCC is configured.
@@ -96,6 +98,7 @@ impl Default for BtsCellParams {
             mcc: MCC_UNSPECIFIED,
             imsi_11_12: IMSI_11_12_UNSPECIFIED,
             t_comp: None,
+            reg_prd: None,
         }
     }
 }

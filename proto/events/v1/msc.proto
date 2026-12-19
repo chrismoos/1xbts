@@ -9,7 +9,226 @@ message MscNetworkEvent {
     OtaspEvent otasp = 1;
     AuthenticationEvent authentication = 2;
     AdmissionEvent admission = 3;
+    BroadcastEvent broadcast = 4;
+    SupplementaryServiceEvent supplementary_service = 5;
   }
+}
+
+// One supplementary service action on a voice call.
+message SupplementaryServiceEvent {
+  google.protobuf.Timestamp at = 1;
+  // MSC call identifier of the controlling mobile's A1 context.
+  uint64 call_id = 2;
+  optional string subscriber_id = 3;
+  SupplementaryFeature feature = 4;
+  SupplementaryAction action = 5;
+  // Feature state after the action.
+  SupplementaryCallState state = 6;
+  optional string other_party_number = 7;
+  // Digits or feature code the mobile sent with a flash.
+  optional string dialed_digits = 8;
+  // Forward-to number of a forwarding change or a forwarded call.
+  optional string forward_to = 9;
+  // Voice message count of a message waiting indication.
+  optional uint32 message_count = 10;
+}
+
+enum SupplementaryFeature {
+  SUPPLEMENTARY_FEATURE_UNSPECIFIED = 0;
+  SUPPLEMENTARY_FEATURE_FLASH = 1;
+  SUPPLEMENTARY_FEATURE_CALL_WAITING = 2;
+  SUPPLEMENTARY_FEATURE_THREE_WAY_CALLING = 3;
+  SUPPLEMENTARY_FEATURE_FEATURE_CODE = 4;
+  SUPPLEMENTARY_FEATURE_CALL_FORWARDING_UNCONDITIONAL = 5;
+  SUPPLEMENTARY_FEATURE_CALL_FORWARDING_BUSY = 6;
+  SUPPLEMENTARY_FEATURE_CALL_FORWARDING_NO_ANSWER = 7;
+  SUPPLEMENTARY_FEATURE_CALLER_ID_RESTRICTION = 8;
+  SUPPLEMENTARY_FEATURE_MESSAGE_WAITING = 9;
+  SUPPLEMENTARY_FEATURE_VOICEMAIL = 10;
+  SUPPLEMENTARY_FEATURE_DO_NOT_DISTURB = 11;
+  SUPPLEMENTARY_FEATURE_CALL_RESTRICTION = 12;
+}
+
+enum SupplementaryAction {
+  SUPPLEMENTARY_ACTION_UNSPECIFIED = 0;
+  SUPPLEMENTARY_ACTION_FLASH_RECEIVED = 1;
+  SUPPLEMENTARY_ACTION_OFFERED = 2;
+  SUPPLEMENTARY_ACTION_REFUSED = 3;
+  SUPPLEMENTARY_ACTION_ANSWERED = 4;
+  SUPPLEMENTARY_ACTION_SWAPPED = 5;
+  SUPPLEMENTARY_ACTION_HELD = 6;
+  SUPPLEMENTARY_ACTION_RETRIEVED = 7;
+  SUPPLEMENTARY_ACTION_THIRD_PARTY_CALLED = 8;
+  SUPPLEMENTARY_ACTION_CONFERENCED = 9;
+  SUPPLEMENTARY_ACTION_PARTY_DROPPED = 10;
+  SUPPLEMENTARY_ACTION_PARTY_LEFT = 11;
+  SUPPLEMENTARY_ACTION_ABANDONED = 12;
+  SUPPLEMENTARY_ACTION_NO_ANSWER = 13;
+  SUPPLEMENTARY_ACTION_DENIED = 14;
+  SUPPLEMENTARY_ACTION_ACCEPTED = 15;
+  SUPPLEMENTARY_ACTION_REGISTERED = 16;
+  SUPPLEMENTARY_ACTION_ACTIVATED = 17;
+  SUPPLEMENTARY_ACTION_DEACTIVATED = 18;
+  SUPPLEMENTARY_ACTION_FORWARDED = 19;
+  SUPPLEMENTARY_ACTION_NOTIFIED = 20;
+  SUPPLEMENTARY_ACTION_NOTIFICATION_FAILED = 21;
+  SUPPLEMENTARY_ACTION_RESTRICTED = 22;
+}
+
+enum SupplementaryCallState {
+  SUPPLEMENTARY_CALL_STATE_UNSPECIFIED = 0;
+  SUPPLEMENTARY_CALL_STATE_TWO_WAY = 1;
+  SUPPLEMENTARY_CALL_STATE_CW_NOTIFICATION = 2;
+  SUPPLEMENTARY_CALL_STATE_CW_HELD = 3;
+  SUPPLEMENTARY_CALL_STATE_ADDING_ON = 4;
+  SUPPLEMENTARY_CALL_STATE_HOLDING_TWO_WAY = 5;
+  SUPPLEMENTARY_CALL_STATE_THREE_WAY = 6;
+}
+
+// SMS broadcast service categories. Values equal the C.R1001-G Table 9.3.1-1
+// and Table 9.3.3-1 codes, so a category not listed here is sent as its wire
+// value.
+enum BroadcastServiceCategory {
+  BROADCAST_SERVICE_CATEGORY_UNSPECIFIED = 0;
+  BROADCAST_SERVICE_CATEGORY_EMERGENCY_BROADCASTS = 1;
+  BROADCAST_SERVICE_CATEGORY_ADMINISTRATIVE = 2;
+  BROADCAST_SERVICE_CATEGORY_MAINTENANCE = 3;
+  BROADCAST_SERVICE_CATEGORY_LOCAL_WEATHER = 20;
+  BROADCAST_SERVICE_CATEGORY_AREA_TRAFFIC_REPORTS = 21;
+  BROADCAST_SERVICE_CATEGORY_CMAS_PRESIDENTIAL = 4096;
+  BROADCAST_SERVICE_CATEGORY_CMAS_EXTREME = 4097;
+  BROADCAST_SERVICE_CATEGORY_CMAS_SEVERE = 4098;
+  BROADCAST_SERVICE_CATEGORY_CMAS_AMBER = 4099;
+  BROADCAST_SERVICE_CATEGORY_CMAS_TEST = 4100;
+}
+
+// Language Indicator values (C.R1001-G Table 9.2-1).
+enum SmsLanguage {
+  SMS_LANGUAGE_UNKNOWN = 0;
+  SMS_LANGUAGE_ENGLISH = 1;
+  SMS_LANGUAGE_FRENCH = 2;
+  SMS_LANGUAGE_SPANISH = 3;
+  SMS_LANGUAGE_JAPANESE = 4;
+  SMS_LANGUAGE_KOREAN = 5;
+  SMS_LANGUAGE_CHINESE = 6;
+  SMS_LANGUAGE_HEBREW = 7;
+}
+
+// Priority Indicator values (C.S0015-B Table 4.5.9-1).
+enum SmsPriorityLevel {
+  SMS_PRIORITY_LEVEL_NORMAL = 0;
+  SMS_PRIORITY_LEVEL_INTERACTIVE = 1;
+  SMS_PRIORITY_LEVEL_URGENT = 2;
+  SMS_PRIORITY_LEVEL_EMERGENCY = 3;
+}
+
+// CMAE_category (TIA-1149-0 Table 3-4), offset by one so that zero stays
+// unspecified.
+enum CmasCategory {
+  CMAS_CATEGORY_UNSPECIFIED = 0;
+  CMAS_CATEGORY_GEO = 1;
+  CMAS_CATEGORY_MET = 2;
+  CMAS_CATEGORY_SAFETY = 3;
+  CMAS_CATEGORY_SECURITY = 4;
+  CMAS_CATEGORY_RESCUE = 5;
+  CMAS_CATEGORY_FIRE = 6;
+  CMAS_CATEGORY_HEALTH = 7;
+  CMAS_CATEGORY_ENV = 8;
+  CMAS_CATEGORY_TRANSPORT = 9;
+  CMAS_CATEGORY_INFRA = 10;
+  CMAS_CATEGORY_CBRNE = 11;
+  CMAS_CATEGORY_OTHER = 12;
+}
+
+// CMAE_response_type (TIA-1149-0 Table 3-5), offset by one.
+enum CmasResponseType {
+  CMAS_RESPONSE_TYPE_UNSPECIFIED = 0;
+  CMAS_RESPONSE_TYPE_SHELTER = 1;
+  CMAS_RESPONSE_TYPE_EVACUATE = 2;
+  CMAS_RESPONSE_TYPE_PREPARE = 3;
+  CMAS_RESPONSE_TYPE_EXECUTE = 4;
+  CMAS_RESPONSE_TYPE_MONITOR = 5;
+  CMAS_RESPONSE_TYPE_ASSESS = 6;
+  CMAS_RESPONSE_TYPE_NONE = 7;
+}
+
+// CMAE_severity (TIA-1149-0 Table 3-6), offset by one.
+enum CmasSeverity {
+  CMAS_SEVERITY_UNSPECIFIED = 0;
+  CMAS_SEVERITY_EXTREME = 1;
+  CMAS_SEVERITY_SEVERE = 2;
+}
+
+// CMAE_urgency (TIA-1149-0 Table 3-7), offset by one.
+enum CmasUrgency {
+  CMAS_URGENCY_UNSPECIFIED = 0;
+  CMAS_URGENCY_IMMEDIATE = 1;
+  CMAS_URGENCY_EXPECTED = 2;
+}
+
+// CMAE_certainty (TIA-1149-0 Table 3-8), offset by one.
+enum CmasCertainty {
+  CMAS_CERTAINTY_UNSPECIFIED = 0;
+  CMAS_CERTAINTY_OBSERVED = 1;
+  CMAS_CERTAINTY_LIKELY = 2;
+}
+
+message CmasInfo {
+  // CMAE_identifier, the same for every repetition of one alert.
+  uint32 identifier = 1;
+  CmasCategory category = 2;
+  CmasResponseType response_type = 3;
+  CmasSeverity severity = 4;
+  CmasUrgency urgency = 5;
+  CmasCertainty certainty = 6;
+  google.protobuf.Timestamp expires = 7;
+}
+
+enum BroadcastEventKind {
+  BROADCAST_EVENT_KIND_UNSPECIFIED = 0;
+  BROADCAST_EVENT_KIND_SUBMITTED = 1;
+  // A base station answered the ADDS Page without a cause.
+  BROADCAST_EVENT_KIND_BS_ACKNOWLEDGED = 2;
+  // A base station answered with a cause or did not answer before T3113 and
+  // its retries ran out.
+  BROADCAST_EVENT_KIND_BS_FAILED = 3;
+  BROADCAST_EVENT_KIND_REPEATED = 4;
+  BROADCAST_EVENT_KIND_COMPLETED = 5;
+  BROADCAST_EVENT_KIND_CANCELLED = 6;
+}
+
+message BroadcastEvent {
+  string broadcast_id = 1;
+  BroadcastEventKind kind = 2;
+  BroadcastServiceCategory service_category = 3;
+  // MESSAGE_ID of the broadcast address (C.S0015-B §3.3.1), 0 to 63.
+  uint32 message_id = 4;
+  string base_station_id = 5;
+  string text = 6;
+  // Transmissions of the ADDS Page so far, counting repetitions.
+  uint32 emissions = 7;
+  uint32 repeat_count = 8;
+  // A.S0014-D Cause value when a base station refused the page.
+  optional uint32 cause = 9;
+  google.protobuf.Timestamp timestamp = 10;
+  optional CmasInfo cmas = 11;
+}
+
+message BroadcastSummary {
+  string broadcast_id = 1;
+  BroadcastServiceCategory service_category = 2;
+  uint32 message_id = 3;
+  string text = 4;
+  google.protobuf.Timestamp submitted_at = 5;
+  repeated string acknowledged_base_stations = 6;
+  repeated string failed_base_stations = 7;
+  uint32 emissions = 8;
+  uint32 repeat_count = 9;
+  uint32 repeat_interval_secs = 10;
+  // Whether repetitions or acknowledgments are still outstanding.
+  bool active = 11;
+  bool cancelled = 12;
+  optional CmasInfo cmas = 13;
 }
 
 // Subscriber authentication procedure (C.S0005-E §2.3.12.1).

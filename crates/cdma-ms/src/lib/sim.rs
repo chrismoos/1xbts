@@ -60,10 +60,16 @@ pub struct BootedNode {
     pub msc: Arc<RecordingMscClient>,
     pub clock: Instant,
     pub tx_rx_anchor: Arc<TxRxAnchor>,
+    /// Queues a broadcast on the paging channel without Abis.
+    pub broadcast: cdma_bts::bts::broadcast::BroadcastQueue,
     pub keepalive: NodeKeepAlive,
 }
 
-fn sync_template(pilot_pn: u16) -> SyncChannelMessage {
+/// PRAT for a 4800 bps Paging Channel (C.S0005-E 3.7.2.3.2.26).
+const PRAT_4800: u8 = 0b01;
+const PAGING_RATE_4800: usize = 4800;
+
+fn sync_template(pilot_pn: u16, paging_rate_bps: usize) -> SyncChannelMessage {
     SyncChannelMessage {
         pd: 0,
         msg_type: 1,
@@ -77,7 +83,11 @@ fn sync_template(pilot_pn: u16) -> SyncChannelMessage {
         lp_sec: 0,
         ltm_off: 0,
         daylt: 0,
-        prat: 0,
+        prat: if paging_rate_bps == PAGING_RATE_4800 {
+            PRAT_4800
+        } else {
+            0
+        },
         cdma_freq: CDMA_FREQ,
         ext_cdma_freq: 0,
         sr1_bcch_non_td_incl: false,
@@ -95,6 +105,24 @@ fn bts_overhead() -> cdma_common::overhead::OverheadParameters {
         ext_cdma_freq: Some(0),
         ..Default::default()
     }
+}
+
+fn paging_settings(mut settings: PagingChannelSettings) -> PagingChannelSettings {
+    let identity = crate::tx::MsAccessIdentity::default();
+    settings.message_defaults.extended_system_parameters.mcc =
+        cdma_common::paging::mcc_from_digits(&identity.mcc).unwrap();
+    settings
+        .message_defaults
+        .extended_system_parameters
+        .imsi_11_12 = cdma_common::paging::imsi_11_12_from_digits(&identity.imsi_11_12).unwrap();
+    settings
+}
+
+fn paging_home_identity() -> (u16, u8) {
+    let parameters = paging_settings(PagingChannelSettings::default())
+        .message_defaults
+        .extended_system_parameters;
+    (parameters.mcc, parameters.imsi_11_12)
 }
 
 fn rx_settings(pilot_pn: u16) -> bts::RxSettings {
@@ -137,8 +165,8 @@ fn rx_settings(pilot_pn: u16) -> bts::RxSettings {
         traffic_channels: None,
         power_control: None,
         traffic_rx_removals: None,
-        overhead_mcc: 0x03ff,
-        overhead_imsi_11_12: 0x7f,
+        overhead_mcc: paging_home_identity().0,
+        overhead_imsi_11_12: paging_home_identity().1,
         rx_delay_ns: 0,
         tx_rx_anchor: None,
         reverse_access_finger_pool_size: 1,
@@ -205,13 +233,19 @@ pub fn boot() -> BootedNode {
 }
 
 pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
+    boot_with_settings(pilot_pn, BtsRuntimeSettings::default())
+}
+
+pub fn boot_with_settings(pilot_pn: u16, settings: BtsRuntimeSettings) -> BootedNode {
     let (mac_to_lac_tx, mac_to_lac_rx) = channel();
     let (lac_to_mac_tx, lac_to_mac_rx) = channel();
     let lac_layer = lac::Layer2Lac::new(lac_to_mac_tx, mac_to_lac_rx);
+    lac_layer.set_paging_rate(settings.downlink.paging.data_rate_bps);
     let mac_layer = mac::Layer2Mac::new(lac_to_mac_rx, mac_to_lac_tx);
 
     let clock = Instant::now();
     let (radio, pipe) = RadioPipe::with_clock(1024, clock);
+    let paging_settings = paging_settings(settings.downlink.paging.clone());
     let (bts, bts_handle) = Bts::new_with_radio_pipe(
         radio,
         bts::Config {
@@ -222,13 +256,13 @@ pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
                 cdma_common::time::cdma_epoch(),
             ))),
             time: bts::TimeConfig::default(),
-            sync_channel_template: Some(sync_template(pilot_pn)),
+            sync_channel_template: Some(sync_template(pilot_pn, paging_settings.data_rate_bps)),
             timezone: cdma_common::timezone::TimezoneConfig::default(),
             overhead: bts_overhead(),
             rx: Some(rx_settings(pilot_pn)),
             evdo: None,
         },
-        BtsRuntimeSettings::default(),
+        settings,
     );
     let tx_rx_anchor = bts.tx_rx_anchor();
 
@@ -249,7 +283,11 @@ pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
     let msc = Arc::new(RecordingMscClient::new());
 
     let paging_state = Arc::new(parking_lot::Mutex::new(
-        PagingSupplierState::new_with_retry_config(BtsPagingRetryConfig::default(), 0x03ff, 0x7f),
+        PagingSupplierState::new_with_retry_config(
+            BtsPagingRetryConfig::default(),
+            paging_home_identity().0,
+            paging_home_identity().1,
+        ),
     ));
 
     let control_client: Arc<dyn BtsControlClient> = Arc::new(spawn_loopback_abis_client(
@@ -286,8 +324,8 @@ pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
             BtsCellParams {
                 cell: cdma_common::events::AccessCellId { cell: 1, sector: 1 },
                 pilot_offset: pilot_pn as usize,
-                mcc: 0x03ff,
-                imsi_11_12: 0x7f,
+                mcc: paging_home_identity().0,
+                imsi_11_12: paging_home_identity().1,
                 ..BtsCellParams::from_overhead(bts_overhead())
             },
             None,
@@ -298,7 +336,7 @@ pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
 
     lac_layer.set_paging_supplier(build_bts_paging_supplier(
         bts_overhead(),
-        PagingChannelSettings::default(),
+        paging_settings,
         pilot_pn as usize,
         None,
         paging_state.clone(),
@@ -358,6 +396,7 @@ pub fn boot_with_pilot_pn(pilot_pn: u16) -> BootedNode {
         msc,
         clock,
         tx_rx_anchor,
+        broadcast: paging_state.lock().broadcast.clone(),
         keepalive: NodeKeepAlive {
             _bsc_task: bsc_task,
             _lac_worker: lac_worker,
@@ -377,6 +416,7 @@ pub async fn collect_forward_iq(node: BootedNode, blocks: usize) -> Vec<Complex3
         msc: _,
         clock: _,
         tx_rx_anchor: _,
+        broadcast: _,
         keepalive,
     } = node;
 
@@ -424,6 +464,7 @@ pub fn start_running(node: BootedNode) -> RunningNode {
         msc: _,
         clock: _,
         tx_rx_anchor: _,
+        broadcast: _,
         keepalive,
     } = node;
     let pipe = Arc::new(StdMutex::new(pipe));
@@ -610,6 +651,7 @@ pub fn boot_sim(bts_blocks: usize) -> (SimRadio, SimHandle) {
         msc,
         clock: _,
         tx_rx_anchor: _,
+        broadcast: _,
         keepalive,
     } = boot();
     let pipe = Arc::new(StdMutex::new(pipe));
@@ -1057,6 +1099,7 @@ pub struct FakeSdrNode {
     pub mobiles: watch::Receiver<Vec<MobileInfo>>,
     pub sms_tx: tokio::sync::mpsc::Sender<SmsRequest>,
     pub msc: Arc<RecordingMscClient>,
+    pub broadcast: cdma_bts::bts::broadcast::BroadcastQueue,
     pipe: Arc<StdMutex<RadioPipeHandle>>,
     bts_task: Option<tokio::task::JoinHandle<()>>,
     keepalive: Option<NodeKeepAlive>,
@@ -1077,6 +1120,36 @@ pub fn boot_fake_sdr_with_pilot_pn(
     calibration: TxCalibration,
     pilot_pn: u16,
 ) -> (SdrRadio, FakeSdrNode) {
+    fake_sdr_node(
+        bts_blocks,
+        group_delay_chips,
+        reports_loop_delay,
+        calibration,
+        boot_with_pilot_pn(pilot_pn),
+    )
+}
+
+pub fn boot_fake_sdr_with_settings(
+    bts_blocks: usize,
+    calibration: TxCalibration,
+    settings: BtsRuntimeSettings,
+) -> (SdrRadio, FakeSdrNode) {
+    fake_sdr_node(
+        bts_blocks,
+        0,
+        true,
+        calibration,
+        boot_with_settings(PILOT_PN, settings),
+    )
+}
+
+fn fake_sdr_node(
+    bts_blocks: usize,
+    group_delay_chips: i64,
+    reports_loop_delay: bool,
+    calibration: TxCalibration,
+    booted: BootedNode,
+) -> (SdrRadio, FakeSdrNode) {
     let BootedNode {
         bts,
         pipe,
@@ -1085,8 +1158,9 @@ pub fn boot_fake_sdr_with_pilot_pn(
         msc,
         clock,
         tx_rx_anchor,
+        broadcast,
         keepalive,
-    } = boot_with_pilot_pn(pilot_pn);
+    } = booted;
     let pipe = Arc::new(StdMutex::new(pipe));
 
     let shared = Arc::new(FakeSdrShared {
@@ -1134,6 +1208,7 @@ pub fn boot_fake_sdr_with_pilot_pn(
         mobiles,
         sms_tx,
         msc,
+        broadcast,
         pipe,
         bts_task: Some(bts_task),
         keepalive: Some(keepalive),

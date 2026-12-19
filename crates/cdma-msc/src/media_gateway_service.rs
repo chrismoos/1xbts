@@ -100,6 +100,14 @@ impl MediaGatewayService {
         );
     }
 
+    pub(crate) fn active_call_for_subscriber(&self, subscriber_id: uuid::Uuid) -> Option<CallId> {
+        self.active_subscribers.get(&subscriber_id).copied()
+    }
+
+    pub(crate) fn subscriber_for_call(&self, call_id: CallId) -> Option<uuid::Uuid> {
+        self.subscriber_by_call.get(&call_id).copied()
+    }
+
     pub(crate) fn is_subscriber_busy(&self, subscriber_id: uuid::Uuid) -> bool {
         self.active_subscribers.contains_key(&subscriber_id)
     }
@@ -146,6 +154,17 @@ impl MediaGatewayService {
 
     pub(crate) fn next_pending_clear_deadline(&self) -> Option<tokio::time::Instant> {
         self.pending_clears.values().map(|p| p.deadline).min()
+    }
+
+    /// Clears `call_id` with `cause` at `deadline`.
+    pub(crate) fn schedule_clear(
+        &mut self,
+        call_id: CallId,
+        deadline: tokio::time::Instant,
+        cause: GatewayClearCause,
+    ) {
+        self.pending_clears
+            .insert(call_id, PendingClear { deadline, cause });
     }
 
     pub(crate) fn drain_due_pending_clears(&mut self) -> Vec<(CallId, GatewayClearCause)> {
@@ -348,7 +367,16 @@ impl MediaGatewayService {
                     );
                 }
             }
-            MediaGatewayEvent::InboundCall { .. } | MediaGatewayEvent::InboundCancel { .. } => {
+            MediaGatewayEvent::RemoteHold { handle, held } => {
+                info!(
+                    "MSC: SIP peer {} handle={}",
+                    if held { "held" } else { "resumed" },
+                    handle.0
+                );
+            }
+            MediaGatewayEvent::InboundCall { .. }
+            | MediaGatewayEvent::InboundCancel { .. }
+            | MediaGatewayEvent::MessageWaiting { .. } => {
                 // Routed directly by the runtime event loop.
                 debug!("MSC: media_gw event arm reached unexpectedly for inbound SIP variant");
             }
@@ -369,6 +397,15 @@ impl MediaGatewayService {
                 else {
                     return;
                 };
+                // A held or waiting far end must not be heard. The circuit
+                // takes frames only from its selected gateway handle.
+                if session.peer_circuit_id.is_some()
+                    || session
+                        .media_gateway_handle
+                        .is_some_and(|active| active != handle)
+                {
+                    return;
+                }
                 // Bearer remote isn't known until AssignmentComplete; drop
                 // pre-AC SIP frames silently instead of warning per frame.
                 if !session.bearer_remote_ready {

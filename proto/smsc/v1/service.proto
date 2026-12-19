@@ -6,6 +6,15 @@ import "google/protobuf/timestamp.proto";
 
 // SMS submission accepted by the SMSC.
 message SmsSubmission {
+  BearerOptions options = 17;
+  optional uint32 mt_encoding = 18;
+  optional uint32 mt_segments_total = 19;
+  uint32 mt_segments_done = 20;
+  uint32 mt_message_type = 21;
+  optional uint32 mo_encoding = 22;
+  optional string ack_of_sms_id = 23;
+  bool degraded = 24;
+
   string sms_id = 1;  // UUID
   string originating_number = 2;
   optional string destination_number = 3;   // set when targeting by phone
@@ -19,7 +28,7 @@ message SmsSubmission {
   optional uint64 destination_esn = 11;     // set when targeting by ESN
   optional string destination_imsi = 12;    // set when targeting by IMSI/IMSI_S digits
   // C.S0015-B teleservice ID. Defaults to 0x1002 (WMT) when not set.
-  // 0x1004 (CATPT) selects WAP Push delivery used by MMS M-Notification.ind.
+  // 0x1004 (WAP) selects WAP Push delivery used by MMS M-Notification.ind.
   optional uint32 teleservice_id = 13;
   // Opaque User Data bytes (MSG_ENCODING=0x00 octet). When set, the BSC
   // emits these bytes verbatim as the bearer-data User Data sub-parameter
@@ -53,6 +62,11 @@ message MoSmsFingerprint {
 
 // Creates an SMS submission for later routing and delivery.
 message CreateSmsSubmissionRequest {
+  BearerOptions options = 12;
+  uint32 mt_message_type = 13;
+  optional string ack_of_sms_id = 14;
+  optional uint32 mo_encoding = 15;
+
   string originating_number = 1;
   optional string destination_number = 2;   // set one of the three destination fields
   string text = 3;
@@ -77,6 +91,11 @@ message CreateSmsSubmissionResponse {
 
 // Creates an MO SMS submission or returns a recent matching duplicate.
 message CreateOrGetRecentMoSubmissionRequest {
+  BearerOptions options = 7;
+  optional uint32 teleservice_id = 8;
+  optional bytes raw_user_data = 9;
+  optional uint32 mo_encoding = 10;
+
   string originating_number = 1;
   string destination_number = 2;
   string text = 3;
@@ -160,6 +179,13 @@ message UpdateDestinationSubscriberRequest {
 }
 
 message SubmitMoRequest {
+  bytes raw_bearer_data = 13;
+  BearerOptions options = 8;
+  optional uint32 encoding = 9;
+  ConcatPart concat = 10;
+  uint32 bearer_message_type = 11;
+  bool header_ind = 12;
+
   string originating_number = 1;
   string destination_number = 2;
   string text = 3;
@@ -177,6 +203,8 @@ message SubmitMoResponse {
 }
 
 message SubmitMtRequest {
+  BearerOptions options = 11;
+
   string originating_number = 1;
   oneof destination {
     string number = 2;
@@ -206,6 +234,12 @@ message DeliveryTarget {
 }
 
 message DeliveryCommand {
+  repeated MtSegment segments = 8;
+  uint32 segments_done = 9;
+  bool request_transport_ack = 10;
+  uint32 traffic_channel_min_segments = 11;
+  uint64 transport_ack_timeout_secs = 12;
+
   string sms_id = 1;
   DeliveryTarget target = 2;
   string originating_number = 3;
@@ -217,6 +251,9 @@ message DeliveryCommand {
 }
 
 message DeliveryOutcome {
+  optional uint32 rejected_encoding = 6;
+  uint32 segments_delivered = 5;
+
   string sms_id = 1;
   Result result = 2;
   optional string detail = 3;
@@ -228,11 +265,15 @@ message DeliveryOutcome {
     RESULT_DELIVERED = 1;
     RESULT_NOT_REACHABLE = 2;
     RESULT_FAILED = 3;
+    RESULT_SEGMENT_DELIVERED = 4;
   }
 }
 
 // SMSC service for storing SMS submissions and tracking delivery attempts.
 service SmscService {
+  rpc PreviewMtEncoding(PreviewMtEncodingRequest) returns (PreviewMtEncodingResponse);
+  rpc ProgramSmsCategories(ProgramSmsCategoriesRequest) returns (SubmitMtResponse);
+
   // Accepts a new SMS submission.
   rpc CreateSmsSubmission(CreateSmsSubmissionRequest) returns (CreateSmsSubmissionResponse);
   // Accepts an MO SMS submission with duplicate suppression.
@@ -256,3 +297,61 @@ service SmscService {
 
   rpc DeliveryStream(stream DeliveryOutcome) returns (stream DeliveryCommand);
 }
+
+
+enum SmsTextEncoding {
+  SMS_TEXT_ENCODING_AUTO = 0;
+  SMS_TEXT_ENCODING_ASCII = 1;
+  SMS_TEXT_ENCODING_LATIN = 2;
+  SMS_TEXT_ENCODING_UNICODE = 3;
+  SMS_TEXT_ENCODING_GSM7 = 4;
+}
+enum SmsConcatMethod {
+  SMS_CONCAT_METHOD_UNSPECIFIED = 0;
+  SMS_CONCAT_METHOD_HEADER = 1;
+  SMS_CONCAT_METHOD_TEXT_PREFIX = 2;
+  SMS_CONCAT_METHOD_OFF = 3;
+}
+enum SmsUnencodablePolicy {
+  SMS_UNENCODABLE_POLICY_REJECT = 0;
+  SMS_UNENCODABLE_POLICY_REPLACE = 1;
+}
+message BearerOptions {
+  optional SmsTextEncoding text_encoding = 19;
+  optional SmsConcatMethod concat = 20;
+  optional SmsUnencodablePolicy unencodable = 21;
+  optional uint32 priority = 1;
+  optional uint32 privacy = 2;
+  optional string callback_number = 3;
+  optional uint32 language = 4;
+  optional uint32 alert_priority = 5;
+  optional uint32 display_mode = 6;
+  bool user_ack_requested = 7;
+  bool read_ack_requested = 8;
+  bool delivery_ack_requested = 9;
+  optional uint32 user_response_code = 10;
+  optional uint32 origin_message_id = 11;
+  google.protobuf.Timestamp expires_at = 12;
+  google.protobuf.Timestamp not_before = 13;
+  optional uint32 message_status_class = 14;
+  optional uint32 message_status_code = 15;
+  bool header_ind = 16;
+  repeated CategoryProgram categories = 17;
+  optional uint32 category_encoding = 18;
+  // Number of Messages (C.S0015-B 4.5.12), as for a Voice Mail Notification.
+  // Counts above 99 are sent as 99.
+  optional uint32 number_of_messages = 22;
+}
+message CategoryProgram {
+  uint32 operation = 1;
+  uint32 category = 2;
+  uint32 language = 3;
+  uint32 max_messages = 4;
+  uint32 alert = 5;
+  string name = 6;
+}
+message ConcatPart { uint32 reference = 1; uint32 total = 2; uint32 sequence = 3; }
+message MtSegment { uint32 teleservice_id = 1; bytes bearer_data = 2; }
+message PreviewMtEncodingRequest { string text = 1; BearerOptions options = 5; string originating_number = 6; }
+message PreviewMtEncodingResponse { uint32 encoding = 1; uint32 segments = 2; uint32 characters = 3; bool degraded = 4; repeated uint32 fields_per_segment = 5; }
+message ProgramSmsCategoriesRequest { string originating_number = 1; string destination_number = 2; repeated CategoryProgram categories = 3; uint32 encoding = 4; }

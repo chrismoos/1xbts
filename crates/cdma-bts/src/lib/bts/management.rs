@@ -548,6 +548,24 @@ impl BtsManagementService for BtsManagementServiceImpl {
                 cell: Some(cell),
             },
         ];
+        let quick_paging = &cfg.downlink.quick_paging;
+        if quick_paging.enabled {
+            channels.push(proto::Channel {
+                walsh_code: Some(u32::from(super::settings::QPCH_WALSH_CODE_64)),
+                channel_type: "quick_paging".into(),
+                direction: "forward".into(),
+                power_fraction: Some(
+                    quick_paging.all_on_power_fraction(cfg.downlink.pilot.power_fraction),
+                ),
+                data_rate_bps: Some(quick_paging.indicator_rate_bps),
+                paging_channel_number: None,
+                access_channel_number: None,
+                mobile: None,
+                service_option: None,
+                traffic_power: None,
+                cell: Some(cell),
+            });
+        }
 
         for &acc_num in &cfg.uplink.access_channel_numbers {
             channels.push(proto::Channel {
@@ -860,6 +878,9 @@ fn to_proto_tx_metrics(m: &BtsTxMetrics) -> proto::TxMetrics {
         synth_pilot_us: m.synth_pilot_us,
         synth_sync_us: m.synth_sync_us,
         synth_paging_us: m.synth_paging_us,
+        synth_qpch_us: m.synth_qpch_us,
+        qpch_missed_plans: m.qpch_missed_plans,
+        paging_occupancy: m.paging_occupancy,
         synth_spread_us: m.synth_spread_us,
         sync_fragments_sent: m.sync_fragments_sent,
         paging_fragments_sent: m.paging_fragments_sent,
@@ -1121,6 +1142,13 @@ fn to_proto_config(
                     .system_parameters
                     .t_comp,
             )),
+            reg_prd: Some(u32::from(
+                cfg.downlink
+                    .paging
+                    .message_defaults
+                    .system_parameters
+                    .reg_prd,
+            )),
             mcc_digits: {
                 let esp = &cfg
                     .downlink
@@ -1213,7 +1241,12 @@ fn format_ms_address(addr: &MsAddress) -> String {
             mcc,
             imsi_11_12,
         } => format!("IMSI_CLASS0:s1={imsi_m_s1},s2={imsi_m_s2},mcc={mcc},imsi_11_12={imsi_11_12}"),
+        MsAddress::Broadcast { bc_addr } => format!("BROADCAST:{}", hex_octets(bc_addr)),
     }
+}
+
+fn hex_octets(octets: &[u8]) -> String {
+    octets.iter().map(|b| format!("{b:02X}")).collect()
 }
 
 fn ms_address_to_proto(addr: &MsAddress) -> proto::PagingAddress {
@@ -1239,6 +1272,9 @@ fn ms_address_to_proto(addr: &MsAddress) -> proto::PagingAddress {
                 imsi_m_s1: *imsi_m_s1,
                 imsi_m_s2: u32::from(*imsi_m_s2),
             })),
+        },
+        MsAddress::Broadcast { bc_addr } => proto::PagingAddress {
+            addr: Some(proto::paging_address::Addr::Broadcast(bc_addr.clone())),
         },
     }
 }
@@ -1381,11 +1417,13 @@ fn to_proto_paging_event(
                             special_service: *special_service,
                             service_option: service_option.map(u32::from),
                         }),
-                        GeneralPageRecord::Broadcast { bc_addr } => {
-                            proto::page_record::Record::Broadcast(proto::PageRecordBroadcast {
-                                bc_addr: *bc_addr as u32,
-                            })
-                        }
+                        GeneralPageRecord::Broadcast {
+                            burst_type,
+                            bc_addr,
+                        } => proto::page_record::Record::Broadcast(proto::PageRecordBroadcast {
+                            burst_type: u32::from(*burst_type),
+                            bc_addr: bc_addr.clone(),
+                        }),
                     };
                     proto::PageRecord {
                         record: Some(record),
@@ -1431,6 +1469,7 @@ fn to_proto_paging_event(
             const TL_MSG_TYPE_DELIVERY_ACK: u8 = 0x02;
             let decoded_sms = if m.burst_type == SMS_BURST_TYPE {
                 cdma_common::sms::decode_mt_sms(&m.fields).map(|d| proto::DecodedSms {
+                    bearer: Some(Box::new(sms_bearer_detail(&d.bearer))),
                     teleservice_id: u32::from(d.teleservice_id),
                     destination_number: String::new(),
                     originating_number: d.originating_number,
@@ -1446,6 +1485,8 @@ fn to_proto_paging_event(
                         d.text
                     },
                     user_data: d.user_data,
+                    service_category: d.service_category.map(u32::from),
+                    cmas: d.cmas.as_ref().map(decoded_cmas),
                 })
             } else {
                 None
@@ -1633,5 +1674,119 @@ mod tests {
         assert_eq!(enrolled_auth_mode(None, None), None);
         assert_eq!(enrolled_auth_mode(Some(0), Some(true)), None);
         assert_eq!(enrolled_auth_mode(Some(1), Some(false)), None);
+    }
+}
+
+fn decoded_cmas(cmas: &cdma_common::cmas::CmasMessage) -> proto::DecodedCmas {
+    let category = cmas.category.as_ref();
+    let identifier = cmas.identifier.as_ref();
+    proto::DecodedCmas {
+        identifier: identifier.map(|i| u32::from(i.identifier)),
+        category: category.map(|c| u32::from(c.category)),
+        response_type: category.map(|c| u32::from(c.response_type)),
+        severity: category.map(|c| u32::from(c.severity)),
+        urgency: category.map(|c| u32::from(c.urgency)),
+        certainty: category.map(|c| u32::from(c.certainty)),
+        expires: identifier
+            .map(|i| {
+                let e = i.expires;
+                format!(
+                    "{:02}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    e.year, e.month, e.day, e.hours, e.minutes, e.seconds
+                )
+            })
+            .unwrap_or_default(),
+        language: identifier.map(|i| u32::from(i.language)),
+    }
+}
+
+fn sms_bearer_detail(bearer: &cdma_common::sms::BearerData) -> proto::SmsBearerDetail {
+    let timestamp = |value: Option<cdma_common::sms::bearer::SmsTimestamp>| {
+        value
+            .and_then(|value| value.datetime().ok())
+            .map(|value| value.format("%Y-%m-%d %H:%M:%S").to_string())
+    };
+    let concat = bearer
+        .user_data
+        .as_ref()
+        .filter(|_| bearer.header_ind)
+        .and_then(|data| cdma_common::sms::udh::UserDataHeader::decode(&data.chari).ok())
+        .and_then(|(header, _)| header.concat().ok().flatten())
+        .map(|part| proto::SmsConcatPart {
+            reference: u32::from(part.reference),
+            total: u32::from(part.total),
+            sequence: u32::from(part.sequence),
+        });
+    proto::SmsBearerDetail {
+        encoding: bearer
+            .user_data
+            .as_ref()
+            .map(|data| u32::from(data.encoding.code())),
+        header_ind: bearer.header_ind,
+        concat,
+        timestamp: timestamp(bearer.timestamp),
+        priority: bearer.priority.map(|value| value as u32),
+        privacy: bearer.privacy.map(|value| value as u32),
+        user_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.user_ack),
+        delivery_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.delivery_ack),
+        read_ack_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.read_ack),
+        report_requested: bearer
+            .reply_option
+            .as_ref()
+            .is_some_and(|value| value.report),
+        callback_number: bearer
+            .callback_number
+            .as_ref()
+            .map(|value| value.digits.clone()),
+        language: bearer.language.map(u32::from),
+        alert_priority: bearer.alert_priority.map(|value| value as u32),
+        display_mode: bearer.display_mode.map(|value| value as u32),
+        message_status_class: bearer
+            .message_status
+            .map(|value| u32::from(value.error_class)),
+        message_status_code: bearer.message_status.map(|value| u32::from(value.code)),
+        user_response_code: bearer.user_response_code.map(u32::from),
+        number_of_messages: bearer.number_of_messages.map(u32::from),
+        validity_absolute: timestamp(bearer.validity_absolute),
+        validity_relative: bearer.validity_relative.map(u32::from),
+        deferred_absolute: timestamp(bearer.deferred_absolute),
+        deferred_relative: bearer.deferred_relative.map(u32::from),
+        deposit_index: bearer.deposit_index.map(u32::from),
+        tp_failure_cause: bearer.tp_failure_cause.map(u32::from),
+        categories: bearer
+            .category_program_data
+            .as_ref()
+            .map(|value| {
+                value
+                    .categories
+                    .iter()
+                    .map(|entry| proto::SmsCategoryProgram {
+                        operation: u32::from(entry.operation),
+                        category: u32::from(entry.category),
+                        language: u32::from(entry.language),
+                        max_messages: u32::from(entry.max_messages),
+                        alert: u32::from(entry.alert),
+                        name: entry.name.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        category_results: bearer
+            .category_program_results
+            .iter()
+            .map(|entry| proto::SmsCategoryResult {
+                category: u32::from(entry.category),
+                result: u32::from(entry.result),
+            })
+            .collect(),
     }
 }

@@ -1,7 +1,17 @@
 "use client";
 
+import { smsEncodingName } from "@/lib/sms-encoding";
 import { VoicePrivacyIndicator } from "@/components/voice-privacy-indicator";
 import Link from "next/link";
+import {
+  broadcastCategoryName,
+  cmasLabel,
+  CMAS_CATEGORIES,
+  CMAS_CERTAINTIES,
+  CMAS_RESPONSE_TYPES,
+  CMAS_SEVERITIES,
+  CMAS_URGENCIES,
+} from "@/lib/broadcast";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { AuthenticationMark } from "@/components/authentication-activity";
 import {
@@ -13,6 +23,7 @@ import {
   verdictStatus,
 } from "@/lib/authentication-verdict";
 import type {
+  SmsBearerDetail,
   AccessAuthentication,
   AccessDataBurst,
   AccessEvent,
@@ -26,12 +37,17 @@ import type {
   AccessRegistration,
   AccessServiceConnectCompletion,
   AccessServiceResponse,
+  AccessFlashWithInfo,
+  DecodedCmas,
+  InfoRecord,
+  TrafficSendBurstDtmf,
   ForwardAuthenticationChallenge,
   ForwardSsdUpdate,
   PagingChannelAssignment,
   PagingEvent,
   PagingOrder,
   PageRecord,
+  RedirectionTarget,
   TrafficAlertWithInfo,
   TrafficEvent,
   TrafficHandoffDirection,
@@ -73,7 +89,14 @@ import {
 export { shouldHideAccessEvent } from "@/lib/access-event-filter";
 
 function smsSummary(
-  sms: { teleserviceId: number; text: string; userData?: Uint8Array },
+  sms: {
+    teleserviceId: number;
+    text: string;
+    userData?: Uint8Array;
+    serviceCategory?: number;
+    cmas?: DecodedCmas;
+    bearer?: SmsBearerDetail;
+  },
   peer: string,
 ): string {
   if (teleserviceKind(sms.teleserviceId) === "wap-push") {
@@ -84,7 +107,25 @@ function smsSummary(
     return `MMS Push |${target}`;
   }
   const body = sms.text ? ` "${sms.text}"` : "";
-  return `SMS |${body}${peer}`;
+  if (sms.cmas) return `CMAS ${broadcastCategoryName(sms.serviceCategory ?? 0)} |${body}`;
+  const part = sms.bearer?.concat;
+  return `SMS${part ? ` (${part.sequence}/${part.total})` : ""} |${body}${peer}`;
+}
+
+function CmasDetail({ serviceCategory, cmas }: { serviceCategory?: number; cmas: DecodedCmas }) {
+  return (
+    <DetailSection title="CMAS alert">
+      <Field label="ALERT_CLASS" value={serviceCategory != null ? broadcastCategoryName(serviceCategory) : null} />
+      <Field label="CMAE_IDENTIFIER" value={cmas.identifier} />
+      <Field label="CMAE_CATEGORY" value={cmasLabel(CMAS_CATEGORIES, cmas.category)} />
+      <Field label="CMAE_RESPONSE_TYPE" value={cmasLabel(CMAS_RESPONSE_TYPES, cmas.responseType)} />
+      <Field label="CMAE_SEVERITY" value={cmasLabel(CMAS_SEVERITIES, cmas.severity)} />
+      <Field label="CMAE_URGENCY" value={cmasLabel(CMAS_URGENCIES, cmas.urgency)} />
+      <Field label="CMAE_CERTAINTY" value={cmasLabel(CMAS_CERTAINTIES, cmas.certainty)} />
+      <Field label="CMAE_EXPIRES" value={cmas.expires || null} />
+      <Field label="CMAE_LANGUAGE" value={cmas.language} />
+    </DetailSection>
+  );
 }
 
 function teleserviceField(id: number): string {
@@ -391,6 +432,9 @@ export function formatAccessSummary(event: AccessEvent): string {
     const m = event.handoffCompletion;
     return `Handoff Completion | HDM_SEQ=${m.lastHdmSeq} | active set PN ${m.pilotPns.join(", ")}`;
   }
+  if (event.flashWithInfo) {
+    return flashSummary(event.flashWithInfo.records);
+  }
   if (event.rdschSummary) {
     return event.rdschSummary;
   }
@@ -446,6 +490,24 @@ export function formatPagingSummary(event: PagingEvent): string {
   if (event.generalPage) {
     return `${event.generalPage.pageRecords.length} record(s)`;
   }
+  if (event.featureNotification) {
+    return `FNM (${event.featureNotification.records.map(infoRecordValue).join(", ")})`;
+  }
+  if (event.generalNeighborList) {
+    const m = event.generalNeighborList;
+    return `GNLM | PN ${m.neighbors.map((n) => n.pilotPn).join(", ")}`;
+  }
+  if (event.extendedCdmaChannelList) {
+    const m = event.extendedCdmaChannelList;
+    return `ECCLM | BC${m.bandClass} ${m.channels.join(", ")}`;
+  }
+  if (event.serviceRedirection) {
+    return `SRDM to ${redirectionTargetSummary(event.serviceRedirection.target)}`;
+  }
+  if (event.globalServiceRedirection) {
+    const m = event.globalServiceRedirection;
+    return `${m.extended ? "EGSRDM" : "GSRDM"} to ${redirectionTargetSummary(m.target)}`;
+  }
   if (event.channelAssignment) {
     const m = event.channelAssignment;
     const rc =
@@ -468,8 +530,9 @@ export function formatTrafficSummary(event: TrafficEvent): string {
     const sig = event.alertWithInfo.signalInfo;
     const cpn = event.alertWithInfo.callingParty;
     const tone = sig?.signalName || "Unknown";
-    const caller = cpn?.digits ? ` | CPN=${cpn.digits}` : "";
-    return `Alert With Info | ${tone}${caller}`;
+    const caller = cpn?.digits ? ` | CPN=${cpn.digits}` : cpn?.presentationIndicator === 1 ? " | CPN restricted" : "";
+    const name = event.alertWithInfo.records.find((record) => record.display != null)?.display;
+    return `Alert With Info | ${tone}${caller}${name ? ` "${name}"` : ""}`;
   }
   if (event.dataBurst) {
     if (event.dataBurst.decodedSms) {
@@ -487,6 +550,12 @@ export function formatTrafficSummary(event: TrafficEvent): string {
   }
   if (event.neighborListUpdate) {
     return `Neighbor List Update | PN ${event.neighborListUpdate.neighborPns.join(", ")}`;
+  }
+  if (event.flashWithInfo) {
+    return flashSummary(event.flashWithInfo.records);
+  }
+  if (event.sendBurstDtmf) {
+    return `Send Burst DTMF | ${event.sendBurstDtmf.digits}`;
   }
   if (event.serviceRequest) {
     const sr = event.serviceRequest;
@@ -556,7 +625,10 @@ function renderPageRecord(record: PageRecord, index: number) {
   if (record.broadcast) {
     return (
       <div key={index} className="pl-2 border-l border-border-input">
-        Broadcast: bc_addr={record.broadcast.bcAddr}
+        Broadcast: burst_type={record.broadcast.burstType} | bc_addr=
+        {Array.from(record.broadcast.bcAddr ?? [])
+          .map((b) => b.toString(16).padStart(2, "0"))
+          .join(" ")}
       </div>
     );
   }
@@ -917,6 +989,54 @@ function TrafficHandoffDirectionDetail({ message }: { message: TrafficHandoffDir
   );
 }
 
+function infoRecordValue(record: InfoRecord): string {
+  if (record.keypadFacility != null) return `keypad ${record.keypadFacility}`;
+  if (record.signal) return `${record.signal.signalName} (SIGNAL 0x${record.signal.signal.toString(16).padStart(2, "0")})`;
+  if (record.callingParty) return `caller ${record.callingParty.digits || "(none)"}`;
+  if (record.calledParty) return `called ${record.calledParty.digits || "(none)"}`;
+  if (record.callWaitingIndicator != null) return `call waiting ${record.callWaitingIndicator ? "on" : "off"}`;
+  if (record.display != null) return `display "${record.display}"`;
+  if (record.redirecting) return `redirecting ${record.redirecting.number?.digits || "(none)"}`;
+  if (record.messageWaiting != null) return `messages waiting ${record.messageWaiting}`;
+  return Array.from(record.content, (b) => b.toString(16).padStart(2, "0")).join(" ") || "(empty)";
+}
+
+function flashSummary(records: InfoRecord[]): string {
+  if (records.length === 0) return "Flash";
+  return `Flash (${records.map(infoRecordValue).join(", ")})`;
+}
+
+function FlashWithInfoDetail({ records, extended, conRef }: { records: InfoRecord[]; extended?: boolean; conRef?: number }) {
+  return (
+    <FieldGrid>
+      {extended != null && <Field label="MESSAGE" value={extended ? "EFWIM" : "FWIM"} />}
+      {conRef != null && <Field label="CON_REF" value={conRef} />}
+      <Field label="NUM_RECORDS" value={records.length} />
+      {records.map((record, i) => (
+        <Field
+          key={i}
+          label={`RECORD[${i}] 0x${record.recordType.toString(16).padStart(2, "0")}`}
+          value={<span className="font-mono">{infoRecordValue(record)}</span>}
+        />
+      ))}
+    </FieldGrid>
+  );
+}
+
+function SendBurstDtmfDetail({ message }: { message: TrafficSendBurstDtmf }) {
+  return (
+    <FieldGrid>
+      <Field label="DIGITS" value={<span className="font-mono">{message.digits}</span>} />
+      <Field label="DTMF_ON_LENGTH" value={`${message.dtmfOnMs} ms`} />
+      <Field label="DTMF_OFF_LENGTH" value={`${message.dtmfOffMs} ms`} />
+    </FieldGrid>
+  );
+}
+
+function AccessFlashDetail({ message }: { message: AccessFlashWithInfo }) {
+  return <FlashWithInfoDetail records={message.records} extended={message.extended} conRef={message.conRef} />;
+}
+
 function TrafficNeighborListUpdateDetail({ message }: { message: TrafficNeighborListUpdate }) {
   return (
     <FieldGrid>
@@ -960,6 +1080,7 @@ function AccessDataBurstDetail({ message }: { message: AccessDataBurst }) {
             <Field label="SMS_MSG_TYPE" value={sms.messageType} />
             <Field label="SMS_MSG_ID" value={sms.messageId} />
             {!isWap && <Field label="SMS_TEXT" value={sms.text || null} />}
+            {sms.bearer && <SmsBearerFields bearer={sms.bearer} />}
             {isWap && <Field label="SMS_USER_DATA" value={`${sms.userData?.length ?? 0} bytes`} />}
           </>
         )}
@@ -1010,6 +1131,51 @@ export function PagingDetail({ event }: { event: PagingEvent }) {
         <Field label="PILOT_PN" value={m.pilotPn} />
         <Field label="PILOT_INC" value={m.pilotInc} />
         <Field label="NEIGHBORS" value={m.neighbors.join(", ")} />
+      </FieldGrid>
+    );
+  }
+  if (event.generalNeighborList) {
+    const m = event.generalNeighborList;
+    return (
+      <FieldGrid>
+        <Field label="PILOT_PN" value={m.pilotPn} />
+        <Field label="PILOT_INC" value={m.pilotInc} />
+        <Field label="NGHBR_SRCH_MODE" value={m.nghbrSrchMode} />
+        <Field
+          label="NEIGHBORS"
+          value={m.neighbors
+            .map((n) =>
+              [
+                `PN ${n.pilotPn}`,
+                n.bandClass != null && n.channel != null ? `BC${n.bandClass}/${n.channel}` : null,
+                n.searchPriority != null ? `priority ${n.searchPriority}` : null,
+                n.searchWindow != null ? `window ${n.searchWindow}` : null,
+              ]
+                .filter(Boolean)
+                .join(" "),
+            )
+            .join(", ")}
+        />
+      </FieldGrid>
+    );
+  }
+  if (event.extendedCdmaChannelList) {
+    const m = event.extendedCdmaChannelList;
+    return (
+      <FieldGrid>
+        <Field label="PILOT_PN" value={m.pilotPn} />
+        <Field label="CDMA_BAND" value={m.bandClass} />
+        <Field label="CHANNELS" value={m.channels.join(", ")} />
+        <Field
+          label="ADDITIONAL BANDS"
+          value={
+            m.additionalBands.length > 0
+              ? m.additionalBands
+                  .map((band) => `BC${band.bandClass}: ${band.channels.join(", ")}`)
+                  .join("; ")
+              : null
+          }
+        />
       </FieldGrid>
     );
   }
@@ -1079,18 +1245,79 @@ export function PagingDetail({ event }: { event: PagingEvent }) {
               <Field label="SMS_MSG_TYPE" value={sms.messageType} />
               <Field label="SMS_MSG_ID" value={sms.messageId} />
               {!isWap && <Field label="SMS_TEXT" value={sms.text || null} />}
+            {sms.bearer && <SmsBearerFields bearer={sms.bearer} />}
               {isWap && <Field label="SMS_USER_DATA" value={`${sms.userData?.length ?? 0} bytes`} />}
             </>
           )}
         </FieldGrid>
         {isWap && sms?.userData && sms.userData.length > 0 && <WapBody bytes={sms.userData} />}
+        {sms?.cmas && <CmasDetail serviceCategory={sms.serviceCategory} cmas={sms.cmas} />}
       </div>
     );
   }
   if (event.channelAssignment) {
     return <ChannelAssignmentDetail message={event.channelAssignment} />;
   }
+  if (event.featureNotification) {
+    return (
+      <div className="flex flex-col gap-2">
+        <FieldGrid>
+          <Field label="RELEASE" value={event.featureNotification.release ? "1" : "0"} />
+        </FieldGrid>
+        <FlashWithInfoDetail records={event.featureNotification.records} />
+      </div>
+    );
+  }
+  if (event.serviceRedirection) {
+    const m = event.serviceRedirection;
+    return (
+      <FieldGrid>
+        <Field label="RETURN_IF_FAIL" value={m.returnIfFail ? "1" : "0"} />
+        <Field label="DELETE_TMSI" value={m.deleteTmsi ? "1" : "0"} />
+        <Field label="REDIRECT_TYPE" value={m.ndss ? "NDSS" : "Normal"} />
+        <Field label="RECORD_TYPE" value={String(m.recordType)} />
+        <RedirectionTargetFields target={m.target} />
+      </FieldGrid>
+    );
+  }
+  if (event.globalServiceRedirection) {
+    const m = event.globalServiceRedirection;
+    return (
+      <FieldGrid>
+        <Field label="REDIRECT_ACCOLC" value={`0x${m.redirectAccolc.toString(16).padStart(4, "0")}`} />
+        <Field label="RETURN_IF_FAIL" value={m.returnIfFail ? "1" : "0"} />
+        <Field label="DELETE_TMSI" value={m.deleteTmsi ? "1" : "0"} />
+        {!m.extended && <Field label="EXCL_P_REV_MS" value={m.exclPRevMs ? "1" : "0"} />}
+        <Field label="RECORD_TYPE" value={String(m.recordType)} />
+        <RedirectionTargetFields target={m.target} />
+        {m.additionalTargets.map((target, index) => (
+          <Field
+            key={index}
+            label={`ADD_RECORD ${index + 1}`}
+            value={redirectionTargetSummary(target)}
+          />
+        ))}
+      </FieldGrid>
+    );
+  }
   return null;
+}
+
+function redirectionTargetSummary(target: RedirectionTarget | undefined): string {
+  if (!target) return "non-CDMA system";
+  return `BC${target.bandClass} ch ${target.channels.join(", ")}`;
+}
+
+function RedirectionTargetFields({ target }: { target: RedirectionTarget | undefined }) {
+  if (!target) return null;
+  return (
+    <>
+      <Field label="BAND_CLASS" value={String(target.bandClass)} />
+      <Field label="EXPECTED_SID" value={target.expectedSid === 0 ? "any" : String(target.expectedSid)} />
+      <Field label="EXPECTED_NID" value={target.expectedNid === 65535 ? "any" : String(target.expectedNid)} />
+      <Field label="CDMA_CHAN" value={target.channels.join(", ")} />
+    </>
+  );
 }
 
 const VERDICT_BANNER_CLASS: Record<VerdictKind, string> = {
@@ -1111,6 +1338,7 @@ export function AccessDetail({ event, verdict }: { event: AccessEvent; verdict?:
     event.powerMeasurementReport ||
     event.pilotStrengthMeasurement ||
     event.handoffCompletion ||
+    event.flashWithInfo ||
     event.authChallengeResponse;
   const kind = verdict ? verdictKind(verdict) : null;
   const raw = [
@@ -1188,6 +1416,7 @@ export function AccessDetail({ event, verdict }: { event: AccessEvent; verdict?:
           {event.handoffCompletion && (
             <AccessHandoffCompletionDetail message={event.handoffCompletion} />
           )}
+          {event.flashWithInfo && <AccessFlashDetail message={event.flashWithInfo} />}
           {event.authChallengeResponse && (
             <FieldGrid>
               <Field label="AUTHU" value={formatHex(event.authChallengeResponse.authu, 5)} />
@@ -1238,6 +1467,7 @@ function AlertWithInfoDetail({ message }: { message: TrafficAlertWithInfo }) {
           </FieldGrid>
         </div>
       )}
+      {message.records.length > 0 && <FlashWithInfoDetail records={message.records} />}
     </div>
   );
 }
@@ -1326,6 +1556,7 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
                   <Field label="SMS_MSG_TYPE" value={sms.messageType} />
                   <Field label="SMS_MSG_ID" value={sms.messageId} />
                   {!isWap && <Field label="SMS_TEXT" value={sms.text || null} />}
+            {sms.bearer && <SmsBearerFields bearer={sms.bearer} />}
                   {isWap && <Field label="SMS_USER_DATA" value={`${sms.userData?.length ?? 0} bytes`} />}
                 </>
               )}
@@ -1333,6 +1564,7 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
             {isWap && sms?.userData && sms.userData.length > 0 && (
               <WapBody bytes={sms.userData} />
             )}
+            {sms?.cmas && <CmasDetail serviceCategory={sms.serviceCategory} cmas={sms.cmas} />}
           </>
         );
       })()}
@@ -1341,6 +1573,8 @@ export function TrafficDetail({ event }: { event: TrafficEvent }) {
       {event.neighborListUpdate && (
         <TrafficNeighborListUpdateDetail message={event.neighborListUpdate} />
       )}
+      {event.flashWithInfo && <FlashWithInfoDetail records={event.flashWithInfo.records} />}
+      {event.sendBurstDtmf && <SendBurstDtmfDetail message={event.sendBurstDtmf} />}
       {event.serviceConnect && <TrafficServiceConnectDetail message={event.serviceConnect} />}
       {event.alertWithInfo && <AlertWithInfoDetail message={event.alertWithInfo} />}
       {event.voiceCallState && (
@@ -1638,4 +1872,24 @@ export function A1Detail({
       )}
     </div>
   );
+}
+
+function SmsBearerFields({ bearer: b }: { bearer: SmsBearerDetail }) {
+  const fields: [string, string | number | undefined][] = [
+    ["Encoding", smsEncodingName(b.encoding)], ["User data header", b.headerInd ? "Present" : "Absent"],
+    ["Message center time", b.timestamp], ["Priority", b.priority == null ? undefined : ["Normal", "Interactive", "Urgent", "Emergency"][b.priority]],
+    ["Privacy", b.privacy == null ? undefined : ["Not restricted", "Restricted", "Confidential", "Secret"][b.privacy]],
+    ["Callback number", b.callbackNumber], ["Language", b.language], ["Alert priority", b.alertPriority], ["Display mode", b.displayMode],
+    ["User response", b.userResponseCode], ["Message count", b.numberOfMessages], ["Status class", b.messageStatusClass], ["Status code", b.messageStatusCode],
+    ["Valid until", b.validityAbsolute], ["Relative validity", b.validityRelative], ["Deliver after", b.deferredAbsolute], ["Relative deferred time", b.deferredRelative],
+    ["Deposit index", b.depositIndex], ["Failure cause", b.tpFailureCause],
+  ];
+  const requested = [b.deliveryAckRequested && "Delivery", b.userAckRequested && "User", b.readAckRequested && "Read", b.reportRequested && "Report"].filter(Boolean).join(", ");
+  return <>
+    {fields.filter(([, value]) => value != null).map(([label, value]) => <Field key={label} label={label} value={value} />)}
+    {b.concat && <Field label="Concatenation" value={`${b.concat.sequence}/${b.concat.total} (reference ${b.concat.reference})`} />}
+    {requested && <Field label="Acknowledgments requested" value={requested} />}
+    {b.categories.map((category, index) => <Field key={`category-${index}`} label={`Category ${category.category}`} value={`${category.name} · operation ${category.operation} · language ${category.language} · max ${category.maxMessages} · alert ${category.alert}`} />)}
+    {b.categoryResults.map((result, index) => <Field key={`result-${index}`} label={`Category ${result.category} result`} value={result.result} />)}
+  </>;
 }

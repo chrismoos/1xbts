@@ -55,7 +55,7 @@ pub mod hlr_proto {
 
 /// Generated types for the SMSC service proto (`smsc.v1`).
 pub mod smsc_proto {
-    tonic::include_proto!("smsc.v1");
+    pub use cdma_smsc::proto::*;
 }
 
 /// Generated types for the packet service proto (`packet.v1`).

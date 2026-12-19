@@ -1326,6 +1326,9 @@ impl Bsc {
         if let Some(value) = self.pending_otasp_dbm.remove(&old) {
             self.pending_otasp_dbm.insert(new, value);
         }
+        if let Some(value) = self.pending_forward_flash.remove(&old) {
+            self.pending_forward_flash.insert(new, value);
+        }
         if let Some(value) = self.pending_sms_escalations.remove(&old) {
             self.pending_sms_escalations.insert(new, value);
         }

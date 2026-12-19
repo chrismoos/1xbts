@@ -52,6 +52,12 @@ impl DeliveryChannel {
 
 #[derive(Debug, Clone)]
 pub struct MoSubmission {
+    pub raw_bearer_data: Vec<u8>,
+    pub options: Option<crate::proto::BearerOptions>,
+    pub encoding: Option<u8>,
+    pub concat: Option<cdma_common::sms::udh::ConcatInfo>,
+    pub header_ind: bool,
+    pub bearer_message_type: u8,
     pub originating_number: String,
     pub destination_number: String,
     pub text: String,
@@ -63,6 +69,7 @@ pub struct MoSubmission {
 
 #[derive(Debug, Clone)]
 pub struct MtSubmission {
+    pub options: Option<crate::proto::BearerOptions>,
     pub message_idempotency_key: Option<String>,
     pub originating_number: String,
     pub destination: crate::model::SmsDestination,
@@ -101,6 +108,16 @@ impl GrpcMoSubmitter {
 impl MoSubmitter for GrpcMoSubmitter {
     async fn submit_mo(&self, message: MoSubmission) -> Result<(uuid::Uuid, bool), String> {
         let request = crate::proto::SubmitMoRequest {
+            raw_bearer_data: message.raw_bearer_data,
+            options: message.options,
+            encoding: message.encoding.map(u32::from),
+            concat: message.concat.map(|concat| crate::proto::ConcatPart {
+                reference: u32::from(concat.reference),
+                total: u32::from(concat.total),
+                sequence: u32::from(concat.sequence),
+            }),
+            header_ind: message.header_ind,
+            bearer_message_type: u32::from(message.bearer_message_type),
             originating_number: message.originating_number,
             destination_number: message.destination_number,
             text: message.text,
@@ -129,6 +146,7 @@ impl MoSubmitter for GrpcMoSubmitter {
         use crate::model::SmsDestination;
         use crate::proto::submit_mt_request::Destination;
         let request = crate::proto::SubmitMtRequest {
+            options: message.options,
             originating_number: message.originating_number,
             destination: Some(match message.destination {
                 SmsDestination::PhoneNumber(number) => Destination::Number(number),

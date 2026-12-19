@@ -25,9 +25,9 @@ use crate::{
         AccessParametersMessage, AlternativeHrpdNeighborRecord,
         AlternativeHrpdNeighborSubnetColorCode, AlternativeHrpdRadioInterface,
         AlternativeTechnologiesInformationMessage, AlternativeTechnologyRadioInterfaceRecord,
-        CdmaChannelListMessage, ExtendedNeighborListMessage, ExtendedSystemParametersMessage,
-        GeneralPageMessage, NeighborListMessage, OrderMessage, PagingChannelMessage,
-        PagingMessageDefaults, PagingMessageKind, SystemParametersMessage,
+        CdmaChannelListMessage, ExtendedNeighborListMessage, ExtendedSystemParametersDefaults,
+        ExtendedSystemParametersMessage, GeneralPageMessage, NeighborListMessage, OrderMessage,
+        PagingChannelMessage, PagingMessageDefaults, PagingMessageKind, SystemParametersMessage,
     },
     phy::coding::block_interleaver::{InterleaverParams, SR1_PARAMS_128, SR1_PARAMS_384},
 };
@@ -97,7 +97,6 @@ pub const PILOT_POWER_FRACTION: f32 = 0.2000;
 const POWER_FRACTION_SUM_TOLERANCE: f32 = 1e-3;
 pub const SYNC_POWER_FRACTION: f32 = 0.0471;
 pub const PAGING_POWER_FRACTION: f32 = 0.1882;
-pub const TRAFFIC_POWER_FRACTION: f32 = 0.5647;
 /// One traffic channel never takes more than the pilot's share.
 pub const TRAFFIC_MAX_CHANNEL_POWER_FRACTION: f32 = PILOT_POWER_FRACTION;
 
@@ -111,7 +110,17 @@ pub struct SyncChannelSettings {
     pub interleaver: InterleaverSettings,
     /// Share of total forward power carried by the sync channel.
     pub power_fraction: f32,
-    pub availability_max_size_bits: usize,
+    /// Bits per sync channel frame. `None` → derive from `data_rate_bps`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub availability_max_size_bits: Option<usize>,
+}
+
+impl SyncChannelSettings {
+    /// Bits in one 26.667 ms sync channel frame.
+    pub fn availability_bits(&self) -> usize {
+        self.availability_max_size_bits
+            .unwrap_or(self.data_rate_bps * 2 / SYNC_FRAMES_PER_TWO_SECONDS)
+    }
 }
 
 impl Default for SyncChannelSettings {
@@ -128,7 +137,7 @@ impl Default for SyncChannelSettings {
                 j: p.j,
             },
             power_fraction: SYNC_POWER_FRACTION,
-            availability_max_size_bits: 32,
+            availability_max_size_bits: None,
         }
     }
 }
@@ -142,7 +151,10 @@ pub struct PagingChannelSettings {
     pub interleaver: InterleaverSettings,
     /// Share of total forward power carried by the paging channel.
     pub power_fraction: f32,
-    pub availability_max_size_bits: usize,
+    /// Bits per paging channel half-frame. `None` → derive from
+    /// `data_rate_bps`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub availability_max_size_bits: Option<usize>,
     pub bypass_long_code: bool,
     pub force_zero_payload_bits: bool,
     pub message_defaults: PagingMessageDefaults,
@@ -161,7 +173,7 @@ impl Default for PagingChannelSettings {
                 j: p.j,
             },
             power_fraction: PAGING_POWER_FRACTION,
-            availability_max_size_bits: 96,
+            availability_max_size_bits: None,
             bypass_long_code: false,
             force_zero_payload_bits: false,
             message_defaults: PagingMessageDefaults::default(),
@@ -169,11 +181,26 @@ impl Default for PagingChannelSettings {
     }
 }
 
+impl PagingChannelSettings {
+    /// Bits in one 10 ms paging channel half-frame at `data_rate_bps`.
+    pub fn half_frame_bits(&self) -> usize {
+        self.data_rate_bps / PAGING_HALF_FRAMES_PER_SECOND
+    }
+
+    pub fn availability_bits(&self) -> usize {
+        self.availability_max_size_bits
+            .unwrap_or_else(|| self.half_frame_bits())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrafficPowerSettings {
-    /// Share of total forward power for all traffic channels together.
-    pub power_fraction: f32,
+    /// Share of total forward power for all traffic channels together. When
+    /// unset, traffic takes the power the other channels leave, with the
+    /// Quick Paging Channel counted with every indicator on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_fraction: Option<f32>,
     /// Upper bound on any single traffic channel's share of total power.
     pub max_channel_power_fraction: f32,
 }
@@ -181,7 +208,7 @@ pub struct TrafficPowerSettings {
 impl Default for TrafficPowerSettings {
     fn default() -> Self {
         Self {
-            power_fraction: TRAFFIC_POWER_FRACTION,
+            power_fraction: None,
             max_channel_power_fraction: TRAFFIC_MAX_CHANNEL_POWER_FRACTION,
         }
     }
@@ -194,17 +221,183 @@ pub struct DownlinkSettings {
     pub sync: SyncChannelSettings,
     pub paging: PagingChannelSettings,
     pub traffic: TrafficPowerSettings,
+    pub quick_paging: QuickPagingChannelSettings,
+}
+
+/// Quick Paging Channel 1 (C.S0002-E 3.1.3.6). The Extended System
+/// Parameters Message QPCH fields are derived from this block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickPagingChannelSettings {
+    pub enabled: bool,
+    /// Paging indicator rate, 4800 or 9600.
+    pub indicator_rate_bps: u32,
+    /// Paging indicator level relative to the pilot, -5 to 2 dB.
+    pub power_level_page_db: i8,
+    /// Sets the configuration change indicators after an overhead change.
+    pub config_change_indicators: bool,
+    /// Configuration change indicator level relative to the pilot, -5 to 2 dB.
+    pub power_level_config_db: i8,
+}
+
+/// Lowest QPCH_POWER_LEVEL in dB. The ESPM field is the level minus this
+/// value (C.S0005-E 3.7.2.3.2.13).
+pub const QPCH_POWER_LEVEL_MIN_DB: i8 = -5;
+pub const QPCH_POWER_LEVEL_MAX_DB: i8 = 2;
+/// Quick Paging Channel 1 uses Walsh code 80 of length 128 (C.S0002-E
+/// 3.1.3.1.15), which occupies code 16 of length 64.
+pub const QPCH_WALSH_CODE_128: usize = 80;
+pub const QPCH_WALSH_CODE_64: u8 = 16;
+/// The QPCH is first defined in P_REV 6 (C.S0005-E 1.1).
+const QPCH_MIN_P_REV: u8 = 6;
+
+impl Default for QuickPagingChannelSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            indicator_rate_bps: 4800,
+            power_level_page_db: -3,
+            config_change_indicators: false,
+            power_level_config_db: -3,
+        }
+    }
+}
+
+impl QuickPagingChannelSettings {
+    pub fn indicator_rate(&self) -> Option<cdma_common::paging::QpchIndicatorRate> {
+        cdma_common::paging::QpchIndicatorRate::from_bps(self.indicator_rate_bps)
+    }
+
+    /// Amplitude of an ON indicator relative to the pilot amplitude.
+    pub fn amplitude(level_db: i8) -> f32 {
+        10f32.powf(f32::from(level_db) / 20.0)
+    }
+
+    /// Power of the channel with every indicator ON, as a share of total power.
+    pub fn all_on_power_fraction(&self, pilot_power_fraction: f32) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let page = Self::amplitude(self.power_level_page_db).powi(2);
+        let config = Self::amplitude(self.power_level_config_db).powi(2);
+        pilot_power_fraction * page.max(config)
+    }
+
+    /// Checks the P_REV the cell broadcasts against the QPCH.
+    pub fn validate_p_rev(&self, p_rev: u8) -> Result<(), Error> {
+        if self.enabled && p_rev < QPCH_MIN_P_REV {
+            return Err(format!(
+                "downlink.quick_paging needs overhead.p_rev {QPCH_MIN_P_REV} or higher"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn validate(&self, espm_scheduled: bool) -> Result<(), Error> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.indicator_rate().is_none() {
+            return Err("downlink.quick_paging.indicator_rate_bps must be 4800 or 9600".into());
+        }
+        for (name, level) in [
+            ("power_level_page_db", self.power_level_page_db),
+            ("power_level_config_db", self.power_level_config_db),
+        ] {
+            if !(QPCH_POWER_LEVEL_MIN_DB..=QPCH_POWER_LEVEL_MAX_DB).contains(&level) {
+                return Err(format!(
+                    "downlink.quick_paging.{name} must be between {QPCH_POWER_LEVEL_MIN_DB} and {QPCH_POWER_LEVEL_MAX_DB} dB"
+                )
+                .into());
+            }
+        }
+        if !espm_scheduled {
+            return Err(
+                "downlink.quick_paging needs the Extended System Parameters Message in the paging schedule"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Writes the QPCH fields of the Extended System Parameters Message.
+    pub fn apply_to_espm(&self, espm: &mut ExtendedSystemParametersDefaults) {
+        espm.qpch_supported = self.enabled;
+        if !self.enabled {
+            return;
+        }
+        espm.num_qpch = 1;
+        espm.qpch_rate = self
+            .indicator_rate()
+            .map_or(0, |rate| rate.qpch_rate_field());
+        espm.qpch_power_level_page = (self.power_level_page_db - QPCH_POWER_LEVEL_MIN_DB) as u8;
+        espm.qpch_cci_supported = self.config_change_indicators;
+        espm.qpch_power_level_config = (self.power_level_config_db - QPCH_POWER_LEVEL_MIN_DB) as u8;
+    }
+
+    /// The block the deprecated ESPM `qpch_*` keys describe, when they enable
+    /// the QPCH.
+    pub fn from_legacy_espm(espm: &ExtendedSystemParametersDefaults) -> Option<Self> {
+        espm.qpch_supported.then(|| Self {
+            enabled: true,
+            indicator_rate_bps: match espm.qpch_rate {
+                1 => 9600,
+                _ => 4800,
+            },
+            power_level_page_db: cdma_common::paging::qpch_power_level_db(
+                espm.qpch_power_level_page,
+            ),
+            config_change_indicators: espm.qpch_cci_supported,
+            power_level_config_db: cdma_common::paging::qpch_power_level_db(
+                espm.qpch_power_level_config,
+            ),
+        })
+    }
 }
 
 impl DownlinkSettings {
+    /// Applies the `quick_paging` block to the ESPM fields. When the block is
+    /// disabled and the deprecated ESPM `qpch_*` keys enable the QPCH, the
+    /// block is built from them. Returns true in that case.
+    pub fn resolve_quick_paging(&mut self) -> bool {
+        let espm = &mut self.paging.message_defaults.extended_system_parameters;
+        let legacy = !self.quick_paging.enabled
+            && match QuickPagingChannelSettings::from_legacy_espm(espm) {
+                Some(settings) => {
+                    self.quick_paging = settings;
+                    true
+                }
+                None => false,
+            };
+        self.quick_paging.apply_to_espm(espm);
+        legacy
+    }
+
     /// Total power fraction committed to the configured channel types. The
     /// composite RMS level relative to full scale is the square root of this
     /// times `tx_digital_backoff`.
     pub fn total_power_fraction(&self) -> f32 {
+        self.overhead_power_fraction() + self.traffic_power_fraction()
+    }
+
+    /// Power fraction of the pilot, sync, paging and Quick Paging channels,
+    /// with every quick paging indicator on.
+    pub fn overhead_power_fraction(&self) -> f32 {
         self.pilot.power_fraction
             + self.sync.power_fraction
             + self.paging.power_fraction
-            + self.traffic.power_fraction
+            + self
+                .quick_paging
+                .all_on_power_fraction(self.pilot.power_fraction)
+    }
+
+    /// The configured traffic power fraction, or the power the overhead
+    /// channels leave when it is unset.
+    pub fn traffic_power_fraction(&self) -> f32 {
+        self.traffic
+            .power_fraction
+            .unwrap_or_else(|| (1.0 - self.overhead_power_fraction()).max(0.0))
     }
 }
 
@@ -443,25 +636,24 @@ impl BtsRuntimeSettings {
         if self.downlink.sync.walsh_repetition == 0 {
             return Err("downlink.sync.walsh_repetition must be > 0".into());
         }
-        if self.downlink.sync.availability_max_size_bits == 0 {
+        if self.downlink.sync.availability_bits() == 0 {
             return Err("downlink.sync.availability_max_size_bits must be > 0".into());
-        }
-        if self.downlink.paging.availability_max_size_bits == 0 {
-            return Err("downlink.paging.availability_max_size_bits must be > 0".into());
         }
         if self.downlink.paging.paging_channel_number == 0
             || self.downlink.paging.paging_channel_number > 7
         {
             return Err("downlink.paging.paging_channel_number must be in 1..=7".into());
         }
-        if self.downlink.paging.data_rate_bps != 9600 {
-            return Err("only downlink.paging.data_rate_bps=9600 is currently implemented".into());
+        let paging_rate = self.downlink.paging.data_rate_bps;
+        if paging_rate != 9600 && paging_rate != 4800 {
+            return Err("downlink.paging.data_rate_bps must be 9600 or 4800".into());
         }
-        if self.downlink.paging.availability_max_size_bits != 96 {
-            return Err(
-                "for downlink.paging.data_rate_bps=9600, availability_max_size_bits must be 96 (one half-frame with SCI)"
-                    .into(),
-            );
+        let half_frame_bits = self.downlink.paging.half_frame_bits();
+        if self.downlink.paging.availability_bits() != half_frame_bits {
+            return Err(format!(
+                "for downlink.paging.data_rate_bps={paging_rate}, availability_max_size_bits must be {half_frame_bits} (one half-frame with SCI)"
+            )
+            .into());
         }
         if self.downlink.pilot.walsh_code >= self.orthogonal_code_length {
             return Err("downlink.pilot.walsh_code is out of range".into());
@@ -479,13 +671,33 @@ impl BtsRuntimeSettings {
         if d.pilot.power_fraction < 0.0
             || d.sync.power_fraction < 0.0
             || d.paging.power_fraction < 0.0
-            || d.traffic.power_fraction < 0.0
+            || d.traffic
+                .power_fraction
+                .is_some_and(|fraction| fraction < 0.0)
             || d.traffic.max_channel_power_fraction < 0.0
         {
             return Err("downlink power fractions must be non-negative".into());
         }
         if d.pilot.power_fraction <= 0.0 {
             return Err("downlink.pilot.power_fraction must be > 0".into());
+        }
+        let qpch_power = d.quick_paging.all_on_power_fraction(d.pilot.power_fraction);
+        if d.traffic.power_fraction.is_none()
+            && d.overhead_power_fraction() > 1.0 + POWER_FRACTION_SUM_TOLERANCE
+        {
+            return Err(format!(
+                "pilot, sync, paging and Quick Paging power fractions sum to {:.4}, leaving no power for traffic. They must not exceed 1.0",
+                d.overhead_power_fraction()
+            )
+            .into());
+        }
+        if qpch_power > 0.0 && d.total_power_fraction() > 1.0 + POWER_FRACTION_SUM_TOLERANCE {
+            return Err(format!(
+                "downlink power fractions sum to {:.4} with the Quick Paging Channel at {qpch_power:.4} when every indicator is on. Lower downlink.traffic.power_fraction by at least {:.4}, or remove it so traffic takes the remaining power",
+                d.total_power_fraction(),
+                d.total_power_fraction() - 1.0
+            )
+            .into());
         }
         if d.total_power_fraction() > 1.0 + POWER_FRACTION_SUM_TOLERANCE {
             return Err(format!(
@@ -494,6 +706,12 @@ impl BtsRuntimeSettings {
             )
             .into());
         }
+        d.quick_paging.validate(
+            d.paging
+                .message_defaults
+                .schedule
+                .contains(&PagingMessageKind::ExtendedSystemParameters),
+        )?;
         self.downlink
             .paging
             .message_defaults
@@ -597,6 +815,230 @@ pub fn resolve_band_specific_paging(
     defaults.schedule = resolved;
     validate_extended_neighbor_list(&defaults.extended_neighbor_list)
 }
+
+const PAGING_HALF_FRAMES_PER_SECOND: usize = 100;
+/// Sync channel frames are 26.667 ms, 75 every two seconds (C.S0002-E 3.1.3.4).
+const SYNC_FRAMES_PER_TWO_SECONDS: usize = 75;
+const MAX_GENERAL_NEIGHBORS: usize = 40;
+const MAX_NGHBR_SRCH_MODE: u8 = 0b11;
+const MAX_SRCH_WIN: u8 = 0x0f;
+const MAX_ECCLM_FREQS: usize = 15;
+const MAX_ECCLM_ADDITIONAL_BANDS: usize = 7;
+const MAX_CDMA_CHANNEL: u16 = 0x07ff;
+
+fn validate_general_neighbor_list(
+    defaults: &cdma_common::lac::paging_messages::GeneralNeighborListDefaults,
+) -> Result<(), Error> {
+    if !(1..=15).contains(&defaults.pilot_inc) {
+        return Err("general_neighbor_list.pilot_inc must be in 1..=15".into());
+    }
+    if defaults.nghbr_srch_mode > MAX_NGHBR_SRCH_MODE {
+        return Err("general_neighbor_list.nghbr_srch_mode must be in 0..=3".into());
+    }
+    if defaults.neighbors.len() > MAX_GENERAL_NEIGHBORS {
+        return Err(format!(
+            "general_neighbor_list must not contain more than {MAX_GENERAL_NEIGHBORS} neighbors"
+        )
+        .into());
+    }
+    // NGHBR_SRCH_MODE '01' and '11' send SEARCH_PRIORITY, '10' and '11'
+    // send SRCH_WIN_NGHBR (C.S0005-E 3.7.2.3.2.22).
+    let wants_priority = defaults.nghbr_srch_mode & 0b01 != 0;
+    let wants_window = defaults.nghbr_srch_mode & 0b10 != 0;
+    for (index, n) in defaults.neighbors.iter().enumerate() {
+        let field = |name: &str| format!("general_neighbor_list.neighbors[{index}].{name}");
+        if n.nghbr_config > 0b011 {
+            return Err(format!("{} must be in 0..=3", field("nghbr_config")).into());
+        }
+        if n.nghbr_pn > 0x01ff {
+            return Err(format!("{} must fit in 9 bits", field("nghbr_pn")).into());
+        }
+        if n.search_priority.is_some() != wants_priority
+            || n.search_priority.is_some_and(|p| p > 0b11)
+        {
+            return Err(format!(
+                "{} must be in 0..=3 when nghbr_srch_mode is 1 or 3, and absent otherwise",
+                field("search_priority")
+            )
+            .into());
+        }
+        if n.srch_win_nghbr.is_some() != wants_window
+            || n.srch_win_nghbr.is_some_and(|w| w > MAX_SRCH_WIN)
+        {
+            return Err(format!(
+                "{} must be in 0..=15 when nghbr_srch_mode is 2 or 3, and absent otherwise",
+                field("srch_win_nghbr")
+            )
+            .into());
+        }
+        match (n.nghbr_band, n.nghbr_freq) {
+            (Some(band), Some(freq)) if band <= 0x1f && freq <= MAX_CDMA_CHANNEL => {}
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "general_neighbor_list.neighbors[{index}] must provide a 5-bit nghbr_band and an 11-bit nghbr_freq, or neither"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Schedules the General Neighbor List and Extended CDMA Channel List
+/// Messages when they have content. The NLM or ENLM and the CCLM stay
+/// scheduled for mobiles that do not read the newer messages, so the CCLM
+/// and the ECCLM must list the same serving-band channels.
+pub fn resolve_neighbor_and_channel_lists(
+    paging: &mut PagingChannelSettings,
+    serving: &cdma_common::band_class::ChannelPlan,
+) -> Result<(), Error> {
+    let defaults = &mut paging.message_defaults;
+    let gnlm_listed = defaults
+        .schedule
+        .contains(&PagingMessageKind::GeneralNeighborList);
+    if gnlm_listed || !defaults.general_neighbor_list.neighbors.is_empty() {
+        if defaults.general_neighbor_list.neighbors.is_empty() {
+            return Err(
+                "general_neighbor_list must list neighbors when it is in the schedule".into(),
+            );
+        }
+        validate_general_neighbor_list(&defaults.general_neighbor_list)?;
+        if !gnlm_listed {
+            defaults
+                .schedule
+                .push(PagingMessageKind::GeneralNeighborList);
+        }
+    }
+
+    let ecclm = &defaults.extended_cdma_channel_list;
+    let ecclm_listed = defaults
+        .schedule
+        .contains(&PagingMessageKind::ExtendedCdmaChannelList);
+    if !ecclm_listed && ecclm.channels.is_empty() && ecclm.additional_bands.is_empty() {
+        return Ok(());
+    }
+    let serving_channels = |channels: &[u16]| -> Vec<u16> {
+        let mut channels = if channels.is_empty() {
+            vec![serving.cdma_channel]
+        } else {
+            channels.to_vec()
+        };
+        channels.sort_unstable();
+        channels
+    };
+    if ecclm.channels.len() > MAX_ECCLM_FREQS
+        || ecclm.channels.iter().any(|c| *c > MAX_CDMA_CHANNEL)
+    {
+        return Err(format!(
+            "extended_cdma_channel_list.channels must list at most {MAX_ECCLM_FREQS} 11-bit channels"
+        )
+        .into());
+    }
+    if ecclm.additional_bands.len() > MAX_ECCLM_ADDITIONAL_BANDS {
+        return Err(format!(
+            "extended_cdma_channel_list.additional_bands must not exceed {MAX_ECCLM_ADDITIONAL_BANDS}"
+        )
+        .into());
+    }
+    for (index, band) in ecclm.additional_bands.iter().enumerate() {
+        if band.band_class > 0x1f
+            || band.band_class == serving.band_class.field_value()
+            || band.channels.len() > MAX_ECCLM_FREQS
+            || band.channels.iter().any(|c| *c > MAX_CDMA_CHANNEL)
+        {
+            return Err(format!(
+                "extended_cdma_channel_list.additional_bands[{index}] must be another 5-bit band class with at most {MAX_ECCLM_FREQS} 11-bit channels"
+            )
+            .into());
+        }
+    }
+    if serving_channels(&ecclm.channels) != serving_channels(&defaults.cdma_channel_list.channels) {
+        return Err(
+            "extended_cdma_channel_list.channels must match cdma_channel_list.channels".into(),
+        );
+    }
+    if !ecclm_listed {
+        defaults
+            .schedule
+            .push(PagingMessageKind::ExtendedCdmaChannelList);
+    }
+    if !defaults
+        .schedule
+        .contains(&PagingMessageKind::CdmaChannelList)
+    {
+        defaults.schedule.push(PagingMessageKind::CdmaChannelList);
+    }
+    Ok(())
+}
+
+/// Schedules both global redirection messages when global redirection is
+/// enabled, and removes them otherwise. Mobiles below P_REV 6 follow the
+/// GSRDM and the others the EGSRDM, so sending only one would leave part of
+/// the population on the cell.
+pub fn resolve_global_redirection(
+    paging: &mut PagingChannelSettings,
+    serving: &cdma_common::band_class::ChannelPlan,
+) -> Result<(), Error> {
+    use cdma_common::lac::paging_messages::{
+        MAX_ACCESS_OVERLOAD_CLASS, MAX_ADDITIONAL_REDIRECTION_TARGETS,
+    };
+    let defaults = &mut paging.message_defaults;
+    defaults.schedule.retain(|kind| {
+        !matches!(
+            kind,
+            PagingMessageKind::GlobalServiceRedirection
+                | PagingMessageKind::ExtendedGlobalServiceRedirection
+        )
+    });
+    let redirection = &defaults.global_redirection;
+    if !redirection.enabled {
+        return Ok(());
+    }
+    if redirection.access_overload_classes.is_empty()
+        || redirection
+            .access_overload_classes
+            .iter()
+            .any(|class| *class > MAX_ACCESS_OVERLOAD_CLASS)
+    {
+        return Err(format!(
+            "global_redirection.access_overload_classes must list classes in 0..={MAX_ACCESS_OVERLOAD_CLASS}"
+        )
+        .into());
+    }
+    if redirection.additional_targets.len() > MAX_ADDITIONAL_REDIRECTION_TARGETS {
+        return Err(format!(
+            "global_redirection.additional_targets must not exceed {MAX_ADDITIONAL_REDIRECTION_TARGETS}"
+        )
+        .into());
+    }
+    for target in std::iter::once(&redirection.target).chain(&redirection.additional_targets) {
+        target
+            .record()
+            .to_parts()
+            .map_err(|error| format!("global_redirection target: {error}"))?;
+        if target.expected_sid > MAX_SID {
+            return Err(format!("global_redirection expected_sid must be in 0..={MAX_SID}").into());
+        }
+        if target.band_class == serving.band_class.field_value()
+            && target.channels.contains(&serving.cdma_channel)
+        {
+            return Err(
+                "global_redirection must not redirect to the serving band class and channel".into(),
+            );
+        }
+    }
+    defaults
+        .schedule
+        .push(PagingMessageKind::GlobalServiceRedirection);
+    defaults
+        .schedule
+        .push(PagingMessageKind::ExtendedGlobalServiceRedirection);
+    Ok(())
+}
+
+/// SID is 15 bits.
+const MAX_SID: u16 = 0x7fff;
 
 pub use cdma_common::events::AccessChannelEvent;
 use cdma_common::hrpd::air::{HrpdAccessIndication, HrpdTrafficEvent};
@@ -783,12 +1225,19 @@ pub fn build_scheduled_message(
                 t_tdrop: defaults.t_tdrop,
                 ext_sys_parameter: defaults.ext_sys_parameter,
                 ext_nghbr_lst: defaults.ext_nghbr_lst,
-                gen_nghbr_lst: defaults.gen_nghbr_lst,
-                global_redirect: false,
+                gen_nghbr_lst: defaults.gen_nghbr_lst
+                    || paging
+                        .message_defaults
+                        .schedule
+                        .contains(&PagingMessageKind::GeneralNeighborList),
+                global_redirect: paging.message_defaults.global_redirection.enabled,
                 pri_nghbr_lst: defaults.pri_nghbr_lst,
                 user_zone_id: defaults.user_zone_id,
-                ext_global_redirect: false,
-                ext_chan_lst: false,
+                ext_global_redirect: paging.message_defaults.global_redirection.enabled,
+                ext_chan_lst: paging
+                    .message_defaults
+                    .schedule
+                    .contains(&PagingMessageKind::ExtendedCdmaChannelList),
                 // SPM tail per C.S0005-E §3.7.2.3.2.1, mandatory at P_REV >= 6.
                 t_tdrop_range_incl: false,
                 t_tdrop_range: 0,
@@ -973,6 +1422,43 @@ pub fn build_scheduled_message(
             evdo_advertisement
                 .expect("ATIM schedule entry requires a resolved EV-DO advertisement"),
         ),
+        PagingMessageKind::GlobalServiceRedirection => {
+            PagingChannelMessage::GlobalServiceRedirection(
+                paging
+                    .message_defaults
+                    .global_redirection
+                    .gsrdm(pilot_offset as u16, overhead.config_seq)
+                    .expect("global redirection validated by resolve_global_redirection"),
+            )
+        }
+        PagingMessageKind::ExtendedGlobalServiceRedirection => {
+            PagingChannelMessage::ExtendedGlobalServiceRedirection(
+                paging
+                    .message_defaults
+                    .global_redirection
+                    .egsrdm(pilot_offset as u16, overhead.config_seq),
+            )
+        }
+        PagingMessageKind::GeneralNeighborList => PagingChannelMessage::GeneralNeighborList(
+            paging
+                .message_defaults
+                .general_neighbor_list
+                .message(pilot_offset as u16, overhead.config_seq),
+        ),
+        PagingMessageKind::ExtendedCdmaChannelList => {
+            PagingChannelMessage::ExtendedCdmaChannelList(
+                paging.message_defaults.extended_cdma_channel_list.message(
+                    pilot_offset as u16,
+                    overhead.config_seq,
+                    overhead
+                        .band_class
+                        .expect("band_class resolved by BTS launcher"),
+                    overhead
+                        .cdma_freq
+                        .expect("cdma_freq resolved by BTS launcher"),
+                ),
+            )
+        }
     }
 }
 
@@ -1033,6 +1519,159 @@ mod tests {
                 .schedule
                 .contains(&PagingMessageKind::ExtendedNeighborList)
         );
+    }
+
+    #[test]
+    fn global_redirection_schedules_both_messages_and_sets_the_spm_bits() {
+        use cdma_common::band_class::ChannelPlan;
+        use cdma_common::bits::Bitstream;
+        let serving = ChannelPlan {
+            band_class: BandClass::Bc1,
+            band_subclass: 0,
+            cdma_channel: 50,
+        };
+        let mut paging = PagingChannelSettings::default();
+        resolve_global_redirection(&mut paging, &serving).unwrap();
+        assert!(
+            !paging
+                .message_defaults
+                .schedule
+                .contains(&PagingMessageKind::GlobalServiceRedirection)
+        );
+        let redirection = &mut paging.message_defaults.global_redirection;
+        redirection.enabled = true;
+        redirection.access_overload_classes = vec![0, 9];
+        redirection.target.channels = vec![50];
+        assert!(resolve_global_redirection(&mut paging, &serving).is_err());
+        paging.message_defaults.global_redirection.target.channels = vec![75];
+        resolve_global_redirection(&mut paging, &serving).unwrap();
+        let schedule = &paging.message_defaults.schedule;
+        assert!(schedule.contains(&PagingMessageKind::GlobalServiceRedirection));
+        assert!(schedule.contains(&PagingMessageKind::ExtendedGlobalServiceRedirection));
+
+        let overhead = OverheadParameters::default();
+        let PagingChannelMessage::GlobalServiceRedirection(gsrdm) = build_scheduled_message(
+            PagingMessageKind::GlobalServiceRedirection,
+            7,
+            &overhead,
+            &paging,
+            None,
+        ) else {
+            panic!("expected GSRDM");
+        };
+        assert_eq!(gsrdm.redirect_accolc, 0x8040);
+        assert!(gsrdm.excl_p_rev_ms);
+        let decoded = cdma_common::lac::paging_messages::GlobalServiceRedirectionMessage::from_sdu(
+            &mut Bitstream::new_init(gsrdm.to_sdu().bits()),
+        )
+        .unwrap();
+        assert_eq!(
+            decoded.redirection_record().unwrap(),
+            paging.message_defaults.global_redirection.target.record()
+        );
+        let PagingChannelMessage::SystemParameters(spm) = build_scheduled_message(
+            PagingMessageKind::SystemParameters,
+            7,
+            &overhead,
+            &paging,
+            None,
+        ) else {
+            panic!("expected SPM");
+        };
+        assert!(spm.global_redirect && spm.ext_global_redirect);
+    }
+
+    #[test]
+    fn general_neighbor_and_extended_channel_lists_are_scheduled_with_their_spm_bits() {
+        use cdma_common::band_class::ChannelPlan;
+        use cdma_common::bits::Bitstream;
+        use cdma_common::lac::paging_messages::{
+            ExtendedCdmaChannelListMessage, ExtendedChannelBandConfig, GeneralNeighborConfig,
+            GeneralNeighborListMessage,
+        };
+        let serving = ChannelPlan {
+            band_class: BandClass::Bc1,
+            band_subclass: 0,
+            cdma_channel: 50,
+        };
+        let mut paging = PagingChannelSettings::default();
+        resolve_neighbor_and_channel_lists(&mut paging, &serving).unwrap();
+        let schedule = &paging.message_defaults.schedule;
+        assert!(!schedule.contains(&PagingMessageKind::GeneralNeighborList));
+        assert!(!schedule.contains(&PagingMessageKind::ExtendedCdmaChannelList));
+
+        let defaults = &mut paging.message_defaults;
+        defaults.general_neighbor_list.nghbr_srch_mode = 0b11;
+        defaults.general_neighbor_list.neighbors = vec![GeneralNeighborConfig {
+            nghbr_config: 0,
+            nghbr_pn: 108,
+            search_priority: Some(2),
+            srch_win_nghbr: None,
+            nghbr_band: Some(0),
+            nghbr_freq: Some(283),
+        }];
+        assert!(
+            resolve_neighbor_and_channel_lists(&mut paging, &serving).is_err(),
+            "mode 3 needs a search window"
+        );
+        paging.message_defaults.general_neighbor_list.neighbors[0].srch_win_nghbr = Some(8);
+        paging.message_defaults.extended_cdma_channel_list.channels = vec![50, 75];
+        assert!(
+            resolve_neighbor_and_channel_lists(&mut paging, &serving).is_err(),
+            "the CCLM lists only the serving channel"
+        );
+        paging.message_defaults.cdma_channel_list.channels = vec![75, 50];
+        paging
+            .message_defaults
+            .extended_cdma_channel_list
+            .additional_bands = vec![ExtendedChannelBandConfig {
+            band_class: 0,
+            channels: vec![283],
+        }];
+        resolve_neighbor_and_channel_lists(&mut paging, &serving).unwrap();
+        let schedule = &paging.message_defaults.schedule;
+        assert!(schedule.contains(&PagingMessageKind::GeneralNeighborList));
+        assert!(schedule.contains(&PagingMessageKind::ExtendedCdmaChannelList));
+        assert!(schedule.contains(&PagingMessageKind::CdmaChannelList));
+
+        let overhead = OverheadParameters {
+            band_class: Some(1),
+            cdma_freq: Some(50),
+            ..OverheadParameters::default()
+        };
+        let build = |kind| build_scheduled_message(kind, 7, &overhead, &paging, None);
+        let PagingChannelMessage::GeneralNeighborList(gnlm) =
+            build(PagingMessageKind::GeneralNeighborList)
+        else {
+            panic!("expected GNLM");
+        };
+        let decoded =
+            GeneralNeighborListMessage::from_sdu(&mut Bitstream::new_init(gnlm.to_sdu().bits()))
+                .unwrap();
+        assert_eq!(decoded.neighbors[0].nghbr_pn, Some(108));
+        assert_eq!(decoded.neighbors[0].srch_win_nghbr, Some(8));
+        assert_eq!(decoded.neighbors[0].nghbr_freq, Some(283));
+        let PagingChannelMessage::ExtendedCdmaChannelList(ecclm) =
+            build(PagingMessageKind::ExtendedCdmaChannelList)
+        else {
+            panic!("expected ECCLM");
+        };
+        let decoded = ExtendedCdmaChannelListMessage::from_sdu(&mut Bitstream::new_init(
+            ecclm.to_sdu().bits(),
+        ))
+        .unwrap();
+        assert_eq!(decoded.cdma_band, 1);
+        assert_eq!(decoded.cdma_freqs, vec![50, 75]);
+        assert_eq!(
+            decoded.additional_bands[0].frequencies[0].add_cdma_freq,
+            283
+        );
+        let PagingChannelMessage::SystemParameters(spm) =
+            build(PagingMessageKind::SystemParameters)
+        else {
+            panic!("expected SPM");
+        };
+        assert!(spm.gen_nghbr_lst && spm.ext_chan_lst);
     }
 
     #[test]
@@ -1159,13 +1798,102 @@ mod tests {
     }
 
     #[test]
+    fn quick_paging_fills_the_espm_fields_and_counts_against_the_power_budget() {
+        let mut s = BtsRuntimeSettings::default();
+        s.downlink.quick_paging = QuickPagingChannelSettings {
+            enabled: true,
+            indicator_rate_bps: 9600,
+            power_level_page_db: -3,
+            config_change_indicators: true,
+            power_level_config_db: 0,
+        };
+        assert!(!s.downlink.resolve_quick_paging());
+        let espm = &s
+            .downlink
+            .paging
+            .message_defaults
+            .extended_system_parameters;
+        assert!(espm.qpch_supported);
+        assert_eq!(espm.num_qpch, 1);
+        assert_eq!(espm.qpch_rate, 1);
+        assert_eq!(espm.qpch_power_level_page, 2);
+        assert!(espm.qpch_cci_supported);
+        assert_eq!(espm.qpch_power_level_config, 5);
+        s.validate().unwrap();
+        assert!((s.downlink.total_power_fraction() - 1.0).abs() < 1e-3);
+        assert!((s.downlink.traffic_power_fraction() - 0.3647).abs() < 1e-3);
+
+        s.downlink.traffic.power_fraction = Some(0.5647);
+        let error = s.validate().unwrap_err().to_string();
+        assert!(error.contains("traffic.power_fraction"), "{error}");
+        s.downlink.traffic.power_fraction = Some(0.3647);
+        s.validate().unwrap();
+        assert!(s.downlink.quick_paging.validate_p_rev(5).is_err());
+        s.downlink.quick_paging.validate_p_rev(6).unwrap();
+    }
+
+    #[test]
+    fn deprecated_espm_qpch_keys_enable_the_quick_paging_channel() {
+        let mut s = BtsRuntimeSettings::default();
+        let espm = &mut s
+            .downlink
+            .paging
+            .message_defaults
+            .extended_system_parameters;
+        espm.qpch_supported = true;
+        espm.qpch_rate = 0;
+        espm.qpch_power_level_page = 3;
+        assert!(s.downlink.resolve_quick_paging());
+        assert!(s.downlink.quick_paging.enabled);
+        assert_eq!(s.downlink.quick_paging.indicator_rate_bps, 4800);
+        assert_eq!(s.downlink.quick_paging.power_level_page_db, -2);
+    }
+
+    #[test]
+    fn quick_paging_rejects_rates_and_levels_out_of_range() {
+        let mut s = BtsRuntimeSettings::default();
+        s.downlink.quick_paging.enabled = true;
+        s.downlink.quick_paging.indicator_rate_bps = 2400;
+        assert!(s.validate().is_err());
+        s.downlink.quick_paging.indicator_rate_bps = 4800;
+        s.downlink.quick_paging.power_level_page_db = 3;
+        assert!(s.validate().is_err());
+        s.downlink.quick_paging.power_level_page_db = -5;
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn availability_sizes_follow_the_channel_rates_unless_set() {
+        let mut s = BtsRuntimeSettings::default();
+        assert_eq!(s.downlink.sync.availability_bits(), 32);
+        assert_eq!(s.downlink.paging.availability_bits(), 96);
+        s.downlink.paging.data_rate_bps = 4800;
+        assert_eq!(s.downlink.paging.availability_bits(), 48);
+        s.validate().unwrap();
+        s.downlink.paging.availability_max_size_bits = Some(96);
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
     fn downlink_power_fractions_over_one_are_rejected() {
         let mut s = BtsRuntimeSettings::default();
-        s.downlink.traffic.power_fraction = 0.7;
+        s.downlink.traffic.power_fraction = Some(0.7);
         assert!(s.validate().is_err());
-        s.downlink.traffic.power_fraction = 0.0;
+        s.downlink.traffic.power_fraction = Some(0.0);
         s.validate().unwrap();
         s.downlink.pilot.power_fraction = 0.0;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn unset_traffic_power_takes_the_remainder_and_overhead_over_one_is_rejected() {
+        let mut s = BtsRuntimeSettings::default();
+        s.downlink.paging.power_fraction = 0.6;
+        s.validate().unwrap();
+        assert!((s.downlink.traffic_power_fraction() - 0.1529).abs() < 1e-3);
+        s.downlink.paging.power_fraction = 0.8;
+        assert_eq!(s.downlink.traffic_power_fraction(), 0.0);
+        let error = s.validate().unwrap_err().to_string();
+        assert!(error.contains("leaving no power for traffic"), "{error}");
     }
 }

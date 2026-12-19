@@ -1,7 +1,10 @@
 #[cfg(test)]
 pub(crate) static NATIVE_SIP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+mod hold;
+mod identity;
 mod libre_backend;
+mod message_summary;
 
 use std::net::SocketAddr;
 
@@ -13,16 +16,19 @@ use crate::proto::{AirVoiceFrame, GatewayVoiceFrame, ReleaseReason};
 
 pub use libre_backend::LibreSipBackend;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct OutboundSipCall {
     pub session_id: String,
     pub called_number: String,
     pub caller_number: String,
+    pub caller_name: Option<String>,
     pub service_option: u16,
     pub air_codec: crate::proto::AirCodec,
+    pub caller_privacy: bool,
+    pub diversion: Option<crate::proto::Diversion>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SipBackendEvent {
     Ringing {
         session_id: String,
@@ -50,11 +56,23 @@ pub enum SipBackendEvent {
         called_number: String,
         caller_number: String,
         caller_display: String,
+        caller_privacy: bool,
+        diversion: Option<crate::proto::Diversion>,
         offered_codecs: Vec<String>,
         telephone_event_payload_type: Option<u8>,
     },
     InboundCancel {
         session_id: String,
+    },
+    /// The peer put the session on hold or resumed it with a re-INVITE.
+    RemoteHold {
+        session_id: String,
+        held: bool,
+    },
+    MessageWaiting {
+        mailbox: String,
+        new_messages: u32,
+        old_messages: u32,
     },
 }
 
@@ -121,6 +139,12 @@ pub trait SipBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    fn message_waiting_acknowledged(&self, _mailbox: &str, _new_messages: u32) {}
+
+    fn unacknowledged_message_waiting(&self) -> Vec<SipBackendEvent> {
+        Vec::new()
+    }
+
     async fn inbound_progress(&self, _session_id: &str) -> Result<()> {
         Err(SipBackendError::Unavailable(
             "inbound SIP not available — no SIP backend configured".to_string(),
@@ -138,6 +162,11 @@ pub trait SipBackend: Send + Sync + 'static {
     }
 
     async fn send_dtmf(&self, _event: SendDtmfRequest) -> Result<()> {
+        Ok(())
+    }
+
+    /// Sends a re-INVITE that holds or resumes an established session.
+    async fn set_hold(&self, _session_id: &str, _hold: bool) -> Result<()> {
         Ok(())
     }
 }

@@ -87,6 +87,7 @@ impl Bsc {
     /// owning mobile is resolved through the registry, so callers never need to
     /// track an `idx` across `.await`.
     pub(crate) async fn teardown_traffic_channel(&mut self, cell: AccessCellId, walsh_code: u8) {
+        self.drop_forward_flashes(cell, walsh_code);
         // If there's a pending OTASP DBM that never got an L2 ack or
         // L3 reject, the call is going away before MSC will hear back.
         // Send an AddsDeliverAck(cause=call_cleared) per A.S0001

@@ -226,6 +226,7 @@ pub(crate) enum RegistrationStatus {
     Pending,
     Accepted,
     Rejected,
+    Redirected,
 }
 
 impl MobileStation {
@@ -771,6 +772,16 @@ impl MobileRegistryService {
         self.registry.mark_registered(fwd_address)
     }
 
+    /// Ends an SMS page. A mobile that reached a traffic channel while the
+    /// page was out keeps its traffic state.
+    pub(crate) fn end_sms_page(&mut self, fwd_address: &MsAddress) {
+        if let Some(idx) = self.position(fwd_address)
+            && !self.entries[idx].has_traffic_channel()
+        {
+            self.entries[idx].set_state(MsState::Registered);
+        }
+    }
+
     pub(crate) fn mark_page_pending(&mut self, fwd_address: &MsAddress) -> bool {
         self.registry.mark_page_pending(fwd_address)
     }
@@ -1282,6 +1293,7 @@ impl MobileRegistry {
                         (MsState::Registered, RegistrationStatus::Rejected) => {
                             "RegistrationRejected".into()
                         }
+                        (_, RegistrationStatus::Redirected) => "Redirected".into(),
                         _ => format!("{:?}", ms.state),
                     },
                     mob_p_rev: ms.mob_p_rev,
@@ -1690,6 +1702,10 @@ impl MobileRegistry {
     /// `get*` / `update*` API.
     fn position(&self, addr: &MsAddress) -> Option<usize> {
         self.entries.iter().position(|ms| ms.fwd_address == *addr)
+    }
+
+    pub(crate) fn remove(&mut self, addr: &MsAddress) {
+        self.entries.retain(|ms| ms.fwd_address != *addr);
     }
 
     pub(crate) fn evict_idle(&mut self, timeout: Duration) -> usize {

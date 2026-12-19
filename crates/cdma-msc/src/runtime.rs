@@ -1,5 +1,8 @@
 mod access;
+mod forwarding;
 mod m2m;
+mod message_waiting;
+mod supplementary;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +70,25 @@ fn resolve_mo_service_option(requested: u16) -> u16 {
     requested
 }
 
+/// The caller of an inbound SIP call. An anonymous From user or a Privacy
+/// header (RFC 3323) restricts the number.
+fn inbound_caller_identity(
+    caller_number: String,
+    caller_display: String,
+    caller_privacy: bool,
+    diversion: Option<&crate::media_gateway::Diversion>,
+) -> crate::caller_identity::CallerIdentity {
+    let anonymous = caller_number.eq_ignore_ascii_case("anonymous");
+    let number = (!anonymous && !caller_number.is_empty()).then_some(caller_number);
+    let restricted = caller_privacy || anonymous;
+    crate::caller_identity::CallerIdentity {
+        name: (!restricted && !caller_display.trim().is_empty()).then_some(caller_display),
+        presentation: restricted.then_some(crate::caller_identity::Presentation::Restricted),
+        redirecting: diversion.map(crate::forwarding::redirecting_from_diversion),
+        ..crate::caller_identity::CallerIdentity::number(number)
+    }
+}
+
 pub(crate) fn assignment_channel_type(so: u16) -> cdma_ios::ChannelType {
     if is_packet_data_service_option(so) {
         cdma_ios::ChannelType::packet_data()
@@ -103,6 +125,7 @@ pub(crate) enum MtSetupError {
     NoPageableImsi(uuid::Uuid),
     /// The subscriber's serving base station is not attached to this MSC.
     ServingNodeUnavailable(uuid::Uuid, String),
+    Inactive(uuid::Uuid, std::time::Duration),
     A1Closed,
     Other(String),
 }
@@ -131,6 +154,14 @@ impl MtSetupError {
                 "The subscriber has no IMSI to page",
             )
             .with("subscriber_id", id),
+            Self::Inactive(id, silent_for) => ManagementError::rejected(
+                ErrorReason::SubscriberNotRegistered,
+                format!(
+                    "The subscriber has not been heard from in {} s",
+                    silent_for.as_secs()
+                ),
+            )
+            .with("subscriber_id", id),
             Self::ServingNodeUnavailable(id, node) => ManagementError::rejected(
                 ErrorReason::BaseStationNotAttached,
                 format!("The subscriber's base station {node} is not connected"),
@@ -148,7 +179,10 @@ impl MtSetupError {
     pub(crate) fn to_sip_status(&self) -> u16 {
         match self {
             Self::SubscriberInactive(_) => 404,
-            Self::NotRegistered(_) | Self::NotPageable(_, _) | Self::NoPageableImsi(_) => 480,
+            Self::NotRegistered(_)
+            | Self::Inactive(..)
+            | Self::NotPageable(_, _)
+            | Self::NoPageableImsi(_) => 480,
             Self::ServingNodeUnavailable(_, _) | Self::A1Closed | Self::Other(_) => 503,
         }
     }
@@ -156,6 +190,8 @@ impl MtSetupError {
 
 /// A.S0014-D Table 4.2.34-1 Reject Cause `03H` Illegal MS.
 const REJECT_CAUSE_ILLEGAL_MS: u8 = cdma_ios::REJECT_CAUSE_ILLEGAL_MS;
+/// A.S0014-D Registration Type power-down.
+const REGISTRATION_TYPE_POWER_DOWN: cdma_ios::RegistrationType = cdma_ios::RegistrationType(3);
 const SIP_STATUS_FORBIDDEN: u16 = 403;
 /// RFC 3261 §21.4.25. The caller's INVITE was cancelled before an answer.
 const SIP_STATUS_REQUEST_TERMINATED: u16 = 487;
@@ -198,6 +234,10 @@ pub struct MscRuntimeConfig {
     pub otasp: Option<crate::config::OtaspConfig>,
     pub authentication: crate::authentication::AuthenticationConfig,
     pub access: crate::admission::AccessConfig,
+    pub broadcast: crate::broadcast::BroadcastConfig,
+    pub supplementary: crate::supplementary::SupplementaryConfig,
+    pub redirect_roamers: crate::redirection::RedirectRoamersConfig,
+    pub vlr: crate::vlr::VlrConfig,
 }
 
 impl MscRuntimeConfig {
@@ -243,12 +283,18 @@ impl MscRuntimeConfig {
             },
             authentication: config.authentication.clone(),
             access: config.access,
+            broadcast: config.broadcast.clone(),
+            supplementary: config.voice.supplementary(),
+            redirect_roamers: config.redirect_roamers.clone(),
+            vlr: config.vlr,
         }
     }
 }
 
 /// A.S0014-D Table 5.2-1 T3280 default, in seconds.
 const PRIVACY_MODE_TIMEOUT: Duration = Duration::from_secs(15);
+/// One vocoder frame, the conference mixing period.
+const CONFERENCE_FRAME_MS: u64 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AccessPurpose {
@@ -267,6 +313,10 @@ pub struct MscRuntime {
     pub(crate) mt_page_retry: crate::mt_page_retry::MtPageRetryService,
     pub(crate) smsc: Option<crate::sms::MscSmsCoordinator>,
     pub(crate) otasp: Option<crate::otasp::OtaspCoordinator>,
+    pub(crate) broadcast: crate::broadcast::BroadcastCoordinator,
+    pub(crate) supplementary: crate::supplementary::SupplementaryService,
+    pub(crate) message_waiting: crate::message_waiting::MessageWaitingService,
+    pub(crate) forwarding: crate::forwarding::ForwardingState,
     pub(crate) admission_history: Arc<crate::admission::AdmissionHistory>,
     pub(crate) otasp_history: std::sync::Arc<crate::otasp::OtaspHistory>,
     pub(crate) otasp_event_tx:
@@ -369,12 +419,17 @@ impl MscRuntime {
             )),
             _ => None,
         };
+        let broadcast = crate::broadcast::BroadcastCoordinator::new(
+            config.broadcast.clone(),
+            otasp_event_tx.clone(),
+        );
         let mt_page_retry = crate::mt_page_retry::MtPageRetryService::new(
             config.page_retry_cooldown_ms,
             config.page_retry_max_duration_ms,
         );
         let (admission_persistence, admission_persistence_rx) =
             tokio::sync::mpsc::channel(crate::admission::ADMISSION_PERSISTENCE_CAPACITY);
+        let supplementary = crate::supplementary::SupplementaryService::new(&config.supplementary);
         Self {
             controller: MscCallController::new(),
             config,
@@ -386,6 +441,10 @@ impl MscRuntime {
             mt_page_retry,
             smsc,
             otasp,
+            broadcast,
+            supplementary,
+            message_waiting: Default::default(),
+            forwarding: Default::default(),
             admission_history: Arc::new(crate::admission::AdmissionHistory::default()),
             otasp_history,
             otasp_event_tx,
@@ -419,6 +478,15 @@ impl MscRuntime {
         completed_circuit_id: Option<u16>,
         completed_leg: Option<MscVoiceLeg>,
     ) {
+        if let Some(treatment) = self.forwarding.feature_treatments.remove(&call_id) {
+            self.play_caller_treatment(a1, call_id, treatment).await;
+            return;
+        }
+        if completed_circuit_id.is_some()
+            && self.complete_waiting_mobile_assignment(a1, call_id).await
+        {
+            return;
+        }
         if let Some(call) = self.circuits.m2m_calls.get(&call_id).copied() {
             if completed_circuit_id.is_some() {
                 self.complete_m2m_assignment(a1, call, call_id).await;
@@ -1097,10 +1165,7 @@ impl MscRuntime {
                     hlr,
                     node,
                     resolved.subscriber.subscriber_id,
-                    contact.imsi,
-                    contact.esn,
-                    contact.meid,
-                    contact.slot_cycle_index,
+                    &contact,
                 )
                 .await;
             }
@@ -1119,6 +1184,9 @@ impl MscRuntime {
         identity_key: &cdma_hlr::model::MobileIdentityKey,
         contact: &RecordedContact,
     ) {
+        if let Ok(Some(resolved)) = &contact.subscriber {
+            self.message_waiting_after_registration(resolved.subscriber.subscriber_id);
+        }
         let welcome_cfg = match self.config.welcome_sms.as_ref() {
             Some(config) if config.enabled => config.clone(),
             _ => return,
@@ -1183,6 +1251,7 @@ impl MscRuntime {
             teleservice_id: None,
             raw_user_data: None,
             serving_node: Some(node.clone()),
+            options: None,
         })
         .await
         .ok();
@@ -1192,10 +1261,7 @@ impl MscRuntime {
         hlr_repo: &dyn cdma_hlr::repository::HlrRepository,
         serving_node: &BaseStationId,
         subscriber_id: uuid::Uuid,
-        imsi: Option<String>,
-        esn: Option<u32>,
-        meid: Option<String>,
-        slot_cycle_index: Option<u32>,
+        contact: &MobileContact,
     ) {
         let existing = match hlr_repo.get_registration_binding(subscriber_id).await {
             Ok(binding) => binding,
@@ -1211,13 +1277,17 @@ impl MscRuntime {
         let binding = RegistrationBinding {
             subscriber_id,
             serving_bs_id: serving_node.0.clone(),
-            state: cdma_hlr::model::RegistrationState::Registered,
-            imsi: imsi.or(existing_imsi),
-            esn: esn.or(existing_esn),
-            meid: meid.or(existing_meid),
+            state: if contact.powered_down {
+                cdma_hlr::model::RegistrationState::Stale
+            } else {
+                cdma_hlr::model::RegistrationState::Registered
+            },
+            imsi: contact.imsi.clone().or(existing_imsi),
+            esn: contact.esn.or(existing_esn),
+            meid: contact.meid.clone().or(existing_meid),
             mob_p_rev: existing.as_ref().and_then(|binding| binding.mob_p_rev),
             pgslot: existing.as_ref().and_then(|binding| binding.pgslot),
-            slot_cycle_index: slot_cycle_index.or_else(|| {
+            slot_cycle_index: contact.slot_cycle_index.or_else(|| {
                 existing
                     .as_ref()
                     .and_then(|binding| binding.slot_cycle_index)
@@ -1260,6 +1330,9 @@ impl MscRuntime {
         sms_expiry_interval.tick().await; // consume the immediate first tick
         let mut otasp_timeout_interval = tokio::time::interval(Duration::from_secs(1));
         otasp_timeout_interval.tick().await;
+        let mut conference_interval =
+            tokio::time::interval(Duration::from_millis(CONFERENCE_FRAME_MS));
+        conference_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // Restart recovery: the in-flight ADDS Page correlation lives only
         // in MscSmsCoordinator::pending (in-memory). Anything left in DB
@@ -1285,6 +1358,12 @@ impl MscRuntime {
             let page_retry_sleep = async {
                 match self.mt_page_retry.next_retry_deadline() {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let broadcast_sleep = async {
+                match self.broadcast.next_deadline() {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                     None => std::future::pending().await,
                 }
             };
@@ -1337,14 +1416,22 @@ impl MscRuntime {
                                 session_id,
                                 called_number,
                                 caller_number,
-                                caller_display: _,
+                                caller_display,
+                                caller_privacy,
+                                diversion,
                                 offered_codecs,
                             } => {
-                                self.handle_inbound_sip_invite(
+                                let caller = inbound_caller_identity(
+                                    caller_number,
+                                    caller_display,
+                                    caller_privacy,
+                                    diversion.as_ref(),
+                                );
+                                self.handle_inbound_sip_invite_from(
                                     a1,
                                     session_id,
                                     called_number,
-                                    caller_number,
+                                    caller,
                                     offered_codecs,
                                 )
                                 .await;
@@ -1352,7 +1439,20 @@ impl MscRuntime {
                             MediaGatewayEvent::InboundCancel { session_id } => {
                                 self.handle_inbound_sip_cancel(a1, session_id).await;
                             }
+                            MediaGatewayEvent::MessageWaiting {
+                                mailbox,
+                                new_messages,
+                            } => {
+                                self.mailbox_message_waiting(a1, &mailbox, new_messages)
+                                    .await;
+                            }
                             other => {
+                                if self.hairpin_gateway_event(&other).await {
+                                    continue;
+                                }
+                                if self.supplementary_gateway_event(a1, &other).await {
+                                    continue;
+                                }
                                 self.media_gw
                                     .handle_media_gateway_event(
                                         a1,
@@ -1396,10 +1496,20 @@ impl MscRuntime {
                     if let Some(smsc) = self.smsc.as_mut() {
                         smsc.expire_pending(Duration::from_secs(60)).await;
                     }
+                    self.finish_completed_sms_calls(a1);
                 }
                 _ = otasp_timeout_interval.tick() => {
                     self.tick_otasp_timeouts(a1).await;
                     self.tick_traffic_authentication(a1).await;
+                    self.tick_supplementary(a1, std::time::Instant::now()).await;
+                    self.tick_message_waiting(a1, std::time::Instant::now()).await;
+                    self.tick_forwarding(a1, std::time::Instant::now()).await;
+                }
+                _ = conference_interval.tick(), if self.supplementary.media_active() => {
+                    self.supplementary_media_tick().await;
+                }
+                _ = broadcast_sleep => {
+                    self.broadcast.tick(std::time::Instant::now(), a1).await;
                 }
                 command = recv_delivery(self.deliveries.as_mut()) => {
                     if let Some(command) = command {
@@ -1527,13 +1637,44 @@ impl MscRuntime {
                     warn!("MSC: release-call response receiver dropped");
                 }
             }
+            PendingControlRequest::SetMessageWaiting {
+                subscriber_id,
+                count,
+                response_tx,
+            } => {
+                let result = self.set_message_waiting(a1, subscriber_id, count).await;
+                if response_tx.send(result).is_err() {
+                    warn!("MSC: set-message-waiting response receiver dropped");
+                }
+            }
             PendingControlRequest::ListCalls { response_tx } => {
-                if response_tx
-                    .send(Ok(self.controller.all_snapshots()))
-                    .is_err()
-                {
+                if response_tx.send(Ok(self.call_list_entries())).is_err() {
                     warn!("MSC: list-calls response receiver dropped");
                 }
+            }
+            PendingControlRequest::SendBroadcast {
+                request,
+                response_tx,
+            } => {
+                let result = self.broadcast.submit(request, a1).await;
+                if response_tx.send(result).is_err() {
+                    warn!("MSC: send-broadcast response receiver dropped");
+                }
+            }
+            PendingControlRequest::CancelBroadcast { id, response_tx } => {
+                let result = if self.broadcast.cancel(id) {
+                    Ok(())
+                } else {
+                    Err(ManagementError::rejected(
+                        ErrorReason::InvalidArgument,
+                        "No broadcast with that ID",
+                    )
+                    .with("broadcast_id", id))
+                };
+                let _ = response_tx.send(result);
+            }
+            PendingControlRequest::ListBroadcasts { response_tx } => {
+                let _ = response_tx.send(Ok(self.broadcast.summaries()));
             }
             PendingControlRequest::SendSms {
                 request,
@@ -1594,7 +1735,9 @@ impl MscRuntime {
         self.start_mt_service(
             a1,
             resolved,
-            request.caller_number,
+            request
+                .caller_number
+                .map(|number| crate::caller_identity::CallerIdentity::number(Some(number))),
             request.audio_file,
             request.service_option,
         )
@@ -1603,14 +1746,25 @@ impl MscRuntime {
         .map_err(MtSetupError::into_management_error)
     }
 
+    pub(crate) fn vlr_presence(
+        &self,
+        a1: &dyn MscA1Endpoint,
+        binding: &cdma_hlr::model::RegistrationBinding,
+    ) -> crate::vlr::Presence {
+        let period = a1.registration_period(&BaseStationId(binding.serving_bs_id.clone()));
+        self.config
+            .vlr
+            .presence(binding, period, chrono::Utc::now())
+    }
+
     pub(crate) async fn start_mt_call(
         &mut self,
         a1: &dyn MscA1Endpoint,
         resolved: cdma_hlr::model::ResolvedSubscriber,
-        caller_number: Option<String>,
+        caller: Option<crate::caller_identity::CallerIdentity>,
         audio_file: Option<String>,
     ) -> Result<CallId, MtSetupError> {
-        self.start_mt_service(a1, resolved, caller_number, audio_file, None)
+        self.start_mt_service(a1, resolved, caller, audio_file, None)
             .await
     }
 
@@ -1618,7 +1772,7 @@ impl MscRuntime {
         &mut self,
         a1: &dyn MscA1Endpoint,
         resolved: cdma_hlr::model::ResolvedSubscriber,
-        caller_number: Option<String>,
+        caller: Option<crate::caller_identity::CallerIdentity>,
         audio_file: Option<String>,
         requested_service_option: Option<u16>,
     ) -> Result<CallId, MtSetupError> {
@@ -1642,6 +1796,13 @@ impl MscRuntime {
                 subscriber_id,
                 binding.state.clone(),
             ));
+        }
+        if let crate::vlr::Presence::Inactive { silent_for } = self.vlr_presence(a1, binding) {
+            info!(
+                "MSC: subscriber {subscriber_id} not heard from in {} s, not paging",
+                silent_for.as_secs()
+            );
+            return Err(MtSetupError::Inactive(subscriber_id, silent_for));
         }
 
         let imsi = select_pageable_imsi(&resolved.identities, binding)
@@ -1695,7 +1856,7 @@ impl MscRuntime {
                 subscriber_id,
                 imsi: imsi.to_string(),
                 audio_file,
-                caller_number,
+                caller,
                 service_option,
             },
         );
@@ -1910,6 +2071,12 @@ impl MscRuntime {
     /// SIP response immediately (no 30 s gateway-watchdog wait).
     async fn fail_mt_call(&mut self, a1: &dyn MscA1Endpoint, call_id: CallId, sip_status: u16) {
         self.mt_page_retry.cancel(call_id);
+        if self
+            .forward_unanswered(a1, call_id, crate::forwarding::ForwardReason::NotReachable)
+            .await
+        {
+            return;
+        }
         if let Some(meta) = self.media_gw.take_inbound_session(call_id)
             && let Some(gateway) = self.config.media_gateway.clone()
         {
@@ -1942,6 +2109,19 @@ impl MscRuntime {
             | cdma_ios::MessageType::AddsTransfer
             | cdma_ios::MessageType::AddsDeliver => {
                 self.handle_adds_message(a1, node, message).await;
+                return;
+            }
+            cdma_ios::MessageType::FeatureNotificationAck => {
+                match message
+                    .decode()
+                    .map_err(|error| error.to_string())
+                    .and_then(|decoded| {
+                        cdma_ios::FeatureNotificationAckMessage::decode(&decoded.payload)
+                            .map_err(|error| error.to_string())
+                    }) {
+                    Ok(ack) => self.handle_feature_notification_ack(a1, ack).await,
+                    Err(error) => warn!("MSC: failed to decode Feature Notification Ack: {error}"),
+                }
                 return;
             }
             cdma_ios::MessageType::CompleteLayer3Information
@@ -2259,6 +2439,7 @@ impl MscRuntime {
                                 slot_cycle_index: response
                                     .slot_cycle_index
                                     .map(|value| u32::from(value.0)),
+                                powered_down: false,
                             },
                             "paging-response",
                         )
@@ -2487,28 +2668,11 @@ impl MscRuntime {
                         "MSC: AssignmentComplete call_id={} - delivering MT SMS on the traffic channel",
                         call_id.0
                     );
-                    let encoded = EncodedA1Message::from_message_for_call(
-                        &cdma_ios::Message::new(
-                            cdma_ios::MessageType::AddsPage,
-                            delivery.adds_page.clone(),
-                        ),
-                        Some(call_id.0),
-                    );
-                    if let Err(e) = a1.send_to_node(&delivery.serving_node, encoded).await {
-                        warn!(
-                            "MSC: failed to deliver MT SMS on traffic channel call_id={}: {e}",
-                            call_id.0
-                        );
-                    } else if let Some(smsc) = self.smsc.as_mut() {
-                        smsc.begin_pending(delivery.tag, delivery.sms_id, delivery.attempt_id);
+                    if let Some(smsc) = self.smsc.as_mut() {
+                        smsc.activate_traffic_delivery(delivery, call_id, a1).await;
                     }
-                    // Delivery completes on the later ADDS Page Ack. The FAP
-                    // keeps the channel until it finishes the burst and its own
-                    // timers tear it down.
                     self.mt_page_retry.cancel(call_id);
-                    self.controller.remove_call(call_id);
-                    self.stop_media_for_call(call_id);
-                    a1.release_call(call_id);
+                    self.finish_completed_sms_calls(a1);
                     return;
                 }
                 if self.pending_otapa_calls.contains_key(&call_id) {
@@ -2588,6 +2752,7 @@ impl MscRuntime {
                 self.handle_assignment_failure(a1, call_id).await;
             }
             cdma_ios::MessageType::Connect => {
+                self.forwarding.no_answer.remove(&call_id);
                 let connect = match cdma_ios::ConnectMessage::decode(&decoded.payload) {
                     Ok(connect) => connect,
                     Err(error) => {
@@ -2617,6 +2782,10 @@ impl MscRuntime {
                     }
                     return;
                 }
+                self.supplementary_recall_answered(call_id);
+                if self.supplementary_realert_answered(a1, call_id).await {
+                    return;
+                }
                 if let Some(call) = self.circuits.m2m_calls.get(&call_id).copied() {
                     self.connect_m2m_call(a1, call, call_id).await;
                     return;
@@ -2643,6 +2812,7 @@ impl MscRuntime {
                     &self.circuits,
                     self.config.voice_bearer.as_ref(),
                 );
+                self.supplementary_mobile_connected(a1, call_id).await;
                 if let Some(meta) = self.media_gw.inbound_session_for_call(call_id).cloned() {
                     if let Some(session_id) = self.media_gw.inbound_by_call.get(&call_id).cloned() {
                         if let Some(gateway) = self.config.media_gateway.clone() {
@@ -2659,6 +2829,51 @@ impl MscRuntime {
                     }
                 }
             }
+            cdma_ios::MessageType::FlashWithInformation => {
+                let flash = match cdma_ios::FlashWithInformationMessage::decode(&decoded.payload) {
+                    Ok(flash) => flash,
+                    Err(error) => {
+                        warn!("MSC: failed to decode A1 Flash with Information: {}", error);
+                        return;
+                    }
+                };
+                if let Err(error) = self.controller.apply_from_bsc(
+                    call_id,
+                    &cdma_ios::ProcedureMessage::FlashWithInformation(flash.clone()),
+                ) {
+                    warn!(
+                        "MSC: Flash with Information outside a call call_id={}: {}",
+                        call_id.0, error
+                    );
+                    return;
+                }
+                self.handle_flash(a1, call_id, flash).await;
+            }
+            cdma_ios::MessageType::FlashWithInformationAck => {
+                match cdma_ios::FlashWithInformationAckMessage::decode(&decoded.payload) {
+                    Ok(ack) => {
+                        if let Err(error) = self.controller.apply_from_bsc(
+                            call_id,
+                            &cdma_ios::ProcedureMessage::FlashWithInformationAck(ack.clone()),
+                        ) {
+                            debug!(
+                                "MSC: Flash with Information Ack state skipped call_id={}: {}",
+                                call_id.0, error
+                            );
+                        }
+                        if let Some(records) = self.handle_flash_ack(call_id, &ack) {
+                            self.message_waiting_flash_acknowledged(a1, call_id, &records)
+                                .await;
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            "MSC: failed to decode A1 Flash with Information Ack: {}",
+                            error
+                        );
+                    }
+                }
+            }
             cdma_ios::MessageType::ClearRequest => {
                 let clear_request = match cdma_ios::ClearRequestMessage::decode(&decoded.payload) {
                     Ok(clear_request) => clear_request,
@@ -2672,6 +2887,19 @@ impl MscRuntime {
                 {
                     return;
                 }
+                if self.forwarding.no_answer.contains_key(&call_id) {
+                    info!(
+                        "MSC: call_id={} released while alerting, forwarding",
+                        call_id.0
+                    );
+                    if self
+                        .forward_unanswered(a1, call_id, crate::forwarding::ForwardReason::NoAnswer)
+                        .await
+                    {
+                        return;
+                    }
+                }
+                self.supplementary_mobile_released(a1, call_id).await;
                 if self.circuits.m2m_calls.contains_key(&call_id) {
                     self.send_clear_command(a1, call_id).await;
                     return;
@@ -2722,6 +2950,7 @@ impl MscRuntime {
                         return;
                     }
                 };
+                self.supplementary_mobile_released(a1, call_id).await;
                 if self.circuits.m2m_calls.contains_key(&call_id) {
                     self.send_clear_command(a1, call_id).await;
                     return;
@@ -2770,9 +2999,50 @@ impl MscRuntime {
                 if requested_service_option == SERVICE_OPTION_BASIC_VOICE {
                     info!("MSC: default SO1 Origination; preserving legacy service option");
                 }
-                let called_number = cm_service_request
+                let dialed = cm_service_request
                     .as_ref()
                     .and_then(cm_service_request_called_number);
+                let dialed_otasp = self.otasp.as_ref().is_some_and(|otasp| {
+                    dialed
+                        .as_deref()
+                        .is_some_and(|dialed| otasp.is_otasp_origination(dialed))
+                });
+                let feature = dialed
+                    .as_deref()
+                    .filter(|_| !dialed_otasp && !is_non_voice_a1_service_option(service_option))
+                    .and_then(|dialed| {
+                        self.supplementary
+                            .origination_codes
+                            .match_origination(dialed)
+                    });
+                let mut feature_request = None;
+                let (mut per_call_presentation, mut called_number) = match feature {
+                    Some(crate::feature_codes::OriginationFeature::PrefixCall {
+                        presentation,
+                        digits,
+                    }) => (Some(presentation), Some(digits)),
+                    Some(crate::feature_codes::OriginationFeature::VoicemailRetrieve) => {
+                        match self.config.supplementary.voicemail.access_number() {
+                            Some(number) => (
+                                Some(crate::caller_identity::Presentation::Allowed),
+                                Some(number.to_string()),
+                            ),
+                            None => {
+                                feature_request = Some(None);
+                                (None, None)
+                            }
+                        }
+                    }
+                    Some(crate::feature_codes::OriginationFeature::Request(request)) => {
+                        feature_request = Some(Some(request));
+                        (None, None)
+                    }
+                    Some(crate::feature_codes::OriginationFeature::Unknown) => {
+                        feature_request = Some(None);
+                        (None, None)
+                    }
+                    None => (None, dialed.clone().filter(|digits| !digits.is_empty())),
+                };
                 let mut origination_verified = None;
                 let otasp_origination = self.otasp.as_ref().is_some_and(|otasp| {
                     called_number
@@ -2812,6 +3082,15 @@ impl MscRuntime {
                         _ => None,
                     };
                     let (esn, meid) = extract_hardware_identity(Some(request));
+                    if !otasp_origination
+                        && let Some(imsi) = imsi.as_deref()
+                        && self
+                            .redirect_roamer(a1, node, Some(call_id.0), imsi, esn)
+                            .await
+                    {
+                        self.reject_access_for_admission(a1, call_id).await;
+                        return;
+                    }
                     let identity = cdma_hlr::model::MobileIdentityKey::from_parts(
                         imsi.as_deref(),
                         esn,
@@ -3045,6 +3324,7 @@ impl MscRuntime {
                                     esn,
                                     meid,
                                     slot_cycle_index,
+                                    powered_down: false,
                                 },
                                 "origination",
                             )
@@ -3173,9 +3453,82 @@ impl MscRuntime {
                 if let Some(number) = calling_number.clone() {
                     self.mo_call.mo_calling_numbers.insert(call_id, number);
                 }
+                if feature_request.is_none()
+                    && !self.pending_otasp_originations.contains_key(&call_id)
+                    && let Some((_, subscriber_id)) = originator.as_ref()
+                {
+                    match self.origination_restriction(*subscriber_id).await {
+                        cdma_hlr::model::OriginationRestriction::Unrestricted => {}
+                        cdma_hlr::model::OriginationRestriction::Denied => {
+                            info!(
+                                "MSC: origination denied for {subscriber_id}, call_id={} gets reorder",
+                                call_id.0
+                            );
+                            self.emit_subscriber_feature(
+                                *subscriber_id,
+                                Some(call_id),
+                                crate::grpc::events_proto::v1::SupplementaryFeature::CallRestriction,
+                                crate::grpc::events_proto::v1::SupplementaryAction::Restricted,
+                                supplementary::SubscriberFeatureDetail {
+                                    other_party_number: called_number.take(),
+                                    ..Default::default()
+                                },
+                            );
+                            feature_request = Some(None);
+                        }
+                        cdma_hlr::model::OriginationRestriction::SingleNumber(number) => {
+                            info!(
+                                "MSC: {subscriber_id} may only call {number}, call_id={} routed there",
+                                call_id.0
+                            );
+                            called_number = Some(number);
+                        }
+                    }
+                }
+                if let Some(access_number) = self
+                    .config
+                    .supplementary
+                    .voicemail
+                    .access_number()
+                    .filter(|_| {
+                        self.config
+                            .supplementary
+                            .voicemail
+                            .dial_own_number_for_mailbox
+                    })
+                    && called_number.is_some()
+                    && called_number == calling_number
+                {
+                    info!(
+                        "MSC: MO call_id={} dialed the own number, routing to voicemail",
+                        call_id.0
+                    );
+                    called_number = Some(access_number.to_string());
+                    per_call_presentation = Some(crate::caller_identity::Presentation::Allowed);
+                }
+                if let Some(presentation) = per_call_presentation {
+                    info!(
+                        "MSC: MO call_id={} dialed a per-call presentation code: {presentation:?}",
+                        call_id.0
+                    );
+                    self.mo_call.mo_presentation.insert(call_id, presentation);
+                }
                 if let Some((_, subscriber_id)) = originator {
                     self.media_gw
                         .register_active_subscriber(subscriber_id, call_id);
+                }
+                if let Some(request) = feature_request {
+                    let accepted = match (request, originator.as_ref()) {
+                        (Some(request), Some((own_number, subscriber_id))) => {
+                            self.execute_feature_request(*subscriber_id, Some(own_number), &request)
+                                .await
+                        }
+                        _ => false,
+                    };
+                    self.forwarding.feature_treatments.insert(
+                        call_id,
+                        crate::forwarding::CallerTreatment::feature(accepted),
+                    );
                 }
 
                 let destination = if let Some(called_number) = called_number.as_deref() {
@@ -3192,7 +3545,8 @@ impl MscRuntime {
                 // SIP INVITE is deferred until AssignmentComplete so failure
                 // tones have a bearer; handle attaches there.
                 let media_gateway_handle: Option<crate::media_gateway::CallHandle> = None;
-                if !routes_to_subscriber && !is_otasp_call {
+                let is_feature_call = self.forwarding.feature_treatments.contains_key(&call_id);
+                if !routes_to_subscriber && !is_otasp_call && !is_feature_call {
                     if let (Some(_gateway), Some(called_number)) =
                         (self.config.media_gateway.as_ref(), called_number.as_deref())
                     {
@@ -3202,6 +3556,7 @@ impl MscRuntime {
                                 called_number: called_number.to_string(),
                                 calling_number: calling_number.clone(),
                                 service_option,
+                                diversion: None,
                             },
                         );
                         info!(
@@ -3400,6 +3755,18 @@ impl MscRuntime {
     }
 
     async fn handle_reverse_bearer_frame(&mut self, frame: VoiceBearerFrame) {
+        if self.conference_circuit_frame(&frame) {
+            return;
+        }
+        if self
+            .circuits
+            .circuits
+            .get(&frame.circuit_id)
+            .and_then(|session| session.peer_circuit_id)
+            .is_some_and(|peer| self.supplementary.injections.contains_key(&peer))
+        {
+            return;
+        }
         let Some((call_id, peer_circuit_id, media_gateway_handle, service_option)) = self
             .circuits
             .circuits
@@ -3689,19 +4056,7 @@ impl MscRuntime {
             .values()
             .any(|s| s.call_id == call_id && s.peer_circuit_id.is_some());
 
-        // Caller-ID for callee-side alerts comes from mt_call's per-call stash
-        // (populated at PagingResponse time from MO calling number / MT plan).
-        let build_caller_id_records = async |this: &mut Self| {
-            if let Some(digits) = this.mt_call.caller_numbers.get(&call_id).cloned() {
-                crate::mt_call::build_calling_party_ms_information_records(
-                    Some(digits.as_str()),
-                    &this.config.hlr_repo,
-                )
-                .await
-            } else {
-                None
-            }
-        };
+        let build_caller_id_records = async |this: &mut Self| this.alert_records_for(call_id).await;
 
         match completed_leg {
             Some(MscVoiceLeg::Secondary) => {
@@ -3728,6 +4083,7 @@ impl MscRuntime {
                         records,
                     )
                     .await;
+                    self.arm_no_answer(call_id).await;
                 }
                 Some(CallDirection::MobileOriginated) => {
                     // Caller-side ringback is driven from the callee-alerting
@@ -3807,16 +4163,21 @@ impl MscRuntime {
         let Some(gateway) = self.config.media_gateway.as_ref() else {
             return;
         };
+        let gateway = gateway.clone();
+        let caller_privacy = self.outbound_caller_privacy(call_id).await;
         info!(
-            "MSC: firing deferred SIP INVITE for MO call_id={} called={} so={}",
-            call_id.0, route.called_number, route.service_option
+            "MSC: firing deferred SIP INVITE for MO call_id={} called={} so={} private={}",
+            call_id.0, route.called_number, route.service_option, caller_privacy
         );
         match gateway
             .create_call(CreateCallRequest {
                 call_id: call_id.0,
                 calling_party: route.calling_number,
+                calling_name: self.outbound_caller_name(call_id).await,
                 called_party: Some(route.called_number),
                 service_option: route.service_option,
+                caller_privacy,
+                diversion: route.diversion,
             })
             .await
         {
@@ -3889,12 +4250,26 @@ impl MscRuntime {
         }
     }
 
+    #[cfg(test)]
     async fn handle_inbound_sip_invite(
         &mut self,
         a1: &dyn MscA1Endpoint,
         session_id: String,
         called_number: String,
         caller_number: String,
+        offered_codecs: Vec<String>,
+    ) {
+        let caller = inbound_caller_identity(caller_number, String::new(), false, None);
+        self.handle_inbound_sip_invite_from(a1, session_id, called_number, caller, offered_codecs)
+            .await;
+    }
+
+    async fn handle_inbound_sip_invite_from(
+        &mut self,
+        a1: &dyn MscA1Endpoint,
+        session_id: String,
+        called_number: String,
+        caller: crate::caller_identity::CallerIdentity,
         offered_codecs: Vec<String>,
     ) {
         let Some(gateway) = self.config.media_gateway.clone() else {
@@ -3933,67 +4308,21 @@ impl MscRuntime {
             }
         };
 
-        let subscriber_id = resolved.subscriber.subscriber_id;
-        if self.media_gw.is_subscriber_busy(subscriber_id) {
-            info!(
-                "MSC: inbound SIP call session={session_id} subscriber {subscriber_id} busy; rejecting 486"
-            );
-            let _ = gateway.inbound_reject(&session_id, 486).await;
-            return;
-        }
-
-        let caller_for_id = (!caller_number.is_empty()).then(|| caller_number.clone());
-        let call_id = match self.start_mt_call(a1, resolved, caller_for_id, None).await {
-            Ok(call_id) => call_id,
-            Err(error) => {
-                let sip_status = error.to_sip_status();
-                warn!(
-                    "MSC: inbound SIP call session={session_id} setup failed: {error:?}; rejecting {sip_status}"
-                );
-                let _ = gateway.inbound_reject(&session_id, sip_status).await;
-                return;
-            }
+        let leg = crate::forwarding::InboundLeg {
+            session_id,
+            codec: chosen_codec,
+            handle: None,
         };
-        info!(
-            "MSC: inbound SIP call session={session_id} routed to MT call_id={} subscriber={subscriber_id}",
-            call_id.0
-        );
-        let service_option = self.config.default_voice_service_option;
-        match gateway
-            .register_inbound_session(session_id.clone(), service_option)
-            .await
-        {
-            Ok(handle) => {
-                self.media_gw.media_gateway_calls.insert(handle, call_id);
-                if let Err(error) = self.controller.attach_media_gateway_handle(call_id, handle) {
-                    warn!(
-                        "MSC: failed to attach gateway handle to inbound call_id={}: {}",
-                        call_id.0, error
-                    );
-                }
-                if self.config.inbound_sip_msc_ringback {
-                    self.media.start_inbound_ringback(
-                        call_id,
-                        handle,
-                        gateway.clone(),
-                        service_option,
-                        Some(self.config.hlr_repo.clone()),
-                        Some(called_number),
-                    );
-                }
-            }
-            Err(error) => {
-                warn!(
-                    "MSC: failed to register inbound gateway handle for call_id={}: {}",
-                    call_id.0, error
-                );
-            }
-        }
-        self.media_gw
-            .register_inbound_session(session_id, call_id, chosen_codec);
+        self.terminate_inbound_sip(a1, leg, resolved, caller).await;
     }
 
     async fn handle_inbound_sip_cancel(&mut self, a1: &dyn MscA1Endpoint, session_id: String) {
+        if self.hairpin_inbound_cancel(&session_id).await {
+            return;
+        }
+        if self.supplementary_inbound_cancel(a1, &session_id).await {
+            return;
+        }
         let call_id = self
             .media_gw
             .inbound_by_call
@@ -4016,6 +4345,9 @@ impl MscRuntime {
     }
 
     fn stop_media_for_call(&mut self, call_id: CallId) {
+        self.message_waiting_after_call(call_id);
+        self.forget_forwarding(call_id);
+        self.supplementary.forget_call(call_id);
         self.pending_otapa_calls.remove(&call_id);
         self.pending_otasp_originations.remove(&call_id);
         self.call_keys.remove(&call_id);
@@ -4058,6 +4390,13 @@ impl MscRuntime {
                 return;
             }
         };
+        if decoded.message_type == cdma_ios::MessageType::AddsPageAck
+            && let Ok(msg) = cdma_ios::AddsPageAckMessage::decode(&decoded.payload)
+            && msg.tag.is_some_and(|tag| self.broadcast.has_tag(tag.0))
+        {
+            self.broadcast.handle_adds_page_ack(&msg);
+            return;
+        }
         // OTASP burst_type=4 routes to the OTASP coordinator regardless of SMS
         // configuration. Other burst types require the SMS coordinator.
         if let cdma_ios::MessageType::AddsTransfer = decoded.message_type {
@@ -4112,7 +4451,7 @@ impl MscRuntime {
         match decoded.message_type {
             cdma_ios::MessageType::AddsPageAck => {
                 match cdma_ios::AddsPageAckMessage::decode(&decoded.payload) {
-                    Ok(msg) => smsc.handle_adds_page_ack(&msg).await,
+                    Ok(msg) => smsc.handle_adds_page_ack(&msg, a1).await,
                     Err(e) => warn!("MSC: failed to decode ADDS Page Ack: {e}"),
                 }
             }
@@ -4129,7 +4468,7 @@ impl MscRuntime {
                             self.start_otasp_ssd_updates(a1).await;
                             return;
                         }
-                        smsc.handle_adds_deliver_ack(&msg).await;
+                        smsc.handle_adds_deliver_ack(&msg, a1).await;
                     }
                     Err(e) => warn!("MSC: failed to decode ADDS Deliver Ack: {e}"),
                 }
@@ -4171,7 +4510,7 @@ impl MscRuntime {
                             }
                             Err(error) => warn!("MSC: failed to encode ADDS Transfer Ack: {error}"),
                         }
-                        smsc.handle_adds_transfer(&msg, node).await;
+                        smsc.handle_adds_transfer(&msg, node, a1).await;
                     }
                     Err(e) => warn!("MSC: failed to decode ADDS Transfer: {e}"),
                 }
@@ -4206,6 +4545,8 @@ impl MscRuntime {
                             &mobile_identity,
                             mobile_identity_esn.as_ref(),
                             mobile_identity_meid.as_ref(),
+                            node,
+                            a1,
                         )
                         .await;
                     }
@@ -4218,6 +4559,21 @@ impl MscRuntime {
                     other
                 );
             }
+        }
+        self.finish_completed_sms_calls(a1);
+    }
+
+    fn finish_completed_sms_calls(&mut self, a1: &dyn MscA1Endpoint) {
+        let calls = self
+            .smsc
+            .as_mut()
+            .map(|smsc| smsc.take_completed_sms_calls())
+            .unwrap_or_default();
+        for call in calls {
+            self.mt_page_retry.cancel(call);
+            self.controller.remove_call(call);
+            self.stop_media_for_call(call);
+            a1.release_call(call);
         }
     }
 
@@ -4263,6 +4619,13 @@ impl MscRuntime {
             _ => None,
         };
         let meid = lur.mobile_identity_meid.as_ref().and_then(meid_hex);
+        if let Some(imsi) = imsi
+            && self
+                .redirect_roamer(a1, node, transport_call_id, imsi, esn)
+                .await
+        {
+            return;
+        }
         // A rejected registration provides a provisioning route, not a service binding.
         if let Some(imsi) = imsi {
             self.otapa_routes.insert(
@@ -4412,6 +4775,7 @@ impl MscRuntime {
                     esn,
                     meid: meid.clone(),
                     slot_cycle_index: lur.slot_cycle_index.map(|value| u32::from(value.0)),
+                    powered_down: lur.registration_type == Some(REGISTRATION_TYPE_POWER_DOWN),
                 },
                 "registration",
             )
@@ -4532,6 +4896,7 @@ fn adds_transfer_contact(
         esn,
         meid,
         slot_cycle_index: None,
+        powered_down: false,
     })
 }
 
@@ -4541,6 +4906,7 @@ struct MobileContact {
     esn: Option<u32>,
     meid: Option<String>,
     slot_cycle_index: Option<u32>,
+    powered_down: bool,
 }
 
 struct RecordedContact {
@@ -4650,10 +5016,13 @@ pub(crate) fn select_pageable_imsi<'a>(
 #[cfg(test)]
 mod tests {
     mod access;
+    mod forwarding;
     mod m2m;
+    mod message_waiting;
     mod network_otasp;
     mod privacy;
     mod sms_routes;
+    mod supplementary;
 
     use super::*;
     use crate::circuit::{MscLegKey, MscVoiceLeg};
@@ -4760,6 +5129,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = CallId(42);
         runtime.controller.create_call_with_id(
@@ -4822,6 +5195,8 @@ mod tests {
         mob_p_rev: u32,
         refreshed_binding: std::sync::Mutex<Option<RegistrationBinding>>,
         registration_state: cdma_hlr::model::RegistrationState,
+        profile: std::sync::Mutex<cdma_hlr::model::ServiceProfile>,
+        last_heard_ago: chrono::Duration,
     }
 
     impl M2mHlrRepo {
@@ -4840,6 +5215,8 @@ mod tests {
                 mob_p_rev,
                 refreshed_binding: std::sync::Mutex::new(None),
                 registration_state: cdma_hlr::model::RegistrationState::Registered,
+                profile: Default::default(),
+                last_heard_ago: chrono::Duration::zero(),
             }
         }
     }
@@ -4848,14 +5225,24 @@ mod tests {
     async fn subscriber_uplink_creates_registration_binding() {
         let repo = M2mHlrRepo::new();
 
+        let contact = |powered_down| MobileContact {
+            identity_key: cdma_hlr::model::MobileIdentityKey::from_parts(
+                Some("310005551239999"),
+                Some(0x80ab_cdef),
+                None,
+            )
+            .unwrap(),
+            imsi: Some("310005551239999".to_string()),
+            esn: Some(0x80ab_cdef),
+            meid: Some("53a18cc200000a".to_string()),
+            slot_cycle_index: Some(2),
+            powered_down,
+        };
         MscRuntime::refresh_registration_binding(
             &repo,
             &BaseStationId("femto-fcs-1".to_string()),
             repo.subscriber_id,
-            Some("310005551239999".to_string()),
-            Some(0x80ab_cdef),
-            Some("53a18cc200000a".to_string()),
-            Some(2),
+            &contact(false),
         )
         .await;
 
@@ -4870,6 +5257,16 @@ mod tests {
         assert_eq!(binding.esn, Some(0x80ab_cdef));
         assert_eq!(binding.meid.as_deref(), Some("53a18cc200000a"));
         assert_eq!(binding.slot_cycle_index, Some(2));
+
+        MscRuntime::refresh_registration_binding(
+            &repo,
+            &BaseStationId("femto-fcs-1".to_string()),
+            repo.subscriber_id,
+            &contact(true),
+        )
+        .await;
+        let binding = repo.refreshed_binding.lock().unwrap().clone().unwrap();
+        assert_eq!(binding.state, cdma_hlr::model::RegistrationState::Stale);
     }
 
     #[tokio::test]
@@ -4899,6 +5296,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let transport_call_id = 73;
         let request = LocationUpdatingRequestMessage {
@@ -4988,6 +5389,10 @@ mod tests {
                 ..Default::default()
             },
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         })
     }
 
@@ -5133,7 +5538,7 @@ mod tests {
             mobile_identity_imsi: MobileIdentity::Imsi(AUTH_TEST_IMSI.to_string()),
             adds_user_part: cdma_ios::AddsUserPart {
                 burst_type: cdma_common::consts::BURST_TYPE_SMS,
-                data: cdma_common::sms::encode_mo_sms_submit(destination, "hi", 1),
+                data: cdma_common::sms::encode_mo_sms_submit(destination, "hi", 1).unwrap(),
             },
             mobile_identity_esn: Some(MobileIdentity::Esn(AUTH_TEST_ESN)),
             mobile_identity_meid: None,
@@ -6304,6 +6709,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl cdma_hlr::repository::HlrRepository for M2mHlrRepo {
+        async fn get_service_profile(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<cdma_hlr::model::ServiceProfile, String> {
+            Ok(self.profile.lock().unwrap().clone())
+        }
+        async fn set_service_profile(
+            &self,
+            _: uuid::Uuid,
+            profile: &cdma_hlr::model::ServiceProfile,
+        ) -> Result<(), String> {
+            *self.profile.lock().unwrap() = profile.clone();
+            Ok(())
+        }
         async fn upsert_subscriber(
             &self,
             _: &str,
@@ -6355,8 +6774,8 @@ mod tests {
                     pgslot: Some(0),
                     slot_cycle_index: Some(2),
                     last_msg_seq: None,
-                    last_registered_at: chrono::Utc::now(),
-                    last_seen_at: chrono::Utc::now(),
+                    last_registered_at: chrono::Utc::now() - self.last_heard_ago,
+                    last_seen_at: chrono::Utc::now() - self.last_heard_ago,
                     updated_at: chrono::Utc::now(),
                 };
                 Ok(Some(cdma_hlr::model::ResolvedSubscriber {
@@ -6869,6 +7288,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         })
     }
 
@@ -7081,6 +7504,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = runtime.controller.create_call(
             CallDirection::MobileTerminated,
@@ -7158,6 +7585,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = 99;
         let call_id_typed = runtime.controller.create_call_with_id(
@@ -7327,6 +7758,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id_typed = runtime.controller.create_call_with_id(
             CallId(call_id),
@@ -7517,6 +7952,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id_typed = runtime.controller.create_call_with_id(
             CallId(call_id),
@@ -7754,6 +8193,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         })
     }
 
@@ -8061,6 +8504,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let cli3 = cm_service_request_cli3(Some(vec![0x81, 0x00, 0x00, 0x00, 0x00, 0x00]));
         let call_id = 123;
@@ -8140,6 +8587,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
 
         let cli3 = cm_service_request_cli3(Some(vec![0x81, 0x00, 0x00, 0x00, 0x00, 0x00]));
@@ -8224,6 +8675,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = runtime
             .controller
@@ -8319,6 +8774,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = runtime.controller.create_call_with_id(
             CallId(91),
@@ -8493,6 +8952,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
         let call_id = CallId(42);
 
@@ -8545,6 +9008,10 @@ mod tests {
             otasp: None,
             authentication: Default::default(),
             access: Default::default(),
+            broadcast: Default::default(),
+            supplementary: Default::default(),
+            redirect_roamers: Default::default(),
+            vlr: Default::default(),
         });
 
         runtime

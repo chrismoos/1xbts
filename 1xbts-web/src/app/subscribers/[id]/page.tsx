@@ -13,6 +13,7 @@ import { RecentMessagesCard } from "@/components/recent-messages-card";
 import { RecentOtaspCard } from "@/components/recent-otasp-card";
 import { OtaspOverridesCard } from "@/components/otasp-overrides-card";
 import { AuthenticationCard } from "@/components/authentication-card";
+import { CallingFeaturesCard } from "@/components/calling-features-card";
 import { SubscriberAccessCard } from "@/components/subscriber-access-card";
 import { ImsiGenerateButton } from "@/components/imsi-generate-button";
 import { validateRingtoneFile } from "@/lib/validation";
@@ -797,6 +798,8 @@ export default function SubscriberDetailPage({
       <RecentOtaspCard subscriberId={subscriber.subscriberId} />
 
       <AuthenticationCard subscriberId={subscriber.subscriberId} />
+
+      <CallingFeaturesCard subscriberId={subscriber.subscriberId} />
 
       <OtaspOverridesCard
         subscriberId={subscriber.subscriberId}

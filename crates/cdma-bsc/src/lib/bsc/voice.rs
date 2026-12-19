@@ -6,11 +6,18 @@ use cdma_abis::control::typed::CallConnectionReference;
 use cdma_common::channel::TrafficRate;
 use cdma_common::error::Error;
 use cdma_common::lac::{
+    InfoRecordList,
     message_types::MessageId,
     paging_messages::{
-        AlertWithInformationMessage, CallingPartyNumberRecord, MsAddress, SignalInfoRecord,
+        AlertWithInformationMessage, InfoRecordType, InformationRecord, MsAddress,
+        SignalInfoRecord, signal_type,
     },
 };
+
+/// C.S0005-E Table 3.7.5.5-2, IS-54B alerting: normal alerting.
+const STANDARD_ALERT_SIGNAL: u8 = 0b000001;
+/// C.S0005-E Table 3.7.5.5-3, tone signals: tones off.
+const TONES_OFF_SIGNAL: u8 = 0b111111;
 use cdma_common::overhead::OverheadParameters;
 use log::{info, warn};
 use uuid::Uuid;
@@ -58,35 +65,11 @@ pub(crate) struct VoiceCallSession {
     pub(crate) service_option: u16,
     pub(crate) caller: Option<VoiceCallParty>,
     pub(crate) callee: Option<VoiceCallParty>,
-    /// AWIM Calling Party Number information record (C.S0005-E 3.7.5.3)
-    /// supplied by the MSC inside the A1 MS Information Records IE. Emitted
-    /// verbatim in the AWIM SDU on F-TCH alerting.
-    pub(crate) calling_party_record: Option<CallingPartyNumberRecord>,
+    /// MS Information Records of the Assignment Request, sent in the alert
+    /// when the Alert With Information has none (A.S0014-D 4.2.55).
+    pub(crate) alert_records: Option<InfoRecordList>,
     /// Dialed external number for MSC-controlled mobile-originated calls.
     pub(crate) called_number: Option<String>,
-}
-
-/// Strip non-digits and truncate to E.164's 15-digit maximum.
-/// Logs when characters were dropped so stale stored data surfaces.
-pub(crate) fn sanitize_e164_digits(input: &str) -> String {
-    const MAX: usize = 15;
-    let mut out: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
-    if out.len() > MAX {
-        out.truncate(MAX);
-    }
-    if out.len() != input.len() {
-        warn!(
-            "BSC: AWIM caller digits sanitized: {:?} -> {:?}",
-            input, out
-        );
-    }
-    out
-}
-
-/// Defensive sanitization at the AWIM emit boundary regardless of source.
-pub(crate) fn sanitize_record(mut record: CallingPartyNumberRecord) -> CallingPartyNumberRecord {
-    record.digits = sanitize_e164_digits(&record.digits);
-    record
 }
 
 /// MT call_id stashed when an SR-to-add-voice is refused; the BSC emits
@@ -344,26 +327,21 @@ impl Bsc {
     // Voice call signaling
     // -----------------------------------------------------------------------
 
-    /// Send AWIM on F-TCH (C.S0005-E 3.7.3.3.2.3) without a Signal IE. Use
-    /// `send_alert_with_info_signal` to embed a tone.
-    pub(crate) fn send_alert_with_info(
+    /// Sends an AWIM on F-TCH with its records unchanged (C.S0005-E 3.7.3.3.2.3).
+    pub(crate) fn send_awim(
         &mut self,
         cell: AccessCellId,
         walsh_code: u8,
         ack_seq: u8,
-        calling_party: Option<CallingPartyNumberRecord>,
+        awim: AlertWithInformationMessage,
     ) -> Result<(), Error> {
-        let awim = AlertWithInformationMessage {
-            signal_info: None,
-            calling_party: calling_party.map(sanitize_record),
-        };
-        let sdu = awim.to_ftch_sdu();
-
+        let sdu = awim.to_ftch_sdu()?;
         info!(
-            "BSC: sending Alert With Information on F-TCH walsh={} ack_seq={}",
-            walsh_code, ack_seq
+            "BSC: sending Alert With Information on F-TCH walsh={} ack_seq={} records={}",
+            walsh_code,
+            ack_seq,
+            awim.records.0.len()
         );
-
         self.send_traffic_signaling(
             cell,
             walsh_code,
@@ -378,6 +356,21 @@ impl Bsc {
             Some(awim),
         )
         .map(drop)
+    }
+
+    /// The caller-leg AWIM of a mobile originated call, with the MSC's records
+    /// when it sent any.
+    pub(crate) fn send_alert_with_info(
+        &mut self,
+        cell: AccessCellId,
+        walsh_code: u8,
+        ack_seq: u8,
+        records: Option<InfoRecordList>,
+    ) -> Result<(), Error> {
+        let awim = AlertWithInformationMessage {
+            records: records.unwrap_or_default(),
+        };
+        self.send_awim(cell, walsh_code, ack_seq, awim)
     }
 
     /// AWIM carrying a caller-supplied Signal Info Record (A.S0014-D §2.1.6
@@ -389,74 +382,32 @@ impl Bsc {
         ack_seq: u8,
         signal_info: SignalInfoRecord,
     ) -> Result<(), Error> {
-        let signal_value = signal_info.signal;
-        let awim = AlertWithInformationMessage {
-            signal_info: Some(signal_info),
-            calling_party: None,
-        };
-        let sdu = awim.to_ftch_sdu();
-
-        info!(
-            "BSC: sending AWIM Progress signal=0x{:02x} on F-TCH walsh={} ack_seq={}",
-            signal_value, walsh_code, ack_seq
-        );
-
-        self.send_traffic_signaling(
+        self.send_awim(
             cell,
             walsh_code,
-            sdu,
-            MessageId::AlertWithInformation,
             ack_seq,
-            true,
-            None,
-            None,
-            None,
-            None,
-            Some(awim),
+            AlertWithInformationMessage::with_signal(signal_info, None),
         )
-        .map(drop)
     }
 
-    /// Send AWIM "tones off" on the forward traffic channel.
-    ///
-    /// Per C.S0005-E Annex B call flow: after the answer delay, the BS sends
-    /// an AWIM with SIGNAL_TYPE='00' (Tone), SIGNAL='111111' (Tones off) to
-    /// stop ringback and transition the MS to conversation.
+    /// AWIM tones off (C.S0005-E Annex B), which stops ringback and moves the
+    /// mobile to conversation.
     pub(crate) fn send_tones_off(
         &mut self,
         cell: AccessCellId,
         walsh_code: u8,
         ack_seq: u8,
     ) -> Result<(), Error> {
-        let awim = AlertWithInformationMessage {
-            signal_info: Some(SignalInfoRecord {
-                signal_type: 0x00, // Tone signal ('00')
-                alert_pitch: 0x00, // ignored
-                signal: 0x3F,      // Tones off ('111111')
-            }),
-            calling_party: None,
-        };
-        let sdu = awim.to_ftch_sdu();
-
-        info!(
-            "BSC: sending AWIM tones-off on F-TCH walsh={} ack_seq={}",
-            walsh_code, ack_seq
-        );
-
-        self.send_traffic_signaling(
+        self.send_alert_with_info_signal(
             cell,
             walsh_code,
-            sdu,
-            MessageId::AlertWithInformation,
             ack_seq,
-            true,
-            None,
-            None,
-            None,
-            None,
-            Some(awim),
+            SignalInfoRecord {
+                signal_type: signal_type::TONE,
+                alert_pitch: 0,
+                signal: TONES_OFF_SIGNAL,
+            },
         )
-        .map(drop)
     }
 
     /// Poll voice call timers and advance voice call state machines.
@@ -466,6 +417,8 @@ impl Bsc {
     /// - Release timeout
     /// - Guard release for any non-MSC-bridged voice leg
     pub(crate) async fn poll_voice_calls(&mut self) {
+        self.retransmit_forward_flashes(Instant::now());
+        self.flush_forward_dtmf(Instant::now());
         let timeouts = self.voice_timeouts();
         let service_connect_timeout = Duration::from_millis(timeouts.service_connect_timeout_ms);
         let release_timeout = Duration::from_millis(timeouts.release_timeout_ms);
@@ -544,6 +497,15 @@ impl Bsc {
             earliest = Some(earliest.map_or(deadline, |e: Instant| e.min(deadline)));
         }
 
+        for deadline in [
+            self.next_forward_flash_deadline(),
+            self.next_forward_dtmf_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            earliest = Some(earliest.map_or(deadline, |e: Instant| e.min(deadline)));
+        }
         earliest.map(|e| tokio::time::Instant::from_std(e))
     }
 
@@ -574,19 +536,6 @@ impl Bsc {
         info!(
             "BSC: external MO call session={} to={} is MSC-owned after Service Connect",
             session_id, called_number
-        );
-    }
-
-    /// Records a forward telephone-event report from the MSC. The audible
-    /// rendition lives at the SIP edge; the BSC only sees these for
-    /// MSC-originated DTMF such as supplementary-service tones.
-    pub(crate) fn handle_forward_bearer_dtmf(&mut self, event: cdma_ios::DtmfBearerEvent) {
-        log::info!(
-            "BSC: forward DTMF on A2p circuit_id={} event={} duration={} end={}",
-            event.circuit_id,
-            event.event,
-            event.duration_samples,
-            event.end,
         );
     }
 
@@ -812,36 +761,36 @@ impl Bsc {
             && self.is_voice_session_msc_media_controlled(tc.voice_session_id)
     }
 
+    /// Alerts a mobile with the MSC's records. A standard alert Signal record
+    /// is put first when the records have no Signal record, so the mobile rings.
     pub(crate) fn send_standard_alert(
         &mut self,
         cell: AccessCellId,
         walsh_code: u8,
         ack_seq: u8,
-        calling_party: Option<CallingPartyNumberRecord>,
+        records: Option<InfoRecordList>,
     ) -> Result<(), Error> {
-        let awim = AlertWithInformationMessage {
-            signal_info: Some(SignalInfoRecord {
-                signal_type: 0x02,
-                alert_pitch: 0x00,
-                signal: 0x01,
-            }),
-            calling_party: calling_party.map(sanitize_record),
-        };
-        let sdu = awim.to_ftch_sdu();
-        self.send_traffic_signaling(
+        let mut records = records.unwrap_or_default();
+        let has_signal = records
+            .0
+            .iter()
+            .any(|record| record.record_type == InfoRecordType::Signal as u8);
+        if !has_signal {
+            records.0.insert(
+                0,
+                InformationRecord::signal(SignalInfoRecord {
+                    signal_type: signal_type::IS54B_ALERTING,
+                    alert_pitch: 0,
+                    signal: STANDARD_ALERT_SIGNAL,
+                }),
+            );
+        }
+        self.send_awim(
             cell,
             walsh_code,
-            sdu,
-            MessageId::AlertWithInformation,
             ack_seq,
-            true,
-            None,
-            None,
-            None,
-            None,
-            Some(awim),
+            AlertWithInformationMessage { records },
         )
-        .map(drop)
     }
 
     pub(crate) fn queue_voice_page_for_mobile(
@@ -871,20 +820,25 @@ impl Bsc {
         }
         // Page-from-unregistered IMSI falls back to SCI=0 (non-slotted: MS
         // listens every slot) so we don't need a registered PGSLOT.
-        let (page_address, pgslot, slot_cycle_index) = self
+        let page_address_slot = self
             .mobiles
             .get(fwd_address)
             .and_then(|ms| {
                 ms.page_address()
                     .map(|p| (p, ms.pgslot, ms.slot_cycle_index))
             })
-            .unwrap_or_else(|| {
-                (
-                    cdma_common::lac::paging_messages::MsPageAddress::from(fwd_address),
-                    None,
-                    0,
-                )
+            .or_else(|| {
+                cdma_common::lac::paging_messages::MsPageAddress::try_from(fwd_address)
+                    .ok()
+                    .map(|page_address| (page_address, None, 0))
             });
+        let Some((page_address, pgslot, slot_cycle_index)) = page_address_slot else {
+            warn!(
+                "BSC: cannot page {} for a voice call, it is not a mobile station address",
+                format_ms_address(fwd_address)
+            );
+            return;
+        };
         let fwd_address = fwd_address.clone();
         self.mobiles.set_state(&fwd_address, MsState::Paged);
         let timeout = Duration::from_millis(DEFAULT_PAGE_TIMEOUT_MS);
@@ -983,7 +937,7 @@ impl Bsc {
             service_option,
             caller: None,
             callee,
-            calling_party_record: None,
+            alert_records: None,
             called_number: None,
         });
         if let Some((packet_traffic, service_negotiated, already_releasing)) = traffic_context {
@@ -1123,7 +1077,7 @@ impl Bsc {
             service_option,
             caller,
             callee: None,
-            calling_party_record: None,
+            alert_records: None,
             called_number: (!called_number.is_empty()).then_some(called_number),
         });
         session_id
@@ -1194,7 +1148,7 @@ async fn emit_bdtmfm_digit(
 
 #[cfg(test)]
 mod tests {
-    use super::{sanitize_e164_digits, traffic_rate_from_bps};
+    use super::traffic_rate_from_bps;
     use cdma_common::channel::TrafficRate;
 
     #[test]
@@ -1223,34 +1177,5 @@ mod tests {
         assert_eq!(traffic_rate_from_bps(0), None);
         assert_eq!(traffic_rate_from_bps(6_000), None);
         assert_eq!(traffic_rate_from_bps(38_400), None);
-    }
-
-    #[test]
-    fn sanitize_strips_non_digits() {
-        assert_eq!(sanitize_e164_digits("555-123-4567"), "5551234567");
-        assert_eq!(
-            sanitize_e164_digits("(555) 123 4567 ext.99"),
-            "555123456799"
-        );
-        assert_eq!(sanitize_e164_digits("+1 555 123 4567"), "15551234567");
-    }
-
-    #[test]
-    fn sanitize_truncates_to_15_digits() {
-        assert_eq!(
-            sanitize_e164_digits("1234567890123456789"),
-            "123456789012345"
-        );
-    }
-
-    #[test]
-    fn sanitize_returns_empty_for_no_digits() {
-        assert_eq!(sanitize_e164_digits("abc-def"), "");
-        assert_eq!(sanitize_e164_digits(""), "");
-    }
-
-    #[test]
-    fn sanitize_passes_clean_digits_unchanged() {
-        assert_eq!(sanitize_e164_digits("5551234567"), "5551234567");
     }
 }

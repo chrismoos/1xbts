@@ -45,7 +45,11 @@ async fn ms_naturally_acquires_sync_via_production_finger() {
             | ForwardEvent::TrafficUnsupported(_)
             | ForwardEvent::TrafficPowerControl { .. }
             | ForwardEvent::TrafficVoice { .. }
-            | ForwardEvent::TrafficErasure => {}
+            | ForwardEvent::TrafficErasure
+            | ForwardEvent::QuickPaging(_)
+            | ForwardEvent::GlobalRedirection(_)
+            | ForwardEvent::GeneralNeighborList(_)
+            | ForwardEvent::ExtendedCdmaChannelList(_) => {}
             ForwardEvent::PilotLock
             | ForwardEvent::PilotLost
             | ForwardEvent::PilotMeasurement(_) => {}
@@ -101,7 +105,11 @@ async fn ms_naturally_acquires_sync_from_booted_node() {
             | ForwardEvent::TrafficUnsupported(_)
             | ForwardEvent::TrafficPowerControl { .. }
             | ForwardEvent::TrafficVoice { .. }
-            | ForwardEvent::TrafficErasure => {}
+            | ForwardEvent::TrafficErasure
+            | ForwardEvent::QuickPaging(_)
+            | ForwardEvent::GlobalRedirection(_)
+            | ForwardEvent::GeneralNeighborList(_)
+            | ForwardEvent::ExtendedCdmaChannelList(_) => {}
             ForwardEvent::PilotLock
             | ForwardEvent::PilotLost
             | ForwardEvent::PilotMeasurement(_) => {}

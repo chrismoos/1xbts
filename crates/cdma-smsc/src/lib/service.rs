@@ -1,3 +1,5 @@
+mod controls;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -106,15 +108,24 @@ pub async fn spawn_configured_smsc_service(
     config: crate::SmscNodeConfig,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
     let addr = config.grpc_listen_addr;
-    let repo: Arc<dyn SmscRepository> =
-        Arc::new(PostgresSmscRepository::connect_from_config(&config).await?);
+    let mut repository = PostgresSmscRepository::connect_from_config(&config).await?;
+    if let Some(endpoint) = &config.events_endpoint {
+        repository = repository.with_events(
+            cdma_events::EventPublisher::spawn(cdma_events::EventPublisherConfig::new(
+                endpoint, "smsc",
+            ))
+            .map_err(|error| error.to_string())?,
+        );
+    }
+    let repo: Arc<dyn SmscRepository> = Arc::new(repository);
     let hlr = cdma_hlr::repository::GrpcHlrRepository::connect_lazy(&config.hlr_endpoint)
         .map_err(|e| format!("invalid HLR endpoint {:?}: {e}", config.hlr_endpoint))?;
     let mut dispatcher = Dispatcher::new(
         repo.clone(),
         crate::routing::Router::new(Arc::new(hlr)),
         DeliveryHub::new(),
-    );
+    )
+    .with_settings(config.text_options.clone());
     if let Some(settings) = &config.smpp {
         log::info!(
             "SMSC interconnect as {} to {:?}",
@@ -123,7 +134,10 @@ pub async fn spawn_configured_smsc_service(
         );
         dispatcher = dispatcher.with_interconnect(Arc::new(InterconnectLink::start(
             settings.clone(),
-            Arc::new(crate::ingress::RepositoryMtSink::new(repo.clone())),
+            Arc::new(
+                crate::ingress::RepositoryMtSink::new(repo.clone())
+                    .with_settings(config.text_options.clone()),
+            ),
         )));
     }
     let dispatcher = Arc::new(dispatcher);
@@ -164,6 +178,14 @@ fn submission_to_proto(s: &SmsSubmission) -> crate::proto::SmsSubmission {
         raw_user_data: s.raw_user_data.clone(),
         from_interconnect: s.from_interconnect,
         message_idempotency_key: s.message_idempotency_key.clone(),
+        options: Some(crate::options::options_to_proto(&s.metadata)),
+        mt_encoding: s.metadata.mt_encoding.map(u32::from),
+        mt_segments_total: s.metadata.mt_segments_total,
+        mt_segments_done: s.metadata.mt_segments_done,
+        mt_message_type: u32::from(s.metadata.mt_message_type),
+        mo_encoding: s.metadata.mo_encoding.map(u32::from),
+        ack_of_sms_id: s.metadata.ack_of_sms_id.map(|id| id.to_string()),
+        degraded: s.metadata.degraded,
     }
 }
 
@@ -199,16 +221,50 @@ fn cdma_smsc_lib_options<'a>(
         raw_user_data,
         from_interconnect: false,
         message_idempotency_key,
+        metadata: None,
     }
 }
 
 #[tonic::async_trait]
 impl SmscService for SmscServiceImpl {
+    async fn preview_mt_encoding(
+        &self,
+        request: Request<crate::proto::PreviewMtEncodingRequest>,
+    ) -> Result<Response<crate::proto::PreviewMtEncodingResponse>, Status> {
+        self.preview(request).await
+    }
+    async fn program_sms_categories(
+        &self,
+        request: Request<crate::proto::ProgramSmsCategoriesRequest>,
+    ) -> Result<Response<crate::proto::SubmitMtResponse>, Status> {
+        self.program_categories(request).await
+    }
+
     async fn create_sms_submission(
         &self,
         request: Request<CreateSmsSubmissionRequest>,
     ) -> Result<Response<CreateSmsSubmissionResponse>, Status> {
         let req = request.into_inner();
+        let mut metadata = crate::options::metadata_from_options(req.options.as_ref())
+            .map_err(|error| SMSC.invalid_field("options", error.to_string()))?;
+        metadata.mt_message_type = if req.mt_message_type == 0 {
+            1
+        } else {
+            u8::try_from(req.mt_message_type)
+                .map_err(|_| SMSC.invalid_field("mt_message_type", "Invalid SMS message type"))?
+        };
+        metadata.mo_encoding = req
+            .mo_encoding
+            .map(|value| {
+                u8::try_from(value)
+                    .map_err(|_| SMSC.invalid_field("mo_encoding", "Invalid SMS encoding"))
+            })
+            .transpose()?;
+        metadata.ack_of_sms_id = req
+            .ack_of_sms_id
+            .as_deref()
+            .map(|id| parse_uuid(id, "ack_of_sms_id"))
+            .transpose()?;
         if req.message_idempotency_key.as_deref() == Some("") {
             return Err(SMSC.invalid_field("message_idempotency_key", "The key must not be empty"));
         }
@@ -239,12 +295,13 @@ impl SmscService for SmscServiceImpl {
             .teleservice_id
             .map(|v| u16::try_from(v).map_err(|_| teleservice_out_of_range()))
             .transpose()?;
-        let options = cdma_smsc_lib_options(
+        let mut options = cdma_smsc_lib_options(
             teleservice_id,
             req.raw_user_data.as_deref(),
             req.message_idempotency_key.as_deref(),
         );
 
+        options.metadata = Some(&metadata);
         let submission = self
             .repo
             .create_submission(
@@ -271,6 +328,15 @@ impl SmscService for SmscServiceImpl {
         request: Request<crate::proto::CreateOrGetRecentMoSubmissionRequest>,
     ) -> Result<Response<crate::proto::CreateOrGetRecentMoSubmissionResponse>, Status> {
         let req = request.into_inner();
+        let mut metadata = crate::options::metadata_from_options(req.options.as_ref())
+            .map_err(|error| SMSC.invalid_field("options", error.to_string()))?;
+        metadata.mo_encoding = req
+            .mo_encoding
+            .map(|value| {
+                u8::try_from(value)
+                    .map_err(|_| SMSC.invalid_field("mo_encoding", "Invalid SMS encoding"))
+            })
+            .transpose()?;
         let orig_sub_id = match req.originating_subscriber_id {
             Some(ref id) => Some(parse_uuid(id, "originating_subscriber_id")?),
             None => None,
@@ -302,6 +368,15 @@ impl SmscService for SmscServiceImpl {
                 orig_sub_id,
                 dest_sub_id,
                 &fingerprint,
+                crate::repository::CreateSubmissionOptions {
+                    metadata: Some(&metadata),
+                    teleservice_id: req
+                        .teleservice_id
+                        .map(|value| u16::try_from(value).map_err(|_| teleservice_out_of_range()))
+                        .transpose()?,
+                    raw_user_data: req.raw_user_data.as_deref(),
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| {
@@ -477,7 +552,39 @@ impl SmscService for SmscServiceImpl {
         &self,
         request: Request<SubmitMoRequest>,
     ) -> Result<Response<SubmitMoResponse>, Status> {
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        let mut metadata = crate::options::metadata_from_options(req.options.as_ref())
+            .map_err(|error| SMSC.invalid_field("options", error.to_string()))?;
+        metadata.mo_encoding = req
+            .encoding
+            .map(|value| {
+                u8::try_from(value)
+                    .map_err(|_| SMSC.invalid_field("encoding", "Invalid SMS encoding"))
+            })
+            .transpose()?;
+        metadata.mt_message_type = match req.bearer_message_type {
+            0 | 2 => 1,
+            5 => 5,
+            6 => 6,
+            _ => {
+                return Err(SMSC.invalid_field(
+                    "bearer_message_type",
+                    "This SMS message type is not supported",
+                ));
+            }
+        };
+        metadata.options.header_ind = req.header_ind;
+        let settings = self
+            .dispatcher
+            .as_ref()
+            .map(|dispatcher| dispatcher.settings().clone())
+            .unwrap_or_default();
+        if !req.raw_bearer_data.is_empty() {
+            let bearer = cdma_common::sms::BearerData::decode(&req.raw_bearer_data)
+                .map_err(|error| SMSC.invalid_field("bearer_data", error.to_string()))?;
+            metadata = crate::options::metadata_from_bearer(&bearer, &settings, chrono::Utc::now())
+                .map_err(|error| SMSC.invalid_field("options", error.to_string()))?;
+        }
         let originating_subscriber_id = req
             .originating_subscriber_id
             .as_deref()
@@ -497,6 +604,125 @@ impl SmscService for SmscServiceImpl {
                 SMSC.invalid_field("message_id", "The message ID must be 65535 or less")
             })?,
         };
+        if req
+            .teleservice_id
+            .is_some_and(|value| value != u32::from(fingerprint.teleservice_id))
+        {
+            return Err(SMSC.invalid_field(
+                "teleservice_id",
+                "The teleservice does not match the message fingerprint",
+            ));
+        }
+        if !req.raw_bearer_data.is_empty() {
+            let bearer = cdma_common::sms::BearerData::decode(&req.raw_bearer_data)
+                .map_err(|error| SMSC.invalid_field("bearer_data", error.to_string()))?;
+            if bearer.message_id != fingerprint.message_id
+                || bearer
+                    .message_type
+                    .is_some_and(|kind| kind as u8 != fingerprint.message_type)
+            {
+                return Err(SMSC.invalid_field(
+                    "fingerprint",
+                    "The fingerprint does not match the bearer message",
+                ));
+            }
+        }
+        metadata
+            .options
+            .origin_message_id
+            .get_or_insert(fingerprint.message_id);
+        if matches!(metadata.mt_message_type, 5 | 6) {
+            let kind = cdma_common::sms::MessageType::try_from(metadata.mt_message_type)
+                .map_err(|error| SMSC.invalid_field("bearer_message_type", error.to_string()))?;
+            if let Some(original_id) = self
+                .repo
+                .original_submit_id(
+                    &req.destination_number,
+                    &req.originating_number,
+                    originating_subscriber_id,
+                    fingerprint.message_id,
+                    kind,
+                )
+                .await
+                .map_err(|error| {
+                    log::error!("SMSC acknowledgment lookup: {error}");
+                    SMSC.database()
+                })?
+            {
+                metadata.options.origin_message_id = Some(original_id);
+            }
+        }
+        if fingerprint.teleservice_id == cdma_common::sms::TELESERVICE_WAP {
+            metadata.store_only = true;
+            metadata.expires_at.get_or_insert_with(|| {
+                chrono::Utc::now() + chrono::Duration::seconds(crate::config::WAP_TTL_SECS)
+            });
+        }
+        if fingerprint.teleservice_id == cdma_common::sms::TELESERVICE_SCPT
+            && !metadata.category_results.is_empty()
+        {
+            metadata.store_only = true;
+            req.text = metadata
+                .category_results
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "category 0x{:04X}: {}",
+                        entry.category,
+                        if entry.result == 0 {
+                            "success".to_string()
+                        } else {
+                            format!("result {}", entry.result)
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+        }
+        if let Some(concat) = req.concat {
+            let concat = cdma_common::sms::udh::ConcatInfo {
+                reference: u16::try_from(concat.reference).map_err(|_| {
+                    SMSC.invalid_field("concat.reference", "Invalid concatenation reference")
+                })?,
+                total: u8::try_from(concat.total)
+                    .map_err(|_| SMSC.invalid_field("concat.total", "Invalid part count"))?,
+                sequence: u8::try_from(concat.sequence)
+                    .map_err(|_| SMSC.invalid_field("concat.sequence", "Invalid part sequence"))?,
+            }
+            .validate()
+            .map_err(|error| SMSC.invalid_field("concat", error.to_string()))?;
+            if concat.total > 1 {
+                let intake = self
+                    .repo
+                    .accept_part(crate::reassembly::ReassemblyPart {
+                        source: req.originating_number,
+                        destination: req.destination_number,
+                        concat,
+                        text: req.text,
+                        raw_user_data: req.raw_user_data,
+                        teleservice_id: Some(fingerprint.teleservice_id),
+                        metadata,
+                        originating_subscriber_id,
+                        from_interconnect: false,
+                        received_at: chrono::Utc::now(),
+                    })
+                    .await
+                    .map_err(|error| {
+                        log::error!("SMSC reassembly: {error}");
+                        SMSC.database()
+                    })?;
+                if let Some(submission) = intake.submission
+                    && !submission.metadata.store_only
+                    && let Some(queue) = &self.dispatch_queue
+                {
+                    queue.enqueue(submission, None);
+                }
+                return Ok(Response::new(SubmitMoResponse {
+                    sms_id: intake.sms_id.to_string(),
+                    accepted: intake.accepted,
+                }));
+            }
+        }
         let (submission, created) = self
             .repo
             .create_or_get_recent_mo_submission(
@@ -506,13 +732,22 @@ impl SmscService for SmscServiceImpl {
                 originating_subscriber_id,
                 None,
                 &fingerprint,
+                crate::repository::CreateSubmissionOptions {
+                    metadata: Some(&metadata),
+                    teleservice_id: Some(fingerprint.teleservice_id),
+                    raw_user_data: req.raw_user_data.as_deref(),
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| {
                 log::error!("db error: {e}");
                 SMSC.database()
             })?;
-        if created && let Some(queue) = &self.dispatch_queue {
+        if created
+            && !submission.metadata.store_only
+            && let Some(queue) = &self.dispatch_queue
+        {
             queue.enqueue(submission.clone(), None);
         }
         Ok(Response::new(SubmitMoResponse {
@@ -527,6 +762,24 @@ impl SmscService for SmscServiceImpl {
     ) -> Result<Response<SubmitMtResponse>, Status> {
         use crate::proto::submit_mt_request::Destination;
         let req = request.into_inner();
+        let mut metadata = crate::options::metadata_from_options(req.options.as_ref())
+            .map_err(|error| SMSC.invalid_field("options", error.to_string()))?;
+        let teleservice_id = req
+            .teleservice_id
+            .map(|value| u16::try_from(value).map_err(|_| teleservice_out_of_range()))
+            .transpose()?;
+        let settings = self
+            .dispatcher
+            .as_ref()
+            .map(|dispatcher| dispatcher.settings().clone())
+            .unwrap_or_default();
+        if teleservice_id == Some(cdma_common::sms::TELESERVICE_WAP)
+            && metadata.expires_at.is_none()
+        {
+            metadata.expires_at =
+                Some(chrono::Utc::now() + chrono::Duration::seconds(crate::config::WAP_TTL_SECS));
+        }
+
         if req.message_idempotency_key.as_deref() == Some("") {
             return Err(SMSC.invalid_field("message_idempotency_key", "The key must not be empty"));
         }
@@ -549,6 +802,20 @@ impl SmscService for SmscServiceImpl {
             .as_deref()
             .map(|id| parse_uuid(id, "destination_subscriber_id"))
             .transpose()?;
+        validate_mt_payload(
+            &req.originating_number,
+            &req.text,
+            teleservice_id,
+            req.raw_user_data.as_deref(),
+            &metadata,
+            &settings,
+        )?;
+        let mut options = cdma_smsc_lib_options(
+            teleservice_id,
+            req.raw_user_data.as_deref(),
+            req.message_idempotency_key.as_deref(),
+        );
+        options.metadata = Some(&metadata);
         let submission = self
             .repo
             .create_submission(
@@ -557,11 +824,7 @@ impl SmscService for SmscServiceImpl {
                 &req.text,
                 None,
                 destination_subscriber_id,
-                cdma_smsc_lib_options(
-                    req.teleservice_id.map(|t| t as u16),
-                    req.raw_user_data.as_deref(),
-                    req.message_idempotency_key.as_deref(),
-                ),
+                options,
             )
             .await
             .map_err(|e| {
@@ -599,10 +862,32 @@ impl SmscService for SmscServiceImpl {
                     log::warn!("SMSC: outcome for {sms_id} has no valid attempt ID");
                     continue;
                 };
+                if outcome.result == crate::proto::delivery_outcome::Result::SegmentDelivered as i32
+                {
+                    if let Some(dispatcher) = &dispatcher
+                        && let Err(error) = dispatcher
+                            .record_segment_progress(sms_id, attempt_id, outcome.segments_delivered)
+                            .await
+                    {
+                        log::error!(
+                            "SMSC: could not record SMS part progress for {sms_id}: {error}"
+                        );
+                    }
+                    continue;
+                }
                 let result = AttemptResult::from_outcome(&outcome);
                 log::info!("SMSC: {sms_id} attempt result {result:?}");
                 match dispatcher.as_ref() {
-                    Some(dispatcher) => dispatcher.record_outcome(sms_id, attempt_id, result).await,
+                    Some(dispatcher) => {
+                        dispatcher
+                            .record_outcome_progress(
+                                sms_id,
+                                attempt_id,
+                                result,
+                                outcome.segments_delivered,
+                            )
+                            .await;
+                    }
                     None => log::error!("SMSC: nothing to record the outcome for {sms_id}"),
                 }
             }
@@ -629,4 +914,16 @@ impl futures_core::Stream for DeliveryCommandStream {
 
 fn teleservice_out_of_range() -> Status {
     SMSC.invalid_field("teleservice_id", "The teleservice ID must be 65535 or less")
+}
+
+fn validate_mt_payload(
+    number: &str,
+    text: &str,
+    teleservice_id: Option<u16>,
+    raw: Option<&[u8]>,
+    metadata: &crate::model::SmsMetadata,
+    settings: &crate::config::TextOptions,
+) -> Result<(), Status> {
+    crate::mt_build::validate_mt_payload(number, text, teleservice_id, raw, metadata, settings)
+        .map_err(|error| SMSC.invalid_field("text", error.to_string()))
 }

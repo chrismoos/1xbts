@@ -15,8 +15,13 @@ pub mod status_records;
 use crate::bits::Bitstream;
 use log::info;
 
+use crate::lac::info_records::{
+    ReverseInfoRecordType, decode_keypad_facility, decode_reverse_called_party_number,
+};
 use crate::lac::message_types::{MessageId, WireChannel};
-use crate::lac::paging_messages::AlertWithInformationMessage;
+use crate::lac::paging_messages::{
+    AlertWithInformationMessage, ExtendedAlertWithInformationMessage,
+};
 
 /// Reverse access-channel Layer 3 decode context.
 ///
@@ -508,8 +513,38 @@ pub struct GeneralExtensionMessage {
 #[derive(Debug, Clone)]
 pub struct FlashWithInfoMessage {
     pub header: AccessMessageHeader,
+    /// CON_REF of an Extended Flash With Information Message. Always `None`
+    /// for FWIM and for EFWIM with CON_REF_INCL '0'.
+    pub con_ref: Option<u8>,
     pub records: Vec<AccessInfoRecord>,
     pub remaining_bits: usize,
+}
+
+impl FlashWithInfoMessage {
+    pub fn is_extended(&self) -> bool {
+        self.header.message_id == MessageId::ExtFlashWithInfo
+    }
+
+    pub fn keypad_facility(&self) -> Option<String> {
+        self.records
+            .iter()
+            .find(|record| record.record_type == ReverseInfoRecordType::KeypadFacility as u8)
+            .and_then(|record| decode_keypad_facility(&record.data).ok())
+    }
+
+    pub fn called_party_digits(&self) -> Option<String> {
+        self.records
+            .iter()
+            .find(|record| record.record_type == ReverseInfoRecordType::CalledPartyNumber as u8)
+            .and_then(|record| decode_reverse_called_party_number(&record.data).ok())
+            .map(|number| number.digits)
+    }
+
+    /// The Keypad Facility characters, else the Called Party Number digits.
+    pub fn dialed_digits(&self) -> Option<String> {
+        self.keypad_facility()
+            .or_else(|| self.called_party_digits())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2229,7 +2264,9 @@ impl AccessMessage {
                 m.remaining_bits
             ),
             AccessMessage::FlashWithInfo(m) => format!(
-                "FlashWithInfo(records={}, remaining_bits={})",
+                "FlashWithInfo(extended={}, con_ref={:?}, records={}, remaining_bits={})",
+                m.is_extended(),
+                m.con_ref,
                 m.records.len(),
                 m.remaining_bits
             ),
@@ -2668,7 +2705,12 @@ impl AccessMessage {
                 info!("  Remaining undecoded bits: {}", m.remaining_bits);
             }
             AccessMessage::FlashWithInfo(m) => {
-                info!("  Message: Flash With Information Message (FWIM)");
+                if m.is_extended() {
+                    info!("  Message: Extended Flash With Information Message (EFWIM)");
+                    info!("  CON_REF: {:?}", m.con_ref);
+                } else {
+                    info!("  Message: Flash With Information Message (FWIM)");
+                }
                 info!("  PD: {}", m.header.pd);
                 info!("  Information records: {}", m.records.len());
                 info!("  Remaining undecoded bits: {}", m.remaining_bits);
@@ -3063,6 +3105,17 @@ pub mod bdtmfm_digit {
     pub const ZERO: u8 = 0x0A;
     pub const STAR: u8 = 0x0B;
     pub const POUND: u8 = 0x0C;
+}
+
+/// The dialed character of a BDTMFM DIGIT code, `?` for a reserved code.
+pub fn bdtmfm_digit_char(digit: u8) -> char {
+    match digit {
+        1..=9 => char::from(b'0' + digit),
+        bdtmfm_digit::ZERO => '0',
+        bdtmfm_digit::STAR => '*',
+        bdtmfm_digit::POUND => '#',
+        _ => '?',
+    }
 }
 
 /// DTMF pulse width codes from C.S0005-E Table 2.7.2.3.2.7-1.
@@ -4230,6 +4283,18 @@ fn encode_access_message_body(
             bs.extend(&m.message_record);
         }
         AccessMessage::FlashWithInfo(m) => {
+            if m.is_extended() {
+                if m.records.len() >= 1 << EFWIM_NUM_REC_BITS {
+                    return Err("EFWIM NUM_REC must fit in 4 bits".to_string());
+                }
+                bs.write_u8(m.con_ref.is_some() as u8, 1);
+                if let Some(con_ref) = m.con_ref {
+                    bs.write_u8(con_ref, 8);
+                }
+                bs.write_u8(m.records.len() as u8, EFWIM_NUM_REC_BITS);
+            } else if m.con_ref.is_some() {
+                return Err("FWIM has no CON_REF field".to_string());
+            }
             write_info_records(&mut bs, &m.records, 8)?;
         }
         AccessMessage::SendBurstDtmf(m) => {
@@ -6529,10 +6594,35 @@ fn decode_flash_with_info(
     let records = read_info_records_until_padding(bs, "FWIM")?;
     Ok(AccessMessage::FlashWithInfo(FlashWithInfoMessage {
         header,
+        con_ref: None,
         records,
         remaining_bits: bs.len(),
     }))
 }
+
+/// C.S0005-E 2.7.2.3.2.33: CON_REF_INCL(1) CON_REF(0 or 8) NUM_REC(4) records.
+fn decode_ext_flash_with_info(
+    header: AccessMessageHeader,
+    bs: &mut Bitstream,
+) -> Result<AccessMessage, String> {
+    let con_ref_incl = read(bs, 1, "CON_REF_INCL")? != 0;
+    let con_ref = if con_ref_incl {
+        Some(read(bs, 8, "CON_REF")? as u8)
+    } else {
+        None
+    };
+    let num_rec = read(bs, EFWIM_NUM_REC_BITS, "NUM_REC")? as usize;
+    let records = read_info_records(bs, num_rec, "EFWIM")?;
+    consume_zero_pdu_padding(bs, "EFWIM")?;
+    Ok(AccessMessage::FlashWithInfo(FlashWithInfoMessage {
+        header,
+        con_ref,
+        records,
+        remaining_bits: bs.len(),
+    }))
+}
+
+const EFWIM_NUM_REC_BITS: usize = 4;
 
 fn decode_send_burst_dtmf(
     header: AccessMessageHeader,
@@ -7955,6 +8045,134 @@ mod tests {
     }
 
     #[test]
+    fn rdsch_fwim_keypad_facility_gives_dialed_digits() {
+        let body = Bitstream::new_bytes(&[0x03, 0x07, 0x35, 0x35, 0x35, 0x31, 0x32, 0x33, 0x34]);
+        let pdu = RdschPdu::decode(&rdsch_pdu(MessageId::FlashWithInfo, body)).unwrap();
+        let AccessMessage::FlashWithInfo(flash) = pdu.l3 else {
+            panic!("expected FWIM");
+        };
+        assert_eq!(flash.records.len(), 1);
+        assert_eq!(flash.dialed_digits().as_deref(), Some("5551234"));
+
+        let mut bare = Bitstream::new();
+        bare.write_u8(0, 5);
+        let pdu = RdschPdu::decode(&rdsch_pdu(MessageId::FlashWithInfo, bare)).unwrap();
+        let AccessMessage::FlashWithInfo(flash) = pdu.l3 else {
+            panic!("expected FWIM");
+        };
+        assert!(flash.records.is_empty());
+        assert_eq!(flash.dialed_digits(), None);
+    }
+
+    #[test]
+    fn rdsch_efwim_decodes_with_and_without_con_ref() {
+        let body = Bitstream::new_bytes(&[0x08, 0x18, 0x09, 0x90]);
+        let pdu = RdschPdu::decode(&rdsch_pdu(MessageId::ExtFlashWithInfo, body)).unwrap();
+        let AccessMessage::FlashWithInfo(flash) = &pdu.l3 else {
+            panic!("expected EFWIM");
+        };
+        assert!(flash.is_extended());
+        assert_eq!(flash.con_ref, None);
+        assert_eq!(flash.keypad_facility().as_deref(), Some("2"));
+        assert_eq!(
+            pdu.l3.to_sdu().unwrap().to_packed_bytes(),
+            [0x08, 0x18, 0x09, 0x90]
+        );
+
+        let mut with_ref = Bitstream::new();
+        with_ref.write_u8(1, 1);
+        with_ref.write_u8(0x05, 8);
+        with_ref.write_u8(1, 4);
+        for byte in [0x03, 0x01, 0x32] {
+            with_ref.write_u8(byte, 8);
+        }
+        with_ref.write_u8(0, 3);
+        let pdu = RdschPdu::decode(&rdsch_pdu(MessageId::ExtFlashWithInfo, with_ref)).unwrap();
+        let AccessMessage::FlashWithInfo(flash) = pdu.l3 else {
+            panic!("expected EFWIM");
+        };
+        assert_eq!(flash.con_ref, Some(0x05));
+        assert_eq!(flash.dialed_digits().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn fdsch_flash_and_burst_dtmf_decode() {
+        use crate::lac::InfoRecordList;
+        use crate::lac::paging_messages::{
+            CallWaitingIndicatorRecord, CallingPartyNumberRecord,
+            ForwardFlashWithInformationMessage, ForwardSendBurstDtmfMessage, InfoRecordType,
+            InformationRecord, SignalInfoRecord,
+        };
+        let caller = CallingPartyNumberRecord {
+            number_type: 0,
+            number_plan: 1,
+            presentation_indicator: 0,
+            screening_indicator: 3,
+            digits: "5551234".into(),
+        };
+        let flash = ForwardFlashWithInformationMessage {
+            records: InfoRecordList(vec![
+                InformationRecord::signal(SignalInfoRecord {
+                    signal_type: 0,
+                    alert_pitch: 0,
+                    signal: 0x09,
+                }),
+                InformationRecord {
+                    record_type: InfoRecordType::CallingPartyNumber as u8,
+                    data: caller.encode_content_bytes(),
+                },
+                InformationRecord::call_waiting_indicator(CallWaitingIndicatorRecord {
+                    call_waiting: true,
+                }),
+            ]),
+        };
+        let sdu = flash.to_ftch_sdu().unwrap();
+        assert_eq!(
+            sdu.to_packed_bytes(),
+            [
+                0x05, 0x02, 0x02, 0x40, 0x03, 0x09, 0x02, 0x66, 0xA6, 0xA6, 0xA6, 0x26, 0x46, 0x66,
+                0x80, 0x15, 0x01, 0x80
+            ]
+        );
+        let mut pdu = Bitstream::new();
+        pdu.write_u8(0x0E, 8);
+        pdu.write_u8(0, 9);
+        pdu.extend(&sdu);
+        let decoded = FdschPdu::decode(&pdu).unwrap();
+        let FdschMessage::FlashWithInformation(decoded) = decoded.body else {
+            panic!("expected FWIM");
+        };
+        assert_eq!(decoded, flash);
+
+        let dtmf = ForwardSendBurstDtmfMessage {
+            dtmf_on_length: super::BdtmfmOnLength::Ms150,
+            dtmf_off_length: super::BdtmfmOffLength::Ms100,
+            digits: vec![1, 2],
+        };
+        let sdu = dtmf.to_ftch_sdu().unwrap();
+        assert_eq!(sdu.to_packed_bytes(), [0x02, 0x24, 0x48]);
+        let mut pdu = Bitstream::new();
+        pdu.write_u8(0x09, 8);
+        pdu.write_u8(0, 9);
+        pdu.extend(&sdu);
+        let FdschMessage::SendBurstDtmf(decoded) = FdschPdu::decode(&pdu).unwrap().body else {
+            panic!("expected BDTMFM");
+        };
+        assert_eq!(decoded, dtmf);
+    }
+
+    #[test]
+    fn flash_and_burst_dtmf_wire_types() {
+        let fwd = WireChannel::ForwardDedicated;
+        let rev = WireChannel::ReverseDedicated;
+        assert_eq!(MessageId::SendBurstDtmf.wire_type(fwd), Some(0x09));
+        assert_eq!(MessageId::FlashWithInfo.wire_type(fwd), Some(0x0E));
+        assert_eq!(MessageId::ExtFlashWithInfo.wire_type(fwd), Some(0x2A));
+        assert_eq!(MessageId::FlashWithInfo.wire_type(rev), Some(0x03));
+        assert_eq!(MessageId::ExtFlashWithInfo.wire_type(rev), Some(0x1B));
+    }
+
+    #[test]
     fn test_access_message_encoder_rdsch_bodies_roundtrip() {
         let aucrm = AccessMessage::AuthChallengeResponse(AuthChallengeResponseMessage {
             header: AccessMessageHeader {
@@ -7976,6 +8194,7 @@ mod tests {
         assert_eq!(0, decoded.remaining_bits);
 
         let fwim = AccessMessage::FlashWithInfo(FlashWithInfoMessage {
+            con_ref: None,
             header: AccessMessageHeader {
                 pd: 0,
                 message_id: MessageId::FlashWithInfo,
@@ -12902,6 +13121,7 @@ impl RdschPdu {
                 "AUCRM",
             )?,
             MessageId::FlashWithInfo => decode_flash_with_info(header, &mut bs)?,
+            MessageId::ExtFlashWithInfo => decode_ext_flash_with_info(header, &mut bs)?,
             MessageId::DataBurst => decode_data_burst(header, &mut bs)?,
             MessageId::SendBurstDtmf => decode_send_burst_dtmf(header, &mut bs)?,
             MessageId::Status => decode_status_message(header, &mut bs)?,
@@ -13281,6 +13501,7 @@ impl FdschOrderMessage {
 pub enum FdschMessage {
     Order(FdschOrderMessage),
     AlertWithInformation(AlertWithInformationMessage),
+    ExtendedAlertWithInformation(ExtendedAlertWithInformationMessage),
     DataBurst(DataBurstMessage),
     InTrafficSystemParameters(InTrafficSystemParametersMessage),
     PowerControlParameters(PowerControlParametersMessage),
@@ -13291,6 +13512,8 @@ pub enum FdschMessage {
     PowerControl(PowerControlMessage),
     HandoffDirection(crate::lac::handoff_messages::HandoffDirectionMessage),
     NeighborListUpdate(crate::lac::handoff_messages::NeighborListUpdateMessage),
+    FlashWithInformation(crate::lac::paging_messages::ForwardFlashWithInformationMessage),
+    SendBurstDtmf(crate::lac::paging_messages::ForwardSendBurstDtmfMessage),
 }
 
 #[derive(Debug, Clone)]
@@ -13331,6 +13554,9 @@ impl FdschPdu {
             MessageId::Order => decode_fdsch_order(&mut bs)?,
             MessageId::AlertWithInformation => FdschMessage::AlertWithInformation(
                 AlertWithInformationMessage::from_ftch_sdu(&mut bs)?,
+            ),
+            MessageId::ExtAlertWithInformation => FdschMessage::ExtendedAlertWithInformation(
+                ExtendedAlertWithInformationMessage::from_ftch_sdu(&mut bs)?,
             ),
             MessageId::DataBurst => {
                 let header = AccessMessageHeader {
@@ -13375,6 +13601,15 @@ impl FdschPdu {
             MessageId::NeighborListUpdate => FdschMessage::NeighborListUpdate(
                 crate::lac::handoff_messages::NeighborListUpdateMessage::from_ftch_sdu(&mut bs)?,
             ),
+            MessageId::FlashWithInfo => FdschMessage::FlashWithInformation(
+                crate::lac::paging_messages::ForwardFlashWithInformationMessage::from_ftch_sdu(
+                    &mut bs,
+                )
+                .map_err(|error| error.to_string())?,
+            ),
+            MessageId::SendBurstDtmf => FdschMessage::SendBurstDtmf(
+                crate::lac::paging_messages::ForwardSendBurstDtmfMessage::from_ftch_sdu(&mut bs)?,
+            ),
             _ => {
                 return Err(format!(
                     "unsupported f-dsch body decode for {}",
@@ -13417,12 +13652,18 @@ impl FdschPdu {
                 )
             }
             FdschMessage::AlertWithInformation(m) => format!(
-                "AlertWithInformation(signal={:?}, calling_party={})",
-                m.signal_info,
-                m.calling_party
-                    .as_ref()
-                    .map(|record| record.digits.as_str())
-                    .unwrap_or("unknown"),
+                "AlertWithInformation(signal={:?}, calling_party={}, name={}, records={})",
+                m.signal(),
+                m.calling_party()
+                    .map(|record| record.digits)
+                    .unwrap_or_else(|| "unknown".to_string()),
+                m.display_text().unwrap_or_default(),
+                m.records.0.len(),
+            ),
+            FdschMessage::ExtendedAlertWithInformation(m) => format!(
+                "ExtendedAlertWithInformation(con_ref={:?}, records={})",
+                m.con_ref,
+                m.records.0.len(),
             ),
             FdschMessage::DataBurst(m) => format!(
                 "DataBurst(msg_number={}, burst_type=0b{:06b} {}, num_msgs={}, num_fields={})",
@@ -13509,6 +13750,14 @@ impl FdschPdu {
             FdschMessage::NeighborListUpdate(m) => format!(
                 "NeighborListUpdate(pilot_inc={}, neighbors={:?})",
                 m.pilot_inc, m.neighbor_pns,
+            ),
+            FdschMessage::FlashWithInformation(m) => format!(
+                "FlashWithInformation(record_types={:02X?})",
+                m.records.iter().map(|r| r.record_type).collect::<Vec<_>>()
+            ),
+            FdschMessage::SendBurstDtmf(m) => format!(
+                "SendBurstDtmf(on={:?}, off={:?}, digits={:X?})",
+                m.dtmf_on_length, m.dtmf_off_length, m.digits
             ),
         };
         format!(

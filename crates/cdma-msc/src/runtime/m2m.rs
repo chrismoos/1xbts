@@ -9,6 +9,7 @@ use log::{info, warn};
 
 use crate::call_control::CallId;
 use crate::circuit::M2mCall;
+use crate::forwarding::{CallerTreatment, ForwardReason};
 use crate::media_gateway_service::{
     send_alert_with_information, send_progress_ringback, send_progress_tones_off,
 };
@@ -24,24 +25,92 @@ impl MscRuntime {
         calling_number: Option<String>,
     ) {
         if self
+            .screen_mobile_termination(a1, caller, &destination)
+            .await
+        {
+            return;
+        }
+        if let Some(route) = self
+            .forward_route(
+                &destination,
+                ForwardReason::Unconditional,
+                self.mo_call.caller_identity(caller),
+            )
+            .await
+        {
+            self.reminder_ring(a1, &destination).await;
+            self.forward_mobile_caller(a1, caller, route).await;
+            return;
+        }
+        if self
             .media_gw
             .is_subscriber_busy(destination.subscriber.subscriber_id)
         {
+            if self
+                .offer_mobile_call_waiting(
+                    a1,
+                    destination.subscriber.subscriber_id,
+                    caller,
+                    calling_number,
+                )
+                .await
+            {
+                return;
+            }
+            if let Some(route) = self
+                .forward_route(
+                    &destination,
+                    ForwardReason::Busy,
+                    self.mo_call.caller_identity(caller),
+                )
+                .await
+            {
+                self.forward_mobile_caller(a1, caller, route).await;
+                return;
+            }
             info!("MSC: M2M destination busy caller_call_id={}", caller.0);
-            self.send_clear_command(a1, caller).await;
+            self.treat_mobile_caller(a1, caller, CallerTreatment::Busy)
+                .await;
             return;
         }
         let callee = match self
-            .start_mt_call(a1, destination, calling_number, None)
+            .start_mt_call(
+                a1,
+                destination.clone(),
+                self.mo_call.caller_identity(caller).or_else(|| {
+                    Some(crate::caller_identity::CallerIdentity::number(
+                        calling_number,
+                    ))
+                }),
+                None,
+            )
             .await
         {
             Ok(callee) => callee,
             Err(error) => {
+                if matches!(
+                    error,
+                    super::MtSetupError::NotRegistered(_)
+                        | super::MtSetupError::Inactive(..)
+                        | super::MtSetupError::NotPageable(..)
+                        | super::MtSetupError::ServingNodeUnavailable(..)
+                ) && let Some(route) = self
+                    .forward_route(
+                        &destination,
+                        ForwardReason::NotReachable,
+                        self.mo_call.caller_identity(caller),
+                    )
+                    .await
+                {
+                    self.forward_mobile_caller(a1, caller, route).await;
+                    return;
+                }
                 warn!(
                     "MSC: M2M page failed caller_call_id={}: {:?}",
                     caller.0, error
                 );
-                self.send_clear_command(a1, caller).await;
+                self.treat_mobile_caller(a1, caller, CallerTreatment::Reorder)
+                    .await;
                 return;
             }
         };
@@ -52,12 +121,19 @@ impl MscRuntime {
             "MSC: M2M setup running independently caller_call_id={} callee_call_id={}",
             caller.0, callee.0
         );
+        self.arm_no_answer(callee).await;
     }
 
-    fn m2m_leg_ready(&self, call_id: CallId) -> bool {
+    /// A connected leg is a held party recalled to its subscriber
+    /// (A.S0013-D 3.6.2).
+    pub(super) fn m2m_leg_ready(&self, call_id: CallId) -> bool {
         matches!(
             self.controller.state(call_id),
-            Some(CallControlState::Assigned | CallControlState::Alerting)
+            Some(
+                CallControlState::Assigned
+                    | CallControlState::Alerting
+                    | CallControlState::Connected
+            )
         )
     }
 
@@ -88,12 +164,7 @@ impl MscRuntime {
         if !self.m2m_leg_ready(call.caller) || !self.m2m_leg_ready(call.callee) {
             return;
         }
-        let digits = self.mt_call.caller_numbers.get(&call.callee).cloned();
-        let records = crate::mt_call::build_calling_party_ms_information_records(
-            digits.as_deref(),
-            &self.config.hlr_repo,
-        )
-        .await;
+        let records = self.alert_records_for(call.callee).await;
         send_alert_with_information(
             a1,
             call.callee,
@@ -102,6 +173,7 @@ impl MscRuntime {
             records,
         )
         .await;
+        self.arm_no_answer(call.callee).await;
     }
 
     pub(super) async fn connect_m2m_call(
@@ -120,8 +192,15 @@ impl MscRuntime {
             );
             return;
         }
-        send_progress_tones_off(a1, call.caller, &mut self.controller).await;
+        let caller_connected =
+            self.controller.state(call.caller) == Some(CallControlState::Connected);
+        if !caller_connected {
+            send_progress_tones_off(a1, call.caller, &mut self.controller).await;
+        }
         for leg in [call.caller, call.callee] {
+            if leg == call.caller && caller_connected {
+                continue;
+            }
             if let Err(error) = self
                 .controller
                 .apply_from_bsc(leg, &ProcedureMessage::Connect(ConnectMessage))

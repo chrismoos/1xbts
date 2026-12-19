@@ -384,6 +384,9 @@ fn cell_params_from_enrollment(response: &EnrollResponse) -> Result<BtsCellParam
         t_comp: overhead_config
             .t_comp
             .and_then(|t_comp| u8::try_from(t_comp).ok()),
+        reg_prd: overhead_config
+            .reg_prd
+            .and_then(|reg_prd| u8::try_from(reg_prd).ok()),
     })
 }
 

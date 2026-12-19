@@ -1603,6 +1603,12 @@ pub(crate) fn access_response_tx_time(
     event.receive_time
 }
 
+/// The A.S0014-D Registration Type and C.S0005-E REG_TYPE share their values.
+/// A REG_TYPE that Location Updating Request does not allow is left out.
+pub(crate) fn a1_registration_type(reg_type: u8) -> Option<cdma_ios::RegistrationType> {
+    cdma_ios::RegistrationType::decode(reg_type).ok()
+}
+
 impl Bsc {
     pub(crate) fn notify_msc_registration(
         &self,
@@ -1639,6 +1645,12 @@ impl Bsc {
             event,
             self.access_authentication_required(event),
         );
+        let registration_type = match &event.decoded_l3 {
+            Some(cdma_common::access::AccessMessage::Registration(message)) => {
+                a1_registration_type(message.reg_type)
+            }
+            _ => None,
+        };
         tokio::spawn(async move {
             let mobile_identity = registration_imsi
                 .map(cdma_ios::MobileIdentity::Imsi)
@@ -1648,7 +1660,7 @@ impl Bsc {
                 mobile_identity_imsi: mobile_identity,
                 location_area_identification: None,
                 classmark_information_type_2: Some(classmark_information_type_2),
-                registration_type: None,
+                registration_type,
                 mobile_identity_esn: esn_val.map(cdma_ios::MobileIdentity::Esn),
                 mobile_identity_meid: event_meid
                     .as_deref()
@@ -1926,6 +1938,15 @@ fn normalize_origination_called_number(digits: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn power_down_registration_type_is_sent_on_a1() {
+        assert_eq!(
+            super::a1_registration_type(3),
+            Some(cdma_ios::RegistrationType(3))
+        );
+        assert_eq!(super::a1_registration_type(5), None);
+    }
+
     use super::normalize_origination_called_number;
 
     #[test]

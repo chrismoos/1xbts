@@ -7,8 +7,9 @@ use cdma_common::lac::{
     handoff_messages::{HandoffDirectionMessage, NeighborListUpdateMessage},
     message_types::MessageId,
     paging_messages::{
-        AlertWithInformationMessage, ForwardDataBurstMessage, MsAddress, OrderMessage,
-        ServiceConnectParams, ServiceRequestParams,
+        AlertWithInformationMessage, ForwardDataBurstMessage, ForwardFlashWithInformationMessage,
+        ForwardSendBurstDtmfMessage, MsAddress, OrderMessage, ServiceConnectParams,
+        ServiceRequestParams,
     },
 };
 use cdma_common::sms as air_sms;
@@ -40,6 +41,8 @@ pub struct TrafficEvent {
     pub alert_with_info: Option<AlertWithInformationMessage>,
     pub handoff_direction: Option<HandoffDirectionMessage>,
     pub neighbor_list_update: Option<NeighborListUpdateMessage>,
+    pub flash_with_info: Option<ForwardFlashWithInformationMessage>,
+    pub send_burst_dtmf: Option<ForwardSendBurstDtmfMessage>,
     /// Voice call sub-state at the time this event was emitted.
     pub voice_call_state: Option<String>,
 }
@@ -65,7 +68,7 @@ pub(crate) fn traffic_event_l3_summary(
         Some("Service Connect Message".to_string())
     } else if msg_id == MessageId::AlertWithInformation {
         Some(if let Some(awim) = alert_with_info.as_ref() {
-            if let Some(si) = awim.signal_info.as_ref() {
+            if let Some(si) = awim.signal().as_ref() {
                 if si.signal == 0x3F {
                     "Alert With Information (Tones Off)".to_string()
                 } else {
@@ -133,6 +136,8 @@ impl Bsc {
             alert_with_info,
             handoff_direction,
             neighbor_list_update,
+            flash_with_info,
+            send_burst_dtmf,
         } = detail;
         let message_id = mcsb.message_id;
         self.events.publish_traffic_event(TrafficEvent {
@@ -167,6 +172,23 @@ impl Bsc {
                             message.neighbor_pns
                         )
                     })
+                })
+                .or_else(|| {
+                    flash_with_info.as_ref().map(|message| {
+                        format!(
+                            "Flash With Information | records={:02X?}",
+                            message
+                                .records
+                                .iter()
+                                .map(|record| record.record_type)
+                                .collect::<Vec<_>>()
+                        )
+                    })
+                })
+                .or_else(|| {
+                    send_burst_dtmf
+                        .as_ref()
+                        .map(|message| format!("Send Burst DTMF | digits={}", message.digits.len()))
                 }),
             pdu_summary: format!(
                 "walsh={} rc={} service_option={} pdu_bits={} frames={}",
@@ -185,6 +207,8 @@ impl Bsc {
             alert_with_info,
             handoff_direction,
             neighbor_list_update,
+            flash_with_info,
+            send_burst_dtmf,
             voice_call_state,
         });
     }

@@ -355,7 +355,7 @@ fn mobile_identity(
             Ok(MobileIdentity::Meid(meid)) => {
                 out.meid = canonical_fx2_meid(&meid);
             }
-            Err(_) => {}
+            Ok(MobileIdentity::BroadcastAddress(_)) | Err(_) => {}
         }
     }
     if let Some(imsi) = correlated_imsi
@@ -450,6 +450,13 @@ fn decode_ie(iei: u8, content: &[u8]) -> Option<proto::a1_information_element::D
                 MobileIdentity::Meid(meid) => {
                     ie.form = proto::A1MobileIdentityForm::Meid as i32;
                     ie.meid = canonical_fx2_meid(&meid);
+                }
+                MobileIdentity::BroadcastAddress(address) => {
+                    ie.form = proto::A1MobileIdentityForm::BroadcastAddress as i32;
+                    ie.broadcast_address = address
+                        .bc_addr()
+                        .map(|octets| octets.iter().map(|b| format!("{b:02x}")).collect())
+                        .unwrap_or_default();
                 }
             }
             Some(Decoded::MobileIdentity(ie))

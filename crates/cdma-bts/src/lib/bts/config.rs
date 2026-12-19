@@ -649,6 +649,37 @@ pub fn validate_page_chan_alignment(
     Ok(())
 }
 
+/// Sync Channel Message PRAT for each Paging Channel data rate
+/// (C.S0005-E 3.7.2.3.2.26).
+const PRAT_9600: u8 = 0b00;
+const PRAT_4800: u8 = 0b01;
+
+/// The PRAT for a paging channel data rate, or `None` for a rate the
+/// Sync Channel Message cannot express.
+pub fn prat_for_paging_rate(paging_data_rate_bps: usize) -> Option<u8> {
+    match paging_data_rate_bps {
+        9600 => Some(PRAT_9600),
+        4800 => Some(PRAT_4800),
+        _ => None,
+    }
+}
+
+pub fn validate_paging_rate(
+    overhead_prat: Option<u8>,
+    paging_data_rate_bps: usize,
+) -> Result<(), Error> {
+    let Some(expected) = prat_for_paging_rate(paging_data_rate_bps) else {
+        return Err("bts.runtime.downlink.paging.data_rate_bps must be 9600 or 4800".into());
+    };
+    if overhead_prat.is_some_and(|prat| prat != expected) {
+        return Err(format!(
+            "bts.overhead.prat must be {expected} for a {paging_data_rate_bps} bps paging channel"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn default_bts_management_bind_addr() -> SocketAddr {
     "127.0.0.1:17024"
         .parse()

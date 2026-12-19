@@ -35,7 +35,8 @@ pub struct OverheadParameters {
     pub min_p_rev: u8,
     pub ltm_off: i8,
     pub daylt: u8,
-    pub prat: u8,
+    /// `PRAT`. `None` → derive from the paging channel data rate.
+    pub prat: Option<u8>,
     /// `CDMA_FREQ`. `None` → derive from BTS `ChannelPlan`.
     pub cdma_freq: Option<u16>,
     /// `EXT_CDMA_FREQ`. `None` → derive from BTS `ChannelPlan`.
@@ -68,7 +69,7 @@ impl Default for OverheadParameters {
             min_p_rev: 1,
             ltm_off: 0,
             daylt: 0,
-            prat: 0,
+            prat: None,
             cdma_freq: None,
             ext_cdma_freq: None,
             band_class: None,

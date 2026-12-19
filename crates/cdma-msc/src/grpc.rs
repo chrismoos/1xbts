@@ -98,8 +98,8 @@ pub mod mgmt {
 
 use bsc::v1 as proto;
 use msc_management::v1 as mgmt_proto;
-use msc_management::v1::CallList;
 use msc_management::v1::msc_management_service_server::MscManagementService;
+use msc_management::v1::{CallInfo, CallList};
 
 /// MSC-side gRPC management service backed by a channel into the MSC runtime.
 pub struct MscManagementServiceImpl {
@@ -166,6 +166,78 @@ impl MscManagementServiceImpl {
     }
 }
 
+fn broadcast_cell_targets(
+    targets: Vec<mgmt_proto::BroadcastCellTarget>,
+) -> Result<Option<Vec<crate::broadcast::CellTarget>>, Status> {
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    targets
+        .into_iter()
+        .map(|target| {
+            let cells = target
+                .cell_ids
+                .into_iter()
+                .map(broadcast_cell_id)
+                .collect::<Result<Vec<_>, Status>>()?;
+            Ok(crate::broadcast::CellTarget {
+                node: crate::base_station::BaseStationId(target.base_station_id),
+                cells,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()
+        .map(Some)
+}
+
+/// The proto CMAS enums are the TIA-1149-0 values plus one, with zero unspecified.
+fn cmas_field(value: i32, field: &'static str) -> Result<u8, Status> {
+    u8::try_from(value)
+        .ok()
+        .and_then(|v| v.checked_sub(1))
+        .ok_or_else(|| MSC.invalid_field(field, "A value is required"))
+}
+
+impl MscManagementServiceImpl {
+    async fn submit_broadcast(
+        &self,
+        request: crate::broadcast::BroadcastRequest,
+    ) -> Result<Response<mgmt_proto::SendBroadcastResponse>, Status> {
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        self.mgmt_tx
+            .send(crate::management::PendingControlRequest::SendBroadcast {
+                request,
+                response_tx,
+            })
+            .await
+            .map_err(|_| MSC.stopping())?;
+        let accepted = response_rx
+            .await
+            .map_err(|_| MSC.stopping())?
+            .map_err(ManagementError::into_status)?;
+        Ok(Response::new(mgmt_proto::SendBroadcastResponse {
+            broadcast_id: accepted.id.to_string(),
+            message_id: u32::from(accepted.message_id),
+        }))
+    }
+}
+
+/// The 12-bit cell and 4-bit sector of a Cell Identifier with discriminator
+/// '0000 0010' (A.S0014-D §4.2.17).
+const CELL_SECTOR_BITS: u32 = 4;
+const DEFAULT_CMAS_EXPIRES_MINUTES: u32 = 60;
+const SECTOR_MASK: u32 = 0x0f;
+const MAX_CELL_SECTOR: u32 = 0xffff;
+
+fn broadcast_cell_id(value: u32) -> Result<cdma_ios::CellId, Status> {
+    if value > MAX_CELL_SECTOR || value >> CELL_SECTOR_BITS == 0 {
+        return Err(MSC.invalid_field("cell_ids", "A cell ID must be 0x0010 to 0xFFFF"));
+    }
+    Ok(cdma_ios::CellId {
+        cell: (value >> CELL_SECTOR_BITS) as u16,
+        sector: (value & SECTOR_MASK) as u8,
+    })
+}
+
 #[tonic::async_trait]
 impl MscManagementService for MscManagementServiceImpl {
     async fn list_base_stations(
@@ -202,6 +274,7 @@ impl MscManagementService for MscManagementServiceImpl {
                         mcc_digits: cell.mcc_digits,
                         imsi_11_12_digits: cell.imsi_11_12_digits,
                         in_service: cell.in_service,
+                        reg_prd: cell.reg_prd.map(u32::from),
                     })
                     .collect(),
                 status_detail: summary.status_detail,
@@ -307,6 +380,7 @@ impl MscManagementService for MscManagementServiceImpl {
         self.mgmt_tx
             .send(crate::management::PendingControlRequest::SendSms {
                 request: crate::sms::SmsSendRequest {
+                    options: inner.options.map(Box::new),
                     message_idempotency_key: inner.message_idempotency_key,
                     originating_number: inner.originating_number,
                     text: inner.text,
@@ -399,6 +473,117 @@ impl MscManagementService for MscManagementServiceImpl {
         }))
     }
 
+    async fn send_broadcast(
+        &self,
+        request: Request<mgmt_proto::SendBroadcastRequest>,
+    ) -> Result<Response<mgmt_proto::SendBroadcastResponse>, Status> {
+        let inner = request.into_inner();
+        let service_category = u16::try_from(inner.service_category)
+            .ok()
+            .filter(|category| *category != 0)
+            .ok_or_else(|| {
+                MSC.invalid_field(
+                    "service_category",
+                    "The service category must be 1 to 65535",
+                )
+            })?;
+        let language = u8::try_from(inner.language)
+            .map_err(|_| MSC.invalid_field("language", "Unknown language"))?;
+        let priority = u8::try_from(inner.priority)
+            .ok()
+            .filter(|priority| *priority <= cdma_common::sms_broadcast::priority::EMERGENCY)
+            .ok_or_else(|| MSC.invalid_field("priority", "Unknown priority"))?;
+        let cells = broadcast_cell_targets(inner.cells)?;
+        self.submit_broadcast(crate::broadcast::BroadcastRequest {
+            service_category,
+            language,
+            priority,
+            text: inner.text,
+            call_back_number: inner.call_back_number,
+            cells,
+            repeat: inner.repeat.map(|repeat| crate::broadcast::RepeatPolicy {
+                count: repeat.count,
+                interval_secs: repeat.interval_secs,
+            }),
+            cmas: None,
+        })
+        .await
+    }
+
+    async fn send_cmas_alert(
+        &self,
+        request: Request<mgmt_proto::SendCmasAlertRequest>,
+    ) -> Result<Response<mgmt_proto::SendBroadcastResponse>, Status> {
+        let inner = request.into_inner();
+        let service_category = u16::try_from(inner.alert_class)
+            .ok()
+            .filter(|class| cdma_common::sms_broadcast::service_category::is_cmas(*class))
+            .ok_or_else(|| MSC.invalid_field("alert_class", "A CMAS alert class is required"))?;
+        let language = u8::try_from(inner.language)
+            .map_err(|_| MSC.invalid_field("language", "Unknown language"))?;
+        let category = cdma_common::cmas::CmaeCategory {
+            category: cmas_field(inner.category, "category")?,
+            response_type: cmas_field(inner.response_type, "response_type")?,
+            severity: cmas_field(inner.severity, "severity")?,
+            urgency: cmas_field(inner.urgency, "urgency")?,
+            certainty: cmas_field(inner.certainty, "certainty")?,
+        };
+        let cells = broadcast_cell_targets(inner.cells)?;
+        self.submit_broadcast(crate::broadcast::BroadcastRequest {
+            service_category,
+            language,
+            priority: cdma_common::sms_broadcast::priority::EMERGENCY,
+            text: inner.text,
+            call_back_number: None,
+            cells,
+            repeat: inner.repeat.map(|repeat| crate::broadcast::RepeatPolicy {
+                count: repeat.count,
+                interval_secs: repeat.interval_secs,
+            }),
+            cmas: Some(crate::broadcast::CmasFields {
+                category,
+                expires_minutes: inner
+                    .expires_minutes
+                    .unwrap_or(DEFAULT_CMAS_EXPIRES_MINUTES),
+            }),
+        })
+        .await
+    }
+
+    async fn cancel_broadcast(
+        &self,
+        request: Request<mgmt_proto::CancelBroadcastRequest>,
+    ) -> Result<Response<()>, Status> {
+        let id = uuid::Uuid::parse_str(&request.into_inner().broadcast_id)
+            .map_err(|_| MSC.invalid_field("broadcast_id", "The broadcast ID must be a UUID"))?;
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        self.mgmt_tx
+            .send(crate::management::PendingControlRequest::CancelBroadcast { id, response_tx })
+            .await
+            .map_err(|_| MSC.stopping())?;
+        response_rx
+            .await
+            .map_err(|_| MSC.stopping())?
+            .map_err(ManagementError::into_status)?;
+        Ok(Response::new(()))
+    }
+
+    async fn list_broadcasts(
+        &self,
+        _: Request<()>,
+    ) -> Result<Response<mgmt_proto::BroadcastList>, Status> {
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        self.mgmt_tx
+            .send(crate::management::PendingControlRequest::ListBroadcasts { response_tx })
+            .await
+            .map_err(|_| MSC.stopping())?;
+        let broadcasts = response_rx
+            .await
+            .map_err(|_| MSC.stopping())?
+            .map_err(ManagementError::into_status)?;
+        Ok(Response::new(mgmt_proto::BroadcastList { broadcasts }))
+    }
+
     async fn release_call(
         &self,
         request: Request<mgmt_proto::ReleaseCallRequest>,
@@ -418,6 +603,33 @@ impl MscManagementService for MscManagementServiceImpl {
         }
     }
 
+    async fn set_message_waiting(
+        &self,
+        request: Request<mgmt_proto::SetMessageWaitingRequest>,
+    ) -> Result<Response<mgmt_proto::SetMessageWaitingResponse>, Status> {
+        let request = request.into_inner();
+        let subscriber_id =
+            uuid::Uuid::parse_str(&request.subscriber_id).map_err(|_| subscriber_id_invalid())?;
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        self.mgmt_tx
+            .send(
+                crate::management::PendingControlRequest::SetMessageWaiting {
+                    subscriber_id,
+                    count: request.count,
+                    response_tx,
+                },
+            )
+            .await
+            .map_err(|_| MSC.stopping())?;
+        let notified = response_rx
+            .await
+            .map_err(|_| MSC.stopping())?
+            .map_err(ManagementError::into_status)?;
+        Ok(Response::new(mgmt_proto::SetMessageWaitingResponse {
+            notified,
+        }))
+    }
+
     async fn list_calls(&self, _: Request<()>) -> Result<Response<CallList>, Status> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         self.mgmt_tx
@@ -429,7 +641,27 @@ impl MscManagementService for MscManagementServiceImpl {
             .map_err(|_| MSC.stopping())?
             .map_err(ManagementError::into_status)?;
         Ok(Response::new(CallList {
-            call_ids: snapshots.iter().map(|s| s.id.0.to_string()).collect(),
+            call_ids: snapshots
+                .iter()
+                .map(|entry| entry.snapshot.id.0.to_string())
+                .collect(),
+            calls: snapshots
+                .iter()
+                .map(|entry| {
+                    let view = entry.supplementary.as_ref();
+                    CallInfo {
+                        call_id: entry.snapshot.id.0.to_string(),
+                        subscriber_id: entry.subscriber_id.map(|id| id.to_string()),
+                        state: view
+                            .map_or(events_proto::v1::SupplementaryCallState::TwoWay, |view| {
+                                view.state
+                            }) as i32,
+                        selected_party: view.and_then(|view| view.selected_party.clone()),
+                        held_party: view.and_then(|view| view.held_party.clone()),
+                        waiting_party: view.and_then(|view| view.waiting_party.clone()),
+                    }
+                })
+                .collect(),
         }))
     }
 }

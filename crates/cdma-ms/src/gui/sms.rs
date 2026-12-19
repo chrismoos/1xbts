@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use cdma_common::error::Error;
+use cdma_common::sms_broadcast::service_category;
 use cdma_ms::ms::MsEvent;
 
 pub(super) const NOTIFICATION_DURATION: Duration = Duration::from_secs(6);
@@ -166,6 +167,7 @@ impl Mailbox {
             MsEvent::SmsReceived {
                 originating_number,
                 text,
+                ..
             } => {
                 self.messages.push(Message {
                     peer: originating_number.clone(),
@@ -176,6 +178,22 @@ impl Mailbox {
                 });
                 self.notification =
                     Some((format!("New SMS from {originating_number}"), Instant::now()));
+                self.save();
+            }
+            MsEvent::BroadcastReceived {
+                service_category,
+                text,
+                ..
+            } => {
+                let sender = broadcast_sender(*service_category);
+                self.messages.push(Message {
+                    peer: sender.clone(),
+                    text: text.clone(),
+                    is_outgoing: false,
+                    timestamp_secs: chrono::Utc::now().timestamp(),
+                    status: MessageStatus::Received,
+                });
+                self.notification = Some((format!("{sender}: {text}"), Instant::now()));
                 self.save();
             }
             MsEvent::SmsCauseCode { error_class } => self.finish(if *error_class == 0 {
@@ -197,6 +215,18 @@ impl Mailbox {
                 self.error = Some(format!("Cannot save SMS history: {error}"));
             }
         }
+    }
+}
+
+fn broadcast_sender(category: u16) -> String {
+    match category {
+        service_category::CMAS_PRESIDENTIAL => "Presidential Alert".into(),
+        service_category::CMAS_EXTREME => "Extreme Threat".into(),
+        service_category::CMAS_SEVERE => "Severe Threat".into(),
+        service_category::CMAS_AMBER => "AMBER Alert".into(),
+        service_category::CMAS_TEST => "CMAS Test Message".into(),
+        service_category::EMERGENCY_BROADCASTS => "Emergency Broadcast".into(),
+        other => format!("Broadcast 0x{other:04X}"),
     }
 }
 
@@ -224,10 +254,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cmas_broadcast_is_listed_and_announced() {
+        let mut mailbox = Mailbox::default();
+        mailbox.on_event(&MsEvent::BroadcastReceived {
+            priority: 3,
+            message_id: 26,
+            zone_id: 0,
+            service_category: service_category::CMAS_TEST,
+            language: 1,
+            text: "TEST DISREGARD".into(),
+            cmas: None,
+        });
+        assert_eq!(mailbox.messages.len(), 1);
+        assert_eq!(mailbox.messages[0].peer, "CMAS Test Message");
+        assert_eq!(mailbox.messages[0].text, "TEST DISREGARD");
+        assert!(!mailbox.messages[0].is_outgoing);
+        assert_eq!(
+            mailbox.notification.as_ref().map(|(text, _)| text.as_str()),
+            Some("CMAS Test Message: TEST DISREGARD")
+        );
+    }
+
+    #[test]
     fn received_and_sent_messages_share_history_without_false_delivery() {
         let mut mailbox = Mailbox::default();
         mailbox.queue("22222".into(), "hello".into()).unwrap();
         mailbox.on_event(&MsEvent::SmsReceived {
+            encoding: Some(2),
+            concat: None,
+            teleservice_id: cdma_common::sms::TELESERVICE_WMT,
             originating_number: "33333".into(),
             text: "reply".into(),
         });

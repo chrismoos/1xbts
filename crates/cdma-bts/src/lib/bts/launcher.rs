@@ -270,6 +270,10 @@ pub fn apply_derived_channel_overhead(bts_config: &mut BtsNodeConfig) {
     if bts_config.overhead.band_class.is_none() {
         bts_config.overhead.band_class = Some(derived_band_class);
     }
+    if bts_config.overhead.prat.is_none() {
+        bts_config.overhead.prat =
+            super::prat_for_paging_rate(bts_config.runtime.downlink.paging.data_rate_bps);
+    }
 }
 
 pub fn build_bts_launch_parts(
@@ -281,6 +285,16 @@ pub fn build_bts_launch_parts(
     bts_config.runtime.overhead.auth_mode = initial_auth_mode;
     let global_challenge = Arc::new(GlobalChallenge::with_auth(initial_auth_mode));
     bts_config.runtime.overhead.p_rev_in_use = bts_config.overhead.p_rev;
+    if bts_config.runtime.downlink.resolve_quick_paging() {
+        warn!(
+            "BTS config: the extended_system_parameters qpch_* keys are deprecated. Move them to runtime.downlink.quick_paging"
+        );
+    }
+    bts_config
+        .runtime
+        .downlink
+        .quick_paging
+        .validate_p_rev(bts_config.overhead.p_rev)?;
 
     let reverse_rx_plan = resolve_reverse_rx_plan(&bts_config)?;
     let hrpd_rx_overhead = if bts_config.evdo.enabled {
@@ -461,6 +475,8 @@ pub fn build_bts_launch_parts(
     let _ = cdma_freq; // legacy CDMA_FREQ field still used in overhead encoding
     let mut paging_settings = bts_config.runtime.downlink.paging.clone();
     super::settings::resolve_band_specific_paging(&mut paging_settings, channel_plan.band_class)?;
+    super::settings::resolve_global_redirection(&mut paging_settings, &channel_plan)?;
+    super::settings::resolve_neighbor_and_channel_lists(&mut paging_settings, &channel_plan)?;
     info!(
         "paging overhead: band_class={} BASE_CLASS={} EXT_NGHBR_LST={} schedule={:?}",
         channel_plan.band_class.field_value(),
@@ -497,7 +513,7 @@ pub fn build_bts_launch_parts(
                 lp_sec: 0,
                 ltm_off: bts_config.overhead.ltm_off,
                 daylt: bts_config.overhead.daylt,
-                prat: bts_config.overhead.prat,
+                prat: bts_config.overhead.prat.unwrap_or_default(),
                 cdma_freq,
                 ext_cdma_freq,
                 sr1_bcch_non_td_incl: false,
@@ -553,6 +569,14 @@ pub fn build_bts_launch_parts(
                 "BTS overhead: the neighbor list is set in the BTS configuration, so neighbor lists from the BSC are ignored"
             );
         }
+        if let Some(planner) = super::qpch_planner::QpchPlanner::new(
+            &bts_config.runtime.downlink.quick_paging,
+            overhead.max_slot_cycle_index,
+            cdma_common::consts::SR1_CHIP_RATE_HZ,
+            handle.qpch_plans.clone(),
+        ) {
+            state.set_qpch_planner(planner);
+        }
         state.set_managed_overhead(super::managed_overhead::ManagedOverheadState::new(
             channel_plan.band_class.field_value(),
             channel_plan.cdma_channel,
@@ -573,6 +597,16 @@ pub fn build_bts_launch_parts(
         paging_state.clone(),
     );
     lac_layer.set_paging_supplier(paging_supplier);
+    lac_layer.set_paging_rate(bts_config.runtime.downlink.paging.data_rate_bps);
+    lac_layer.set_paging_occupancy(handle.paging_occupancy.clone());
+    if bts_config.runtime.downlink.quick_paging.enabled {
+        let paging_state = paging_state.clone();
+        lac_layer.set_fpch_frame_tick(Box::new(move |frame_chip| {
+            paging_state
+                .lock()
+                .qpch_frame_tick(frame_chip, cdma_common::consts::SR1_CHIP_RATE_HZ);
+        }));
+    }
     info!("BTS-local paging supplier installed on LAC layer");
 
     let resource_controller = Arc::new(

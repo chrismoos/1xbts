@@ -6,6 +6,8 @@ use std::fmt::{Display, Formatter};
 pub mod a1_message;
 /// `FemtoInterfaceMsg` A1-over-SIP body codec (3GPP2 X.S0059-200 §8.1.1.2).
 pub mod femto_interface_msg;
+/// Conversion between A1 MS Information Records and air information record lists.
+pub mod info_records;
 /// A1 call-control procedures (origination, paging, assignment, release).
 pub mod procedures;
 
@@ -103,6 +105,7 @@ pub use typed::{
     BaseStationChallengeMessage,
     BaseStationChallengeResponseMessage,
     BearerFormatEntry,
+    BroadcastAddress,
     BsServiceRequestMessage,
     BsServiceResponseMessage,
     CAUSE_AUTHENTICATION_FAILURE,
@@ -127,6 +130,10 @@ pub use typed::{
     EncryptionInformation,
     EncryptionParameter,
     ExtendedHandoffDirectionParameters,
+    FeatureNotificationAckMessage,
+    FeatureNotificationMessage,
+    FlashWithInformationAckMessage,
+    FlashWithInformationMessage,
     HandoffCdmaServingOneWayDelay,
     HandoffCellIdentifier,
     HandoffCellIdentifierList,
@@ -151,6 +158,7 @@ pub use typed::{
     Is2000MobileCapabilities,
     Is2000NonNegotiableServiceConfigurationRecord,
     Is2000PhysicalChannelType,
+    Is2000RedirectionRecord,
     Is2000ServiceConfigurationRecord,
     Layer3Information,
     LocationAreaIdentification,
@@ -183,6 +191,8 @@ pub use typed::{
     RejectCause,
     RfChannelIdentity,
     ServiceOption,
+    ServiceRedirectionInfo,
+    ServiceRedirectionMessage,
     Sid,
     Signal,
     SlotCycleIndex,
@@ -235,6 +245,8 @@ pub enum MessageType {
     BaseStationChallenge = 0x28,
     BaseStationChallengeResponse = 0x29,
     SsdUpdateResponse = 0x2a,
+    FlashWithInformation = 0x2b,
+    FlashWithInformationAck = 0x2c,
     HandoffRequired = 0x40,
     HandoffRequest = 0x41,
     HandoffRequestAcknowledge = 0x42,
@@ -251,6 +263,9 @@ pub enum MessageType {
     AddsDeliver = 0x4c,
     AddsDeliverAck = 0x4d,
     AddsTransferAck = 0x4e,
+    FeatureNotification = 0x4f,
+    FeatureNotificationAck = 0x50,
+    ServiceRedirection = 0x51,
 }
 
 impl MessageType {
@@ -285,6 +300,8 @@ impl MessageType {
             0x28 => Ok(Self::BaseStationChallenge),
             0x29 => Ok(Self::BaseStationChallengeResponse),
             0x2a => Ok(Self::SsdUpdateResponse),
+            0x2b => Ok(Self::FlashWithInformation),
+            0x2c => Ok(Self::FlashWithInformationAck),
             0x40 => Ok(Self::HandoffRequired),
             0x41 => Ok(Self::HandoffRequest),
             0x42 => Ok(Self::HandoffRequestAcknowledge),
@@ -300,6 +317,9 @@ impl MessageType {
             0x4c => Ok(Self::AddsDeliver),
             0x4d => Ok(Self::AddsDeliverAck),
             0x4e => Ok(Self::AddsTransferAck),
+            0x4f => Ok(Self::FeatureNotification),
+            0x50 => Ok(Self::FeatureNotificationAck),
+            0x51 => Ok(Self::ServiceRedirection),
             other => Err(Error::UnknownMessageType(other)),
         }
     }

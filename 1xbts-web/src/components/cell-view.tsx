@@ -20,6 +20,9 @@ export interface TxMetrics {
   synthPilotUs?: number;
   synthSyncUs?: number;
   synthPagingUs?: number;
+  synthQpchUs?: number;
+  qpchMissedPlans?: number;
+  pagingOccupancy?: number;
   synthSpreadUs?: number;
   syncFragmentsSent?: number;
   pagingFragmentsSent?: number;
@@ -77,6 +80,7 @@ export interface RadioMetrics {
 }
 
 const RT_RATIO_WARN = 1.5;
+const PAGING_OCCUPANCY_WARN = 0.9;
 
 // C.S0005 ZONE_TIMER codes, in minutes.
 const ZONE_TIMER_MINUTES = [1, 2, 5, 10, 20, 30, 45, 60];
@@ -684,6 +688,7 @@ export function DiagnosticsSection({ metrics }: { metrics: RadioMetrics | null }
     { label: "Pilot", value: tx?.synthPilotUs ?? 0, className: "bg-accent-green" },
     { label: "Sync", value: tx?.synthSyncUs ?? 0, className: "bg-accent-amber" },
     { label: "Paging", value: tx?.synthPagingUs ?? 0, className: "bg-accent-blue" },
+    ...(tx?.synthQpchUs ? [{ label: "Quick paging", value: tx.synthQpchUs, className: "bg-accent-blue" }] : []),
     { label: "Spreading", value: tx?.synthSpreadUs ?? 0, className: "bg-accent-purple" },
   ];
   const synthTotal = synth.reduce((sum, part) => sum + part.value, 0);
@@ -697,6 +702,12 @@ export function DiagnosticsSection({ metrics }: { metrics: RadioMetrics | null }
             <Chip tone={(tx?.rtRatio ?? 0) >= RT_RATIO_WARN ? "ok" : "warn"}>TX {tx?.rtRatio?.toFixed(1) ?? "—"}×</Chip>
             <Chip tone={(rx?.rtRatio ?? 0) >= RT_RATIO_WARN ? "ok" : "warn"}>RX {rx?.rtRatio?.toFixed(1) ?? "—"}×</Chip>
             {faults > 0 && <Chip tone="bad">{faults} radio faults</Chip>}
+            {(tx?.qpchMissedPlans ?? 0) > 0 && <Chip tone="warn">{tx?.qpchMissedPlans} QPCH slots all on</Chip>}
+            {tx?.pagingOccupancy != null && (
+              <Chip tone={tx.pagingOccupancy >= PAGING_OCCUPANCY_WARN ? "warn" : "ok"}>
+                Paging {(tx.pagingOccupancy * 100).toFixed(0)}% full
+              </Chip>
+            )}
           </>
         ) : (
           "waiting for metrics"

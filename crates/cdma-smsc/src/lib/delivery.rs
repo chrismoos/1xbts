@@ -91,6 +91,7 @@ mod tests {
             text: "hello".into(),
             teleservice_id: None,
             raw_user_data: None,
+            ..Default::default()
         }
     }
 
@@ -150,6 +151,7 @@ mod tests {
             attempt_id: uuid::Uuid::new_v4().to_string(),
             result: 99,
             detail: None,
+            ..Default::default()
         };
         assert!(matches!(
             AttemptResult::from_outcome(&outcome),

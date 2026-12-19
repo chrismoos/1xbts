@@ -45,6 +45,7 @@ pub struct SmsRequest {
 
 fn sms_target_address_matches_mobile(ms: &MobileStation, target: &MsAddress) -> bool {
     match target {
+        MsAddress::Broadcast { .. } => false,
         MsAddress::Esn(esn) => {
             ms.esn == Some(*esn) || matches!(ms.fwd_address, MsAddress::Esn(v) if v == *esn)
         }
@@ -264,7 +265,7 @@ impl SmsService {
         let sms_bytes = if let Some(ref raw) = sms_req.raw_payload {
             raw.clone()
         } else {
-            air_sms::encode_sms_deliver(&sms_req.originating_number, &sms_req.text, tl_message_id)
+            air_sms::encode_sms_deliver(&sms_req.originating_number, &sms_req.text, tl_message_id)?
         };
 
         let data_burst = ForwardDataBurstMessage {
@@ -356,12 +357,18 @@ impl Bsc {
         originating_subscriber_id: Option<Uuid>,
         channel_label: &str,
     ) -> Option<DecodedMoSms> {
-        let decoded = match air_sms::decode_mo_sms(fields) {
-            Some(d) => d,
-            None => {
-                warn!("BSC: {} MO SMS decode failed", channel_label);
-                return None;
-            }
+        let Some(decoded) = air_sms::decode_mo_sms(fields) else {
+            info!("BSC: {channel_label} relaying SMS transport payload without a decoded Submit");
+            return Some(DecodedMoSms {
+                originating_number: originating_number.to_string(),
+                originating_subscriber_id,
+                destination_number: String::new(),
+                text: String::new(),
+                teleservice_id: 0,
+                message_type: 0,
+                message_id: 0,
+                reply_seq: None,
+            });
         };
 
         info!(
@@ -373,14 +380,6 @@ impl Bsc {
             decoded.message_type,
             decoded.message_id,
         );
-
-        if decoded.destination_number.is_empty() {
-            warn!(
-                "BSC: {} MO SMS has no destination number, cannot route",
-                channel_label
-            );
-            return None;
-        }
 
         Some(DecodedMoSms {
             originating_number: originating_number.to_string(),
@@ -586,7 +585,7 @@ impl Bsc {
         let sms_bytes = if let Some(ref raw) = sms_req.raw_payload {
             raw.clone()
         } else {
-            air_sms::encode_sms_deliver(&sms_req.originating_number, &sms_req.text, tl_message_id)
+            air_sms::encode_sms_deliver(&sms_req.originating_number, &sms_req.text, tl_message_id)?
         };
 
         let data_burst = ForwardDataBurstMessage {
@@ -608,6 +607,42 @@ impl Bsc {
 }
 
 impl Bsc {
+    /// Sends a paged SMS on the mobile's traffic channel when it has one,
+    /// cancelling the page. Returns the page when the mobile is not on a
+    /// traffic channel or the send fails.
+    pub(crate) fn deliver_paged_sms_on_traffic(
+        &mut self,
+        pending: PendingPage,
+    ) -> Option<PendingPage> {
+        self.forward_signaling_traffic_channel(&pending.fwd_address)?;
+        info!(
+            "BSC: {} is on a traffic channel, sending its paged SMS there",
+            format_ms_address(&pending.fwd_address)
+        );
+        self.clear_pending_page_records_for(&pending.page_address);
+        match self.send_sms_data_burst_auto(&pending.fwd_address, &pending.sms) {
+            Ok(super::ForwardSignalingRoute::SentOnTraffic { .. }) => None,
+            Ok(super::ForwardSignalingRoute::NeedsPaging) => Some(pending),
+            Err(e) => {
+                warn!("BSC: failed to send paged SMS on traffic: {e}");
+                Some(pending)
+            }
+        }
+    }
+
+    /// Moves an SMS page still out for `addr` onto its traffic channel.
+    pub(crate) fn move_sms_page_to_traffic(&mut self, addr: &MsAddress) {
+        if self.forward_signaling_traffic_channel(addr).is_none() {
+            return;
+        }
+        let Some(pending) = self.paging.take_matching_sms_page_for_access(addr) else {
+            return;
+        };
+        if let Some(pending) = self.deliver_paged_sms_on_traffic(pending) {
+            self.paging.restore_sms_page(pending);
+        }
+    }
+
     pub(crate) fn handle_sms_request(&mut self, sms_req: SmsRequest) {
         use super::ForwardSignalingRoute;
 
@@ -874,7 +909,7 @@ impl Bsc {
             return;
         };
 
-        let reply_seq = sms.reply_seq.unwrap_or(0);
+        let reply_seq = sms.reply_seq;
         let packet_mobile = self.mobiles.get_by_walsh(cell, walsh_code).filter(|ms| {
             ms.traffic_channel
                 .as_ref()
@@ -887,7 +922,9 @@ impl Bsc {
             self.send_traffic_mo_sms_to_msc(cell, walsh_code, fields);
         }
 
-        self.send_traffic_sms_cause_code(cell, walsh_code, ack_seq, reply_seq, 0, None);
+        if let Some(reply_seq) = reply_seq {
+            self.send_traffic_sms_cause_code(cell, walsh_code, ack_seq, reply_seq, 0, None);
+        }
     }
 
     fn send_traffic_sms_cause_code(

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::global_challenge::GlobalChallenge;
 use super::managed_overhead::{ManagedOverheadState, ManagedOverheadUpdate};
+use super::qpch_planner::{QpchPlanner, SlotAddresses};
 
 use log::{debug, info, trace, warn};
 use parking_lot::Mutex;
@@ -31,6 +32,7 @@ struct PendingAccessAck {
 
 const PENDING_PAGE_RECORD_ASSIGNED_SLOT_ATTEMPTS: u16 = 4;
 const PENDING_PAGE_RECORD_FAILURE_GUARD_MS: u64 = 10_000;
+const ESN_HASH_FALLBACK_CAPACITY: usize = 4096;
 
 /// Outcome of `queue_directed_pch`. `Oversize` means the encapsulated F-PCH
 /// capsule would not fit in the 8-bit MSG_LENGTH field.
@@ -62,7 +64,13 @@ pub struct PendingPageRecord {
     pub page_address: MsPageAddress,
     pub remaining_assigned_slot_attempts: u16,
     pub correlation_id: Option<u32>,
+    /// ESN of a mobile with an undecodable IMSI_S. Some handsets hash the ESN
+    /// instead of IMSI_O for their paging slot and QPCH indicators when their
+    /// IMSI is not programmed, so the record is also sent in that slot.
+    esn_hash_key: Option<u32>,
     exhausted_at_chip: Option<u64>,
+    /// Frame chip at which the record was queued, set when the QPCH is on.
+    queued_at_chip: Option<u64>,
 }
 
 impl PendingPageRecord {
@@ -80,7 +88,9 @@ impl PendingPageRecord {
             page_address,
             remaining_assigned_slot_attempts: PENDING_PAGE_RECORD_ASSIGNED_SLOT_ATTEMPTS,
             correlation_id,
+            esn_hash_key: None,
             exhausted_at_chip: None,
+            queued_at_chip: None,
         }
     }
 }
@@ -157,6 +167,12 @@ pub struct PagingSupplierState {
     /// Global-challenge RAND broadcast in the Access Parameters Message when AUTH is enabled.
     global_challenge: Option<Arc<GlobalChallenge>>,
     managed_overhead: ManagedOverheadState,
+    pub broadcast: super::broadcast::BroadcastQueue,
+    qpch: Option<QpchPlanner>,
+    last_frame_chip: u64,
+    /// ESN learned from access probes, keyed by an IMSI_S that has no digit
+    /// form.
+    esn_hash_fallback: HashMap<(u32, u16), u32>,
 }
 
 impl PagingSupplierState {
@@ -189,7 +205,150 @@ impl PagingSupplierState {
             pch_transmit_tx: None,
             global_challenge: None,
             managed_overhead: ManagedOverheadState::default(),
+            broadcast: super::broadcast::BroadcastQueue::new(),
+            qpch: None,
+            last_frame_chip: 0,
+            esn_hash_fallback: HashMap::new(),
         }
+    }
+
+    pub fn set_qpch_planner(&mut self, planner: QpchPlanner) {
+        self.qpch = Some(planner);
+    }
+
+    /// Records the ESN a mobile sent with its IMSI_S so pages to an IMSI_S
+    /// with no digit form are also sent in the ESN slot.
+    pub fn learn_mobile_identity(&mut self, imsi_m_s1: u32, imsi_m_s2: u16, esn: u32) {
+        let key = (imsi_m_s1, imsi_m_s2);
+        if cdma_common::paging::imsi_s_to_digits_checked(imsi_m_s1, imsi_m_s2).is_some() {
+            self.esn_hash_fallback.remove(&key);
+        } else if self.esn_hash_fallback.contains_key(&key)
+            || self.esn_hash_fallback.len() < ESN_HASH_FALLBACK_CAPACITY
+        {
+            self.esn_hash_fallback.insert(key, esn);
+        }
+    }
+
+    /// Queues a page record for its assigned slots.
+    pub fn push_page_record(&mut self, mut record: PendingPageRecord) {
+        if let MsPageAddress::ImsiS {
+            imsi_m_s1,
+            imsi_m_s2,
+            ..
+        } = record.page_address
+            && let Some(&esn) = self.esn_hash_fallback.get(&(imsi_m_s1, imsi_m_s2))
+            && cdma_common::paging::pgslot_for_hash_key(esn)
+                != cdma_common::paging::compute_pgslot(imsi_m_s1, imsi_m_s2)
+        {
+            record.esn_hash_key = Some(esn);
+            record.remaining_assigned_slot_attempts *= 2;
+        }
+        if self.qpch.is_some() {
+            record.queued_at_chip = Some(self.last_frame_chip);
+        }
+        self.pending_page_records.push(record);
+    }
+
+    /// Called for every Paging Channel frame. Commits the QPCH plan of the
+    /// paging slot that starts seven frames later.
+    pub fn qpch_frame_tick(&mut self, frame_chip: u64, chip_rate_hz: u64) {
+        self.last_frame_chip = frame_chip;
+        let Some(slot) = self
+            .qpch
+            .as_mut()
+            .and_then(|qpch| qpch.commit_due(frame_chip))
+        else {
+            return;
+        };
+        let max_sci = self
+            .qpch
+            .as_ref()
+            .map_or(0, QpchPlanner::max_slot_cycle_index);
+        let addresses = self.addresses_for_slot(slot, max_sci, chip_rate_hz);
+        let broadcast = self.broadcast.is_busy();
+        if let Some(qpch) = self.qpch.as_mut() {
+            let plan = qpch.build_plan(slot, &addresses, broadcast);
+            qpch.commit(slot, plan);
+        }
+    }
+
+    /// Whether a page record queued after the QPCH commit point of the slot
+    /// at `slot_start_chip` missed that slot's indicators.
+    fn page_record_is_late(&self, record: &PendingPageRecord, slot_start_chip: u64) -> bool {
+        let Some(qpch) = self.qpch.as_ref() else {
+            return false;
+        };
+        record
+            .queued_at_chip
+            .is_some_and(|queued| queued > qpch.commit_chip(slot_start_chip))
+    }
+
+    /// The mobiles addressed in the paging slot at `slot_start_chip`. The
+    /// QPCH plan and the General Page Message both select pages by slot with
+    /// `is_assigned_slot`, so they agree on the set.
+    pub fn addresses_for_slot(
+        &self,
+        slot_start_chip: u64,
+        max_sci: u8,
+        chip_rate_hz: u64,
+    ) -> SlotAddresses {
+        let mut addresses = SlotAddresses::default();
+        let add = |address: Option<&MsAddress>, addresses: &mut SlotAddresses| match address {
+            Some(MsAddress::ImsiS {
+                imsi_m_s1,
+                imsi_m_s2,
+            })
+            | Some(MsAddress::ImsiClass0 {
+                imsi_m_s1,
+                imsi_m_s2,
+                ..
+            }) => addresses
+                .hash_keys
+                .push(cdma_common::paging::hash_key(*imsi_m_s1, *imsi_m_s2)),
+            _ => addresses.unhashable = true,
+        };
+        for pending in &self.pending_page_records {
+            if pending.exhausted_at_chip.is_some()
+                || !pending_page_record_active_in_slot(
+                    pending,
+                    slot_start_chip,
+                    max_sci,
+                    chip_rate_hz,
+                )
+            {
+                continue;
+            }
+            // A handset that hashes its ESN for the paging slot may not use
+            // IMSI_O for its QPCH indicators either, so its slots turn every
+            // indicator on.
+            match page_record_hash_keys_in_slot(pending, slot_start_chip, max_sci, chip_rate_hz) {
+                Some(keys) if pending.esn_hash_key.is_none() => {
+                    addresses.hash_keys.extend(keys.into_iter().flatten())
+                }
+                _ => addresses.unhashable = true,
+            }
+        }
+        for request in &self.pending_directed_sdus {
+            if sent_in_assigned_slot(request.mcsb.message_id)
+                && self.directed_sdu_active_in_slot(request, slot_start_chip, max_sci, chip_rate_hz)
+            {
+                add(request.mcsb.address.as_ref(), &mut addresses);
+            }
+        }
+        for pending in self.pending_retries.values() {
+            let in_slot = pending.pgslot.is_some_and(|pgslot| {
+                cdma_common::paging::is_assigned_slot(
+                    slot_start_chip,
+                    pgslot,
+                    max_sci,
+                    chip_rate_hz,
+                )
+            });
+            if in_slot && pending.retry_count < self.retry_config.max_retries {
+                add(pending.data_request.mcsb.address.as_ref(), &mut addresses);
+            }
+        }
+        addresses
     }
 
     pub fn set_managed_overhead(&mut self, managed: ManagedOverheadState) {
@@ -566,7 +725,7 @@ impl PagingSupplierState {
         max_sci: u8,
         chip_rate_hz: u64,
     ) -> bool {
-        if request.mcsb.message_id != MessageId::StatusRequest {
+        if !sent_in_assigned_slot(request.mcsb.message_id) {
             return true;
         }
         let Some(addr) = request.mcsb.address.as_ref() else {
@@ -629,6 +788,14 @@ impl PagingSupplierState {
     }
 }
 
+/// Unsolicited messages to an idle mobile, sent in its paging slot like a page.
+fn sent_in_assigned_slot(message_id: MessageId) -> bool {
+    matches!(
+        message_id,
+        MessageId::StatusRequest | MessageId::FeatureNotification | MessageId::ServiceRedirection
+    )
+}
+
 /// Compute the MS's paging slot from its address, if possible.
 fn pgslot_from_address(addr: &MsAddress) -> Option<u16> {
     match addr {
@@ -641,7 +808,7 @@ fn pgslot_from_address(addr: &MsAddress) -> Option<u16> {
             imsi_m_s2,
             ..
         } => Some(cdma_common::paging::compute_pgslot(*imsi_m_s1, *imsi_m_s2)),
-        MsAddress::Esn(_) => None,
+        MsAddress::Esn(_) | MsAddress::Broadcast { .. } => None,
     }
 }
 
@@ -651,17 +818,38 @@ fn pending_page_record_active_in_slot(
     max_sci: u8,
     chip_rate_hz: u64,
 ) -> bool {
-    match &pending.page_address {
-        MsPageAddress::ImsiS {
-            imsi_m_s1,
-            imsi_m_s2,
-            ..
-        } => {
-            let pgslot = cdma_common::paging::compute_pgslot(*imsi_m_s1, *imsi_m_s2);
-            cdma_common::paging::is_assigned_slot(chip_cursor, pgslot, max_sci, chip_rate_hz)
-        }
-        MsPageAddress::Esn(_) => true,
-    }
+    page_record_hash_keys_in_slot(pending, chip_cursor, max_sci, chip_rate_hz)
+        .is_none_or(|keys| keys.iter().any(Option::is_some))
+}
+
+/// The HASH_KEYs of `pending` that select the slot at `chip_cursor`. `None`
+/// for an ESN page address, which has no slot and is sent in every slot.
+fn page_record_hash_keys_in_slot(
+    pending: &PendingPageRecord,
+    chip_cursor: u64,
+    max_sci: u8,
+    chip_rate_hz: u64,
+) -> Option<[Option<u32>; 2]> {
+    let MsPageAddress::ImsiS {
+        imsi_m_s1,
+        imsi_m_s2,
+        ..
+    } = &pending.page_address
+    else {
+        return None;
+    };
+    let in_slot = |key: &u32| {
+        cdma_common::paging::is_assigned_slot(
+            chip_cursor,
+            cdma_common::paging::pgslot_for_hash_key(*key),
+            max_sci,
+            chip_rate_hz,
+        )
+    };
+    Some([
+        Some(cdma_common::paging::hash_key(*imsi_m_s1, *imsi_m_s2)).filter(in_slot),
+        pending.esn_hash_key.filter(in_slot),
+    ])
 }
 
 /// Convert an Abis MobileIdentity to an air-interface MsAddress.
@@ -691,6 +879,13 @@ fn mobile_identity_to_ms_address(
                     imsi_m_s2,
                 })
             }
+        }
+        cdma_abis::control::typed::MobileIdentity::BroadcastAddress(address) => {
+            Some(MsAddress::Broadcast {
+                bc_addr: crate::bts::broadcast::sms_broadcast_address(address)
+                    .to_octets()
+                    .to_vec(),
+            })
         }
     }
 }
@@ -778,9 +973,27 @@ pub fn build_bts_paging_supplier(
         general_neighbor_list.is_some(),
     );
 
+    super::broadcast::warn_on_long_multi_slot_broadcast(
+        paging
+            .message_defaults
+            .extended_system_parameters
+            .bcast_index,
+        overhead.max_slot_cycle_index,
+    );
+
     let mut current_slot_num: Option<u16> = None;
     let mut gpm_sent_this_slot = false;
     let mut overhead_index = 0usize;
+    let mut broadcast = {
+        let guard = state.lock();
+        super::broadcast::BroadcastScheduler::new(
+            guard.broadcast.clone(),
+            paging.data_rate_bps,
+            guard.overhead_mcc,
+            guard.overhead_imsi_11_12,
+        )
+    };
+    let mut slot_broadcast: Option<DataRequest> = None;
 
     Box::new(move |chip_cursor: u64| {
         let slot_num = cdma_common::paging::slot_num_from_chips(chip_cursor, chip_rate_hz);
@@ -788,6 +1001,17 @@ pub fn build_bts_paging_supplier(
         if current_slot_num != Some(slot_num) {
             current_slot_num = Some(slot_num);
             gpm_sent_this_slot = false;
+            let delivery = super::broadcast::BroadcastDelivery::from_overhead(
+                paging
+                    .message_defaults
+                    .extended_system_parameters
+                    .bcast_index,
+                overhead.max_slot_cycle_index,
+            );
+            slot_broadcast = broadcast.begin_slot(
+                chip_cursor / cdma_common::consts::SR1_CHIPS_PER_80MS,
+                delivery,
+            );
             {
                 let mut guard = state.lock();
                 guard.check_page_record_failures(chip_cursor, chip_rate_hz);
@@ -814,6 +1038,17 @@ pub fn build_bts_paging_supplier(
             }
         }
 
+        // A slotted mobile reads its slot from the start, so the broadcast goes
+        // first, ahead of the General Page Message (C.S0005-E §3.6.2.3.1).
+        if let Some(dr) = slot_broadcast.take() {
+            info!(
+                "BTS paging supplier: broadcast SDU TX addr={:?} msg_seq={} ({} bits) slot_num={}",
+                dr.mcsb.address, dr.mcsb.msg_seq, dr.mcsb.length_bits, slot_num,
+            );
+            state.lock().emit_pch_transmit(&dr);
+            return Some(dr);
+        }
+
         if !gpm_sent_this_slot {
             gpm_sent_this_slot = true;
 
@@ -821,7 +1056,16 @@ pub fn build_bts_paging_supplier(
             {
                 let mut guard = state.lock();
                 let max_sci = overhead.max_slot_cycle_index;
+                let slot_start_chip =
+                    chip_cursor - chip_cursor % cdma_common::consts::SR1_CHIPS_PER_80MS;
+                let late: Vec<bool> = guard
+                    .pending_page_records
+                    .iter()
+                    .map(|pending| guard.page_record_is_late(pending, slot_start_chip))
+                    .collect();
+                let mut late = late.into_iter();
                 guard.pending_page_records.retain_mut(|pending| {
+                    let late = late.next().unwrap_or(false);
                     if pending.exhausted_at_chip.is_some() {
                         return true;
                     }
@@ -837,6 +1081,11 @@ pub fn build_bts_paging_supplier(
                             .any(|r: &GeneralPageRecord| *r == pending.record)
                         {
                             records_for_slot.push(pending.record.clone());
+                        }
+                        // A page queued after the QPCH commit point is sent
+                        // now and again in the next cycle with indicators on.
+                        if late {
+                            return true;
                         }
                         pending.remaining_assigned_slot_attempts =
                             pending.remaining_assigned_slot_attempts.saturating_sub(1);
@@ -873,7 +1122,7 @@ pub fn build_bts_paging_supplier(
                         .filter(|pending| !records_for_slot.contains(&pending.record))
                         .any(|p| matches!(p.record, GeneralPageRecord::Class0 { .. }))
                         || guard.pending_directed_sdus.iter().any(|request| {
-                            request.mcsb.message_id == MessageId::StatusRequest
+                            sent_in_assigned_slot(request.mcsb.message_id)
                                 && guard.directed_sdu_active_in_slot(
                                     request,
                                     chip_cursor,
@@ -924,7 +1173,7 @@ pub fn build_bts_paging_supplier(
                 class_1_done: defaults.class_1_done && !has_remaining_class1,
                 tmsi_done: defaults.tmsi_done && !has_remaining_tmsi,
                 ordered_tmsis: defaults.ordered_tmsis,
-                broadcast_done: defaults.broadcast_done,
+                broadcast_done: defaults.broadcast_done && slot_broadcast.is_none(),
                 reserved: defaults.reserved,
                 add_pfield: defaults.add_pfield.clone(),
                 page_records: records_for_slot,
@@ -1128,6 +1377,47 @@ mod tests {
         }
 
         #[test]
+        fn an_sms_broadcast_leads_its_slot_ahead_of_the_general_page() {
+            use crate::bts::broadcast::BroadcastCommand;
+            use cdma_common::lac::paging_messages::ForwardDataBurstMessage;
+
+            let mut broadcast = Broadcast::new();
+            let sdu = ForwardDataBurstMessage {
+                msg_number: 1,
+                burst_type: cdma_common::consts::BURST_TYPE_SMS,
+                num_msgs: 1,
+                fields: vec![0x41; 8],
+            }
+            .to_sdu()
+            .to_packed_bytes();
+            let bc_addr = vec![0xC5, 0x00, 0x10, 0x01, 0x01];
+            broadcast
+                .state
+                .lock()
+                .broadcast
+                .push(BroadcastCommand {
+                    burst_type: cdma_common::consts::BURST_TYPE_SMS,
+                    bc_addr: bc_addr.clone(),
+                    data_burst_sdu: sdu,
+                    correlation_id: Some(3),
+                })
+                .unwrap();
+            let frames = broadcast.frames();
+            let burst = frames
+                .iter()
+                .position(|dr| dr.mcsb.message_id == MessageId::DataBurst)
+                .expect("broadcast data burst");
+            assert_eq!(
+                frames[burst].mcsb.address,
+                Some(MsAddress::Broadcast { bc_addr })
+            );
+            assert!(!frames[burst].mcsb.ack_req);
+            assert_eq!(frames[burst + 1].mcsb.message_id, MessageId::GeneralPage);
+            let gpm = GeneralPageMessage::from_sdu(&mut frames[burst + 1].sdu.clone()).unwrap();
+            assert!(gpm.broadcast_done);
+        }
+
+        #[test]
         fn a_neighbor_on_another_carrier_adds_the_general_neighbor_list() {
             let mut broadcast = Broadcast::new();
             assert!(
@@ -1236,6 +1526,62 @@ mod tests {
             pending.expires_at = Instant::now();
         }
         assert!(!state.directed_sdu_active_in_slot(&request, other_chip, 0, SR1_CHIP_RATE_HZ));
+    }
+
+    #[test]
+    fn feature_notification_waits_for_the_assigned_slot_and_sets_its_indicators() {
+        let mut state = PagingSupplierState::new_with_retry_config(
+            PagingRetryConfig {
+                ack_timeout_ms: 15_000,
+                max_retries: 0,
+            },
+            0x03ff,
+            0x7f,
+        );
+        let identity = MobileIdentity::Imsi("310000000006203".to_string());
+        let payload = AirInterfaceMessagePayload::new(
+            MessageId::FeatureNotification
+                .wire_type(WireChannel::ForwardCommon)
+                .unwrap(),
+            [0x03, 0x00, 0x80, 0x00],
+        )
+        .unwrap();
+        state
+            .queue_directed_pch(&identity, &payload, true, Some(7), true)
+            .unwrap();
+        let request = state.pending_directed_sdus.front().unwrap().clone();
+        let addr = mobile_identity_to_ms_address(&identity).unwrap();
+        let pgslot = pgslot_from_address(&addr).unwrap();
+        let chips_per_slot = SR1_CHIP_RATE_HZ * 80 / 1000;
+        let assigned =
+            |chip: &u64| cdma_common::paging::is_assigned_slot(*chip, pgslot, 0, SR1_CHIP_RATE_HZ);
+        let slots: Vec<u64> = (0..16).map(|slot| slot * chips_per_slot).collect();
+        let own_chip = *slots.iter().find(|chip| assigned(chip)).unwrap();
+        let other_chip = *slots.iter().find(|chip| !assigned(chip)).unwrap();
+
+        assert!(!state.directed_sdu_active_in_slot(&request, other_chip, 0, SR1_CHIP_RATE_HZ));
+        assert!(state.directed_sdu_active_in_slot(&request, own_chip, 0, SR1_CHIP_RATE_HZ));
+        let MsAddress::ImsiClass0 {
+            imsi_m_s1,
+            imsi_m_s2,
+            ..
+        } = addr
+        else {
+            panic!("IMSI class 0 address expected");
+        };
+        let key = cdma_common::paging::hash_key(imsi_m_s1, imsi_m_s2);
+        assert!(
+            state
+                .addresses_for_slot(own_chip, 0, SR1_CHIP_RATE_HZ)
+                .hash_keys
+                .contains(&key)
+        );
+        assert!(
+            state
+                .addresses_for_slot(other_chip, 0, SR1_CHIP_RATE_HZ)
+                .hash_keys
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1434,6 +1780,179 @@ mod tests {
         assert!(state.pending_directed_sdus.is_empty());
         assert!(state.pending_retries.is_empty());
         assert!(state.pending_ack_notifies.is_empty());
+    }
+
+    mod quick_paging {
+        use super::*;
+        use crate::bts::qpch_planner::{QPCH_PLAN_QUEUE_CAPACITY, QpchPlanner, QpchSlotPlan};
+        use crate::bts::settings::QuickPagingChannelSettings;
+        use crossbeam_queue::ArrayQueue;
+
+        const FRAME: u64 = SR1_CHIP_RATE_HZ / 50;
+        const SLOT: u64 = FRAME * 4;
+        const IMSI_S1: u32 = 0x12_3456;
+        const IMSI_S2: u16 = 0x155;
+
+        fn state_with_planner() -> (PagingSupplierState, Arc<ArrayQueue<QpchSlotPlan>>) {
+            let plans = Arc::new(ArrayQueue::new(QPCH_PLAN_QUEUE_CAPACITY));
+            let settings = QuickPagingChannelSettings {
+                enabled: true,
+                ..Default::default()
+            };
+            let mut state = PagingSupplierState::new(0x03ff, 0x7f);
+            state.set_qpch_planner(
+                QpchPlanner::new(&settings, 0, SR1_CHIP_RATE_HZ, plans.clone()).unwrap(),
+            );
+            state.qpch_frame_tick(0, SR1_CHIP_RATE_HZ);
+            while plans.pop().is_some() {}
+            (state, plans)
+        }
+
+        fn page() -> PendingPageRecord {
+            PendingPageRecord::new(
+                GeneralPageRecord::Class0 {
+                    page_subclass: 0,
+                    msg_seq: 0,
+                    imsi_s: None,
+                    imsi_11_12: None,
+                    mcc: None,
+                    imsi_addr_num: None,
+                    imsi_m_s1: Some(IMSI_S1),
+                    imsi_m_s2: Some(IMSI_S2),
+                    special_service: false,
+                    service_option: None,
+                },
+                MsPageAddress::ImsiS {
+                    imsi_m_s1: IMSI_S1,
+                    imsi_m_s2: IMSI_S2,
+                    mcc: None,
+                    imsi_11_12: None,
+                },
+            )
+        }
+
+        /// The first assigned slot of the test IMSI after the start-up cycle.
+        fn assigned_slot() -> u64 {
+            let pgslot = u64::from(cdma_common::paging::compute_pgslot(IMSI_S1, IMSI_S2));
+            (32 + pgslot % 16) * SLOT
+        }
+
+        #[test]
+        fn a_pending_page_sets_its_indicators_in_the_preceding_qpch_slot() {
+            let (mut state, plans) = state_with_planner();
+            state.push_page_record(page());
+            let slot = assigned_slot();
+            state.qpch_frame_tick(slot - 7 * FRAME, SR1_CHIP_RATE_HZ);
+            let plan = plans.pop().unwrap();
+            assert_eq!(plan.slot_start_chip, slot - 5 * FRAME);
+            let (r1, r2) = cdma_common::paging::qpch_indicator_positions(
+                IMSI_S1,
+                IMSI_S2,
+                plan.slot_start_chip / FRAME,
+                cdma_common::paging::QpchIndicatorRate::Bps4800,
+            );
+            assert_eq!(plan.paging_count(), 2);
+            assert!(plan.paging_on(usize::from(r1)) && plan.paging_on(usize::from(r2)));
+
+            state.qpch_frame_tick(slot - 3 * FRAME, SR1_CHIP_RATE_HZ);
+            let next = plans.pop().unwrap();
+            assert_eq!(next.paging_count(), 0, "the next slot is not assigned");
+        }
+
+        #[test]
+        fn a_page_queued_after_the_commit_point_is_late_for_that_slot_only() {
+            let (mut state, _plans) = state_with_planner();
+            let slot = assigned_slot();
+            state.qpch_frame_tick(slot - 6 * FRAME, SR1_CHIP_RATE_HZ);
+            state.push_page_record(page());
+            let record = state.pending_page_records[0].clone();
+            assert!(state.page_record_is_late(&record, slot));
+            assert!(!state.page_record_is_late(&record, slot + 16 * SLOT));
+        }
+
+        #[test]
+        fn an_esn_page_turns_every_indicator_on() {
+            let (mut state, plans) = state_with_planner();
+            state.push_page_record(PendingPageRecord::new(
+                GeneralPageRecord::Class1 {
+                    esn: 0x1234_5678,
+                    msg_seq: 0,
+                    special_service: false,
+                    service_option: None,
+                },
+                MsPageAddress::Esn(0x1234_5678),
+            ));
+            let slot = assigned_slot();
+            state.qpch_frame_tick(slot - 7 * FRAME, SR1_CHIP_RATE_HZ);
+            assert!(plans.pop().unwrap().paging_on(3));
+        }
+    }
+
+    #[test]
+    fn an_undecodable_imsi_is_also_paged_in_its_esn_slot() {
+        const UNDECODABLE_S1: u32 = 0xff_fc9e;
+        const UNDECODABLE_S2: u16 = 0x1bc;
+        const ESN: u32 = 0x4cdc_1d09;
+        const SPEC_SLOT: u64 = 6;
+        const ESN_SLOT: u64 = 14;
+        const SLOTS_PER_CYCLE: u64 = 16;
+        let page = |s1: u32, s2: u16| {
+            PendingPageRecord::new(
+                GeneralPageRecord::Class0 {
+                    page_subclass: 0,
+                    msg_seq: 0,
+                    imsi_s: None,
+                    imsi_11_12: None,
+                    mcc: None,
+                    imsi_addr_num: None,
+                    imsi_m_s1: Some(s1),
+                    imsi_m_s2: Some(s2),
+                    special_service: false,
+                    service_option: None,
+                },
+                MsPageAddress::ImsiS {
+                    imsi_m_s1: s1,
+                    imsi_m_s2: s2,
+                    mcc: None,
+                    imsi_11_12: None,
+                },
+            )
+        };
+        let slot_chip =
+            |slot: u64| (2 * SLOTS_PER_CYCLE + slot) * cdma_common::consts::SR1_CHIPS_PER_80MS;
+        let keys_by_slot = |state: &PagingSupplierState| {
+            (0..SLOTS_PER_CYCLE)
+                .filter_map(|slot| {
+                    let addresses = state.addresses_for_slot(slot_chip(slot), 0, SR1_CHIP_RATE_HZ);
+                    (addresses.unhashable || !addresses.hash_keys.is_empty()).then_some((
+                        slot,
+                        addresses.unhashable,
+                        addresses.hash_keys,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut state = PagingSupplierState::new(0x03ff, 0x7f);
+        state.learn_mobile_identity(UNDECODABLE_S1, UNDECODABLE_S2, ESN);
+        state.push_page_record(page(UNDECODABLE_S1, UNDECODABLE_S2));
+        assert_eq!(
+            keys_by_slot(&state),
+            vec![(SPEC_SLOT, true, vec![]), (ESN_SLOT, true, vec![])]
+        );
+
+        let (s1, s2) = cdma_common::paging::imsi_s_from_imsi("310550000001004").unwrap();
+        let mut state = PagingSupplierState::new(0x03ff, 0x7f);
+        state.learn_mobile_identity(s1, s2, ESN);
+        state.push_page_record(page(s1, s2));
+        assert_eq!(
+            keys_by_slot(&state),
+            vec![(
+                u64::from(cdma_common::paging::compute_pgslot(s1, s2)) % SLOTS_PER_CYCLE,
+                false,
+                vec![cdma_common::paging::hash_key(s1, s2)]
+            )]
+        );
     }
 
     #[test]

@@ -23,6 +23,9 @@ service MsService {
   rpc Answer(google.protobuf.Empty) returns (google.protobuf.Empty);
   rpc HangUp(google.protobuf.Empty) returns (google.protobuf.Empty);
   rpc SendDtmfBurst(SendDtmfBurstRequest) returns (google.protobuf.Empty);
+  // Sends a Flash With Information Message during a voice call. Digits are
+  // sent in a Keypad Facility record. Empty digits send a bare flash.
+  rpc Flash(FlashRequest) returns (google.protobuf.Empty);
   rpc PushVoiceAudio(VoicePcmFrame) returns (google.protobuf.Empty);
   rpc StreamVoiceAudio(google.protobuf.Empty) returns (stream VoicePcmFrame);
   rpc SendSms(SendSmsRequest) returns (SendSmsResponse);
@@ -36,6 +39,10 @@ service MsService {
 }
 
 message SendDtmfBurstRequest {
+  string digits = 1;
+}
+
+message FlashRequest {
   string digits = 1;
 }
 
@@ -108,6 +115,12 @@ message MsStatus {
   // Negotiated voice service option, or zero outside a voice call.
   uint32 voice_service_option = 12;
   string caller_number = 13;
+  // Calling party name from a Display or Extended Display record.
+  string caller_name = 14;
+  // Voice messages waiting, from the latest message waiting indication.
+  uint32 messages_waiting = 15;
+  // The number that forwarded the incoming call, from a Redirecting Number record.
+  string redirecting_number = 16;
 }
 
 message PilotStatus {

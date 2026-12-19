@@ -62,6 +62,7 @@ pub(crate) mod tags {
 
 pub mod directed;
 pub(crate) mod pilot_meter;
+pub(crate) mod qpch_monitor;
 
 const OVERSAMPLE: usize = 4;
 
@@ -201,6 +202,7 @@ pub(crate) fn build_forward_rx_chain(
     traffic_config: Arc<ForwardTrafficConfig>,
     lock: Arc<Measurements>,
     paging_decoded_through_chip: Arc<AtomicU64>,
+    qpch_watch: Arc<qpch_monitor::QpchWatch>,
 ) -> Vec<PipelineProcessorShared> {
     if config.use_production_finger {
         let mut chain =
@@ -215,6 +217,7 @@ pub(crate) fn build_forward_rx_chain(
         traffic_config,
         lock,
         paging_decoded_through_chip,
+        qpch_watch,
     ));
     chain
 }
@@ -330,7 +333,86 @@ pub enum ForwardEvent {
     TrafficPowerControl { up: u8, down: u8 },
     TrafficVoice { rate_bps: u32, bits: Vec<u8> },
     TrafficErasure,
+    QuickPaging(qpch_monitor::QpchObservation),
+    GlobalRedirection(GlobalRedirection),
+    GeneralNeighborList(cdma_common::lac::paging_messages::GeneralNeighborListMessage),
+    ExtendedCdmaChannelList(cdma_common::lac::paging_messages::ExtendedCdmaChannelListMessage),
 }
+
+/// A Global or Extended Global Service Redirection Message
+/// (C.S0005-E 3.7.2.3.2.18 and 3.7.2.3.2.27).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalRedirection {
+    pub extended: bool,
+    /// REDIRECT_ACCOLC, with the bit for ACCOLC_0 first.
+    pub redirect_accolc: u16,
+    pub return_if_fail: bool,
+    pub excl_p_rev_ms: bool,
+    pub p_rev: Option<cdma_common::lac::paging_messages::RedirectPRevRange>,
+    pub records: Vec<cdma_common::lac::paging_messages::ExtendedRedirectionRecord>,
+}
+
+/// Decodes the overhead messages the receiver's paging decoder does not.
+fn decode_common_overhead(msg_type: u8, payload: &[u8]) -> Option<Result<ForwardEvent, String>> {
+    use cdma_common::lac::message_types::{MessageId, WireChannel};
+    use cdma_common::lac::paging_messages::{
+        ExtendedCdmaChannelListMessage, ExtendedGlobalServiceRedirectionMessage,
+        GeneralNeighborListMessage, GlobalServiceRedirectionMessage,
+    };
+    let body = payload.get(MSG_TYPE_BITS..)?;
+    let id = MessageId::from_wire(WireChannel::ForwardCommon, msg_type)?;
+    match id {
+        MessageId::GeneralNeighborList => {
+            return Some(
+                directed::decode_padded(body, GeneralNeighborListMessage::from_sdu)
+                    .map(ForwardEvent::GeneralNeighborList)
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        MessageId::ExtCdmaChannelList => {
+            return Some(
+                directed::decode_padded(body, ExtendedCdmaChannelListMessage::from_sdu)
+                    .map(ForwardEvent::ExtendedCdmaChannelList)
+                    .map_err(|error| error.to_string()),
+            );
+        }
+        _ => {}
+    }
+    let redirection = match id {
+        MessageId::GlobalServiceRedirection => Some(
+            directed::decode_padded(body, GlobalServiceRedirectionMessage::from_sdu)
+                .map_err(|error| error.to_string())
+                .and_then(|m| {
+                    Ok(GlobalRedirection {
+                        extended: false,
+                        redirect_accolc: m.redirect_accolc,
+                        return_if_fail: m.return_if_fail,
+                        excl_p_rev_ms: m.excl_p_rev_ms,
+                        p_rev: None,
+                        records: vec![m.redirection_record().map_err(|e| e.to_string())?],
+                    })
+                }),
+        ),
+        MessageId::ExtGlobalServiceRedirection => Some(
+            directed::decode_padded(body, ExtendedGlobalServiceRedirectionMessage::from_sdu)
+                .map_err(|error| error.to_string())
+                .map(|m| GlobalRedirection {
+                    extended: true,
+                    redirect_accolc: m.primary.redirect_accolc,
+                    return_if_fail: m.return_if_fail,
+                    excl_p_rev_ms: false,
+                    p_rev: m.primary.p_rev.clone(),
+                    records: std::iter::once(m.primary.record)
+                        .chain(m.additional_records.into_iter().map(|target| target.record))
+                        .collect(),
+                }),
+        ),
+        _ => None,
+    };
+    redirection.map(|result| result.map(ForwardEvent::GlobalRedirection))
+}
+
+const MSG_TYPE_BITS: usize = 8;
 
 pub struct ForwardReceiver {
     chain: Vec<PipelineProcessorShared>,
@@ -353,6 +435,7 @@ pub struct ForwardReceiver {
     sync_time_anchor: Option<SyncTimeAnchor>,
     paging_decode_time_anchor: Option<(u64, u64)>,
     paging_decoded_through_chip: Arc<AtomicU64>,
+    qpch_watch: Arc<qpch_monitor::QpchWatch>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -378,12 +461,14 @@ impl ForwardReceiver {
         let traffic_config = Arc::new(ForwardTrafficConfig::default());
         let lock = Arc::new(Measurements::default());
         let paging_decoded_through_chip = Arc::new(AtomicU64::new(0));
+        let qpch_watch = Arc::new(qpch_monitor::QpchWatch::default());
         ForwardReceiver {
             chain: build_forward_rx_chain(
                 config.clone(),
                 traffic_config.clone(),
                 lock.clone(),
                 paging_decoded_through_chip.clone(),
+                qpch_watch.clone(),
             ),
             sample_rate_hz,
             batch_size: FORWARD_BATCH_SAMPLES,
@@ -403,6 +488,7 @@ impl ForwardReceiver {
             sync_time_anchor: None,
             paging_decode_time_anchor: None,
             paging_decoded_through_chip,
+            qpch_watch,
         }
     }
 
@@ -410,11 +496,15 @@ impl ForwardReceiver {
         self.traffic_config = Arc::new(ForwardTrafficConfig::default());
         self.lock = Arc::new(Measurements::default());
         self.paging_decoded_through_chip = Arc::new(AtomicU64::new(0));
+        let qpch_watch = Arc::new(qpch_monitor::QpchWatch::default());
+        qpch_watch.set_identity(self.ms_imsi_s1, self.ms_imsi_s2);
+        self.qpch_watch = qpch_watch;
         self.chain = build_forward_rx_chain(
             self.config.clone(),
             self.traffic_config.clone(),
             self.lock.clone(),
             self.paging_decoded_through_chip.clone(),
+            self.qpch_watch.clone(),
         );
         self.buffer.clear();
         self.sample_pos = 0;
@@ -507,6 +597,7 @@ impl ForwardReceiver {
         if let Some((s1, s2)) = imsi_s_from_imsi(&format!("{:010}", identity.imsi_s)) {
             self.ms_imsi_s1 = s1;
             self.ms_imsi_s2 = s2;
+            self.qpch_watch.set_identity(s1, s2);
         }
         self.ms_mcc = cdma_common::paging::mcc_from_digits(&identity.mcc).unwrap_or(0);
         self.ms_imsi_11_12 =
@@ -637,6 +728,8 @@ impl ForwardReceiver {
                 if self.paging_decode_time_anchor.is_none() && paging_start >= 0 {
                     self.paging_decode_time_anchor =
                         Some((paging_start as u64, sys_time * SYS_TIME_UNIT_CHIPS));
+                    self.qpch_watch
+                        .set_anchor(paging_start as u64, sys_time * SYS_TIME_UNIT_CHIPS);
                 }
                 self.sync_time_anchor = Some(SyncTimeAnchor {
                     sync_chip: sys_time * SYS_TIME_UNIT_CHIPS,
@@ -656,6 +749,19 @@ fn block_payload_bits(blk: &SampleBlock) -> Vec<u8> {
 }
 
 impl ForwardReceiver {
+    fn watch_quick_paging(
+        &self,
+        espm: &cdma_bts::receiver::layer3::ExtendedSystemParametersMessage,
+    ) {
+        // A mobile monitors the QPCH only when it has an IMSI to hash.
+        if espm.qpch_supported && (self.ms_imsi_s1 != 0 || self.ms_imsi_s2 != 0) {
+            self.qpch_watch
+                .configure(espm.qpch_rate, espm.qpch_power_level_page);
+        } else {
+            self.qpch_watch.disable();
+        }
+    }
+
     fn ms_addressing(&self) -> MsAddressing {
         MsAddressing {
             esn: self.ms_esn,
@@ -730,6 +836,14 @@ impl ForwardReceiver {
                 }
             }
         }
+        if blk.tags.get(qpch_monitor::QPCH_EVENT) == Some(&1) {
+            events.extend(
+                self.qpch_watch
+                    .drain()
+                    .into_iter()
+                    .map(ForwardEvent::QuickPaging),
+            );
+        }
         if blk.tags.get(tags::PAGING_EVENT) == Some(&1) {
             let msg_type = blk.tags.get(tags::PAGING_MSG_TYPE).copied().unwrap_or(0) as u8;
             if blk.tags.get(tags::PAGING_CRC_VALID) == Some(&1) {
@@ -751,9 +865,21 @@ impl ForwardReceiver {
                             events.push(ForwardEvent::PagingDecodeError { msg_type, error })
                         }
                     }
+                } else if let Some(result) = decode_common_overhead(msg_type, &payload) {
+                    match result {
+                        Ok(event) => events.push(event),
+                        Err(error) => {
+                            events.push(ForwardEvent::PagingDecodeError { msg_type, error })
+                        }
+                    }
                 } else {
                     match PagingMessage::decode(&Bitstream::new_init(&payload)) {
-                        Ok(msg) => events.push(ForwardEvent::Paging(msg)),
+                        Ok(msg) => {
+                            if let PagingMessage::ExtendedSystemParameters(espm) = &msg {
+                                self.watch_quick_paging(espm);
+                            }
+                            events.push(ForwardEvent::Paging(msg))
+                        }
                         Err(error) => {
                             events.push(ForwardEvent::PagingDecodeError { msg_type, error })
                         }
@@ -772,6 +898,7 @@ fn build_tracking_chain(
     traffic_config: Arc<ForwardTrafficConfig>,
     lock: Arc<Measurements>,
     paging_decoded_through_chip: Arc<AtomicU64>,
+    qpch_watch: Arc<qpch_monitor::QpchWatch>,
 ) -> Vec<PipelineProcessorShared> {
     let swap_pair = false;
     let conv_invert = false;
@@ -784,6 +911,7 @@ fn build_tracking_chain(
         Box::new(PnAlignProcessor::new(OVERSAMPLE).with_reset_on_tag("upstream_lock_lost")),
         Box::new(DecimatorProcessor::new(OVERSAMPLE)),
         Box::new(pilot_meter::PilotMeter::new(lock.clone())),
+        Box::new(qpch_monitor::QpchMonitor::new(qpch_watch)),
         Box::new(ForwardTrafficRc3Processor::new(traffic_config)),
         Box::new(
             MobileStation::new(
@@ -839,7 +967,9 @@ fn paging_sub_chain_builder(
         move |pilot_pn: u16, lc_state: u64, paging_rate: PagingRate| {
             paging_decoded_through_chip.store(0, Ordering::Relaxed);
             let lc_gen = LongCodeGenerator::new_paging_channel_with_state(1, pilot_pn, lc_state);
-            let (unrepeat_factor, paging_ch_rate) = match paging_rate {
+            // Code symbol repetition precedes the block interleaver, so the
+            // repeats are combined after deinterleaving (C.S0002-E 3.1.3.1).
+            let (symbol_repeats, paging_ch_rate) = match paging_rate {
                 PagingRate::Rate9600 => (1, PagingChannelRate::Rate9600),
                 PagingRate::Rate4800 => (2, PagingChannelRate::Rate4800),
             };
@@ -848,7 +978,6 @@ fn paging_sub_chain_builder(
                     WalshDecoder::new::<64>(1),
                     WalshDecoder::new::<64>(0),
                 )),
-                Box::new(Unrepeater::new(unrepeat_factor)),
                 Box::new(
                     LongCodeDescrambler::new(lc_gen, 64)
                         .with_bypass(config.bypass_paging_long_code),
@@ -857,7 +986,7 @@ fn paging_sub_chain_builder(
                 Box::new(
                     DeinterleaverProcessor::new(
                         BitReversalInterleaver::new(block_interleaver::SR1_PARAMS_384),
-                        1,
+                        symbol_repeats,
                     )
                     .with_reset_on_tag("upstream_lock_lost"),
                 ),
@@ -881,6 +1010,35 @@ fn paging_sub_chain_builder(
 #[cfg(test)]
 mod decode_progress_tests {
     use super::*;
+
+    #[test]
+    fn padded_extended_cdma_channel_list_decodes_as_an_overhead_event() {
+        use cdma_common::lac::message_types::{MessageId, WireChannel};
+        use cdma_common::lac::paging_messages::ExtendedCdmaChannelListDefaults;
+        let ecclm = ExtendedCdmaChannelListDefaults {
+            channels: vec![50, 75],
+            additional_bands: Vec::new(),
+        }
+        .message(7, 3, 1, 50);
+        let msg_type = MessageId::ExtCdmaChannelList
+            .wire_type(WireChannel::ForwardCommon)
+            .unwrap();
+        let mut payload: Vec<u8> = (0..MSG_TYPE_BITS)
+            .rev()
+            .map(|bit| (msg_type >> bit) & 1)
+            .collect();
+        payload.extend_from_slice(ecclm.to_sdu().bits());
+        while payload.len() % 8 != 0 {
+            payload.push(0);
+        }
+        let Some(Ok(ForwardEvent::ExtendedCdmaChannelList(decoded))) =
+            decode_common_overhead(msg_type, &payload)
+        else {
+            panic!("expected an ECCLM event");
+        };
+        assert_eq!(decoded.cdma_freqs, vec![50, 75]);
+        assert_eq!(decoded.cdma_band, 1);
+    }
 
     #[test]
     fn paging_progress_keeps_its_original_network_anchor_across_sync_updates() {

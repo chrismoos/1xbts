@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
 import { ResultNotice, type ActionResult } from "@/components/error-notice";
 
-const SMS_MAX_CHARS = 160;
+import { SmsComposeOptions, SmsEncodingPreview, useSmsPreview, type SmsOptions } from "./sms-compose-options";
 
 export function SendSmsDialog({
   open,
@@ -21,18 +21,25 @@ export function SendSmsDialog({
 }) {
   const [from, setFrom] = useState("5551234");
   const [text, setText] = useState("");
+  const [options, setOptions] = useState<SmsOptions>({});
+  const preview = useSmsPreview(open ? text : "", from, options);
   const [sending, setSending] = useState(false);
   const [result, setResult] = useState<ActionResult | null>(null);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  // onClose changes on every live event. Depending on it steals focus.
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   useEffect(() => {
     if (!open) return;
     setResult(null);
     textRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCloseRef.current();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -49,6 +56,7 @@ export function SendSmsDialog({
           body: JSON.stringify({
             originatingNumber: from,
             text,
+            options,
             destinationNumber: phoneNumber || undefined,
             destinationImsi: phoneNumber ? undefined : imsi || undefined,
           }),
@@ -74,7 +82,7 @@ export function SendSmsDialog({
       aria-modal="true"
       aria-label="Send SMS"
     >
-      <div className="w-full max-w-md rounded-xl border border-border bg-surface-solid shadow-2xl">
+      <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-xl border border-border bg-surface-solid shadow-2xl">
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
           <span className="text-sm font-semibold text-primary">Send SMS to {phoneNumber || (imsi ? `IMSI ${imsi}` : "this mobile")}</span>
           <button type="button" onClick={onClose} className="text-muted hover:text-secondary" aria-label="Close">
@@ -96,13 +104,13 @@ export function SendSmsDialog({
             value={text}
             onChange={(e) => setText(e.target.value)}
             rows={4}
+            aria-label="Message text"
             className="w-full glass-input resize-none"
             placeholder="Text message"
           />
-          <div className="flex items-center justify-between gap-3">
-            <span className={`text-xs ${text.length > SMS_MAX_CHARS ? "text-accent-amber" : "text-muted"}`}>
-              {text.length} / {SMS_MAX_CHARS}
-            </span>
+          <SmsEncodingPreview text={text} state={preview} />
+          <SmsComposeOptions value={options} onChange={setOptions} />
+          <div className="flex items-center justify-end gap-3">
             <div className="flex gap-2">
               <button
                 type="button"
@@ -114,7 +122,7 @@ export function SendSmsDialog({
               <button
                 type="button"
                 onClick={send}
-                disabled={sending || !text.trim()}
+                disabled={sending || !text.trim() || preview.pending || preview.error != null}
                 className="px-4 py-1.5 text-sm rounded bg-accent-green-bg text-accent-green border border-accent-green/20 hover:bg-accent-green/15 disabled:opacity-50"
               >
                 {sending ? "Sending..." : "Send"}

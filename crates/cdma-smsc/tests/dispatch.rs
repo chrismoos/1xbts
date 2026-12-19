@@ -315,6 +315,7 @@ impl Store {
             raw_user_data: None,
             from_interconnect: false,
             message_idempotency_key: None,
+            metadata: Default::default(),
         };
         self.submissions.lock().unwrap().push(submission.clone());
         submission
@@ -344,6 +345,36 @@ impl Store {
 
 #[async_trait]
 impl SmscRepository for Store {
+    async fn finish_delivery_progress(
+        &self,
+        sms_id: Uuid,
+        attempt_id: Uuid,
+        outcome: DeliveryCompletion,
+        segments_delivered: u32,
+    ) -> Result<bool, cdma_common::error::Error> {
+        let changed = self.finish_delivery(sms_id, attempt_id, outcome).await?;
+        if changed {
+            let mut rows = self.submissions.lock().unwrap();
+            let row = rows.iter_mut().find(|row| row.sms_id == sms_id).unwrap();
+            row.metadata.mt_segments_done += segments_delivered;
+        }
+        Ok(changed)
+    }
+
+    async fn save_metadata(
+        &self,
+        sms_id: Uuid,
+        metadata: &cdma_smsc::model::SmsMetadata,
+    ) -> Result<(), cdma_common::error::Error> {
+        let mut rows = self.submissions.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row.sms_id == sms_id)
+            .ok_or("unknown submission")?;
+        row.metadata = metadata.clone();
+        Ok(())
+    }
+
     async fn claim_delivery(
         &self,
         sms_id: Uuid,
@@ -432,6 +463,7 @@ impl SmscRepository for Store {
         _: Option<Uuid>,
         _: Option<Uuid>,
         _: &MoSmsFingerprint,
+        _options: cdma_smsc::repository::CreateSubmissionOptions<'_>,
     ) -> Result<(SmsSubmission, bool), String> {
         Ok((self.accept(originating_number, destination_number), true))
     }
@@ -1065,4 +1097,100 @@ async fn durable_acceptance_does_not_wait_for_the_smpp_response() {
         .await
         .unwrap();
     interconnect.release.notify_one();
+}
+
+#[tokio::test]
+async fn multipart_retry_only_dispatches_unacknowledged_parts() {
+    let store = Arc::new(Store::default());
+    let hlr = Arc::new(OneSubscriber::registered("7025550100"));
+    let hub = DeliveryHub::new();
+    let mut deliveries = hub.attach().await;
+    let dispatcher = dispatcher(store.clone(), hlr, hub);
+    let mut submission = store.accept("4155550118", "7025550100");
+    submission.text = "A".repeat(400);
+    *store.submissions.lock().unwrap().last_mut().unwrap() = submission.clone();
+    dispatcher.dispatch(&submission).await.unwrap();
+    let first = deliveries.recv().await.unwrap();
+    assert_eq!(first.segments.len(), 3);
+    for (index, segment) in first.segments.iter().enumerate() {
+        let bearer = cdma_common::sms::BearerData::decode(&segment.bearer_data).unwrap();
+        assert!(!bearer.header_ind);
+        assert!(
+            bearer
+                .user_data
+                .unwrap()
+                .text()
+                .starts_with(&format!("({}/3) ", index + 1))
+        );
+    }
+    dispatcher
+        .record_outcome_progress(
+            submission.sms_id,
+            Uuid::parse_str(&first.attempt_id).unwrap(),
+            AttemptResult::NotReachable(Some("handset went offline".into())),
+            1,
+        )
+        .await;
+    let stored = store
+        .get_submission(submission.sms_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.metadata.mt_segments_done, 1);
+    let dispatcher = dispatcher.with_settings(cdma_smsc::config::TextOptions {
+        encoding: cdma_smsc::config::TextEncoding::Unicode,
+        concat: cdma_smsc::config::ConcatPolicy::Header,
+        ..Default::default()
+    });
+    dispatcher.dispatch(&stored).await.unwrap();
+    let retry = deliveries.recv().await.unwrap();
+    assert_eq!(retry.segments_done, 1);
+    assert_eq!(retry.segments, first.segments[1..]);
+    dispatcher
+        .record_outcome_progress(
+            submission.sms_id,
+            Uuid::parse_str(&retry.attempt_id).unwrap(),
+            AttemptResult::Delivered,
+            2,
+        )
+        .await;
+    let stored = store
+        .get_submission(submission.sms_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.metadata.mt_segments_done, 3);
+    assert_eq!(stored.state, SmsState::Delivered);
+}
+
+#[tokio::test]
+async fn user_and_read_acknowledgments_preserve_type_and_original_message_id() {
+    let store = Arc::new(Store::default());
+    let hlr = Arc::new(OneSubscriber::registered("7025550100"));
+    let hub = DeliveryHub::new();
+    let mut deliveries = hub.attach().await;
+    let dispatcher = dispatcher(store.clone(), hlr, hub);
+    for kind in [
+        cdma_common::sms::MessageType::UserAck,
+        cdma_common::sms::MessageType::ReadAck,
+    ] {
+        let mut submission = store.accept("4155550118", "7025550100");
+        submission.metadata.mt_message_type = kind as u8;
+        submission.metadata.options.origin_message_id = Some(42);
+        submission.metadata.options.user_response_code = Some(7);
+        *store.submissions.lock().unwrap().last_mut().unwrap() = submission.clone();
+        dispatcher.dispatch(&submission).await.unwrap();
+        let command = deliveries.recv().await.unwrap();
+        assert_eq!(command.segments.len(), 1);
+        let bearer =
+            cdma_common::sms::BearerData::decode(&command.segments[0].bearer_data).unwrap();
+        assert_eq!(bearer.message_type, Some(kind));
+        assert_eq!(bearer.message_id, 42);
+        assert_eq!(bearer.user_response_code, Some(7));
+        assert!(
+            !bearer
+                .reply_option
+                .is_some_and(|option| option.delivery_ack)
+        );
+    }
 }

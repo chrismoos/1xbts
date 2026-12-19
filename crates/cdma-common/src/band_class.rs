@@ -85,6 +85,37 @@ impl BandClass {
         }
     }
 
+    /// The band class with the 5-bit `BAND_CLASS` field `value`.
+    pub fn from_field_value(value: u8) -> Option<BandClass> {
+        [
+            BandClass::Bc0,
+            BandClass::Bc1,
+            BandClass::Bc2,
+            BandClass::Bc3,
+            BandClass::Bc4,
+            BandClass::Bc5,
+            BandClass::Bc6,
+            BandClass::Bc7,
+            BandClass::Bc8,
+            BandClass::Bc9,
+            BandClass::Bc10,
+            BandClass::Bc11,
+            BandClass::Bc12,
+            BandClass::Bc13,
+            BandClass::Bc14,
+            BandClass::Bc15,
+            BandClass::Bc16,
+            BandClass::Bc17,
+            BandClass::Bc18,
+            BandClass::Bc19,
+            BandClass::Bc20,
+            BandClass::Bc21,
+            BandClass::Bc22,
+        ]
+        .into_iter()
+        .find(|band| band.field_value() == value)
+    }
+
     /// 5-bit `BAND_CLASS` field (C.S0057-F Table 1.4-1).
     pub fn field_value(&self) -> u8 {
         match self {

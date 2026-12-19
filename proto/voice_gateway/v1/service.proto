@@ -54,7 +54,23 @@ message MscToGatewayEvent {
     InboundCallAnswer inbound_call_answer = 13;
     InboundCallReject inbound_call_reject = 14;
     SendDtmf send_dtmf = 15;
+    SetCallHold set_call_hold = 16;
+    MessageWaitingAck message_waiting_ack = 17;
   }
+}
+
+// Confirms that a GatewayMessageWaiting count is stored. The gateway resends
+// a count until it is acknowledged with the same new_messages value.
+message MessageWaitingAck {
+  string mailbox = 1;
+  uint32 new_messages = 2;
+}
+
+// Holds or resumes the SIP session with a re-INVITE (RFC 3264 §8.4). A held
+// session offers sendonly, and a resumed one offers sendrecv.
+message SetCallHold {
+  string session_id = 1;
+  bool hold = 2;
 }
 
 // One RFC 4733 telephone-event report observed on the A2p bearer. The
@@ -104,6 +120,32 @@ message StartOutboundCall {
   uint32 service_option = 4;
   // Unspecified preserves CDMA service-option selection.
   AirCodec air_codec = 5;
+  // Withhold the caller identity (RFC 3323 Privacy: id). The caller number is
+  // still sent in P-Asserted-Identity.
+  bool caller_privacy = 6;
+  // The forwarding subscriber when the call is forwarded (RFC 5806 Diversion).
+  optional Diversion diversion = 7;
+  // From-header display name. When unset, the caller number is used. Ignored
+  // when caller_privacy is set.
+  optional string caller_name = 8;
+}
+
+// A Diversion header value (RFC 5806).
+message Diversion {
+  // Digits of the subscriber the call was diverted from.
+  string number = 1;
+  DiversionReason reason = 2;
+  // Forwarding hops including this one (RFC 5806 counter). Zero is sent as one.
+  uint32 counter = 3;
+}
+
+enum DiversionReason {
+  DIVERSION_REASON_UNKNOWN = 0;
+  DIVERSION_REASON_USER_BUSY = 1;
+  DIVERSION_REASON_NO_ANSWER = 2;
+  DIVERSION_REASON_UNCONDITIONAL = 3;
+  DIVERSION_REASON_DO_NOT_DISTURB = 4;
+  DIVERSION_REASON_UNAVAILABLE = 5;
 }
 
 // Requests release of an active gateway call.
@@ -126,7 +168,26 @@ message GatewayToMscEvent {
     GatewayReleased released = 13;
     GatewayInboundCall inbound_call = 14;
     GatewayInboundCancel inbound_cancel = 15;
+    GatewayRemoteHold remote_hold = 16;
+    GatewayMessageWaiting message_waiting = 17;
   }
+}
+
+// A voicemail system reported the message count of a mailbox in a
+// message-summary NOTIFY (RFC 3842).
+message GatewayMessageWaiting {
+  // The user part of the mailbox account URI, normally the subscriber's
+  // number.
+  string mailbox = 1;
+  // New messages. Zero when the voicemail system reports none waiting.
+  uint32 new_messages = 2;
+  uint32 old_messages = 3;
+}
+
+// The SIP peer held or resumed the session with a re-INVITE.
+message GatewayRemoteHold {
+  string session_id = 1;
+  bool held = 2;
 }
 
 // SIP trunk cancelled the INVITE (or the dialog closed) before MSC answered.
@@ -148,6 +209,10 @@ message GatewayInboundCall {
   // Codecs offered in the SDP. The MSC echoes one of these in InboundCallAnswer.
   repeated string offered_codecs = 5;
   optional uint32 telephone_event_payload_type = 6;
+  // The INVITE carried a Privacy header asking for identity privacy (RFC 3323).
+  bool caller_privacy = 7;
+  // The first Diversion header of the INVITE (RFC 5806).
+  optional Diversion diversion = 8;
 }
 
 // SIP 180/183 provisional. `codec` is set when the provisional carried SDP.

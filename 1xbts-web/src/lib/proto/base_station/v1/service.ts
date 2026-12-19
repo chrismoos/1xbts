@@ -44,6 +44,11 @@ export interface ServedCell {
   imsi1112Digits: string;
   /** Whether the cell currently carries traffic. */
   inService: boolean;
+  /**
+   * REG_PRD the cell broadcasts (C.S0005 3.7.2.3.2.1). Absent when the base
+   * station does not report it.
+   */
+  regPrd?: number | undefined;
 }
 
 function createBaseEnrollRequest(): EnrollRequest {
@@ -231,7 +236,7 @@ export const EnrollResponse: MessageFns<EnrollResponse> = {
 };
 
 function createBaseServedCell(): ServedCell {
-  return { cell: undefined, sid: 0, nid: 0, mccDigits: "", imsi1112Digits: "", inService: false };
+  return { cell: undefined, sid: 0, nid: 0, mccDigits: "", imsi1112Digits: "", inService: false, regPrd: undefined };
 }
 
 export const ServedCell: MessageFns<ServedCell> = {
@@ -253,6 +258,9 @@ export const ServedCell: MessageFns<ServedCell> = {
     }
     if (message.inService !== false) {
       writer.uint32(48).bool(message.inService);
+    }
+    if (message.regPrd !== undefined) {
+      writer.uint32(56).uint32(message.regPrd);
     }
     return writer;
   },
@@ -312,6 +320,14 @@ export const ServedCell: MessageFns<ServedCell> = {
           message.inService = reader.bool();
           continue;
         }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.regPrd = reader.uint32();
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -341,6 +357,11 @@ export const ServedCell: MessageFns<ServedCell> = {
         : isSet(object.in_service)
         ? globalThis.Boolean(object.in_service)
         : false,
+      regPrd: isSet(object.regPrd)
+        ? globalThis.Number(object.regPrd)
+        : isSet(object.reg_prd)
+        ? globalThis.Number(object.reg_prd)
+        : undefined,
     };
   },
 
@@ -364,6 +385,9 @@ export const ServedCell: MessageFns<ServedCell> = {
     if (message.inService !== false) {
       obj.inService = message.inService;
     }
+    if (message.regPrd !== undefined) {
+      obj.regPrd = Math.round(message.regPrd);
+    }
     return obj;
   },
 
@@ -378,6 +402,7 @@ export const ServedCell: MessageFns<ServedCell> = {
     message.mccDigits = object.mccDigits ?? "";
     message.imsi1112Digits = object.imsi1112Digits ?? "";
     message.inService = object.inService ?? false;
+    message.regPrd = object.regPrd ?? undefined;
     return message;
   },
 };

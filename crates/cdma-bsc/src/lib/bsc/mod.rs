@@ -7,12 +7,16 @@ pub(crate) mod access;
 pub(crate) mod access_identity;
 pub(crate) mod access_signal;
 pub(crate) mod authentication;
+pub mod broadcast;
 pub mod bts_attach;
 pub mod bts_registry;
 #[allow(dead_code)]
 pub(crate) mod core;
 #[allow(dead_code)]
 pub(crate) mod events;
+pub(crate) mod feature_notification;
+pub(crate) mod flash;
+pub mod forward_dtmf;
 pub mod hrpd_coord;
 #[allow(dead_code)]
 pub mod launcher;
@@ -26,6 +30,7 @@ pub(crate) mod packet;
 pub(crate) mod paging;
 #[allow(dead_code)]
 pub(crate) mod runtime;
+pub(crate) mod service_redirection;
 #[allow(dead_code)]
 pub(crate) mod sms;
 pub(crate) mod soft_handoff;

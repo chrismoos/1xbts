@@ -1,5 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
+        .boxed(".bsc.v1.DecodedSms.bearer")
         .build_server(true) // for the #[cfg(test)] in-crate gRPC mock
         .build_client(true)
         .compile_protos(

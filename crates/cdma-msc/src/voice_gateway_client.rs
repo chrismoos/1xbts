@@ -41,7 +41,10 @@ enum VoiceGatewayCommand {
         session_id: String,
         called_number: String,
         caller_number: String,
+        caller_name: Option<String>,
         service_option: u16,
+        caller_privacy: bool,
+        diversion: Option<crate::media_gateway::Diversion>,
     },
     ReleaseCall {
         session_id: String,
@@ -72,6 +75,14 @@ enum VoiceGatewayCommand {
         duration_samples: u16,
         end: bool,
         start_of_event: bool,
+    },
+    SetHold {
+        session_id: String,
+        hold: bool,
+    },
+    MessageWaitingAck {
+        mailbox: String,
+        new_messages: u32,
     },
 }
 
@@ -123,7 +134,10 @@ impl MediaGatewayClient for VoiceGatewayClient {
                 session_id,
                 called_number: req.called_party.unwrap_or_default(),
                 caller_number: req.calling_party.unwrap_or_else(|| "anonymous".to_string()),
+                caller_name: req.calling_name,
                 service_option: req.service_option,
+                caller_privacy: req.caller_privacy,
+                diversion: req.diversion,
             })
             .map_err(|_| MgwError::Unavailable)?;
         Ok(handle)
@@ -247,6 +261,39 @@ impl MediaGatewayClient for VoiceGatewayClient {
                 duration_samples,
                 end,
                 start_of_event,
+            })
+            .map_err(|_| MgwError::Unavailable)
+    }
+
+    async fn set_hold(&self, handle: CallHandle, hold: bool) -> Result<(), MgwError> {
+        if !*self.ready_rx.borrow() {
+            return Err(MgwError::Unavailable);
+        }
+        let session_id = self
+            .handles
+            .lock()
+            .map_err(|_| MgwError::Transport("voice gateway handle map poisoned".to_string()))?
+            .get(&handle)
+            .ok_or(MgwError::UnknownCall(handle))?
+            .session_id
+            .clone();
+        self.command_tx
+            .send(VoiceGatewayCommand::SetHold { session_id, hold })
+            .map_err(|_| MgwError::Unavailable)
+    }
+
+    async fn acknowledge_message_waiting(
+        &self,
+        mailbox: &str,
+        new_messages: u32,
+    ) -> Result<(), MgwError> {
+        if !*self.ready_rx.borrow() {
+            return Err(MgwError::Unavailable);
+        }
+        self.command_tx
+            .send(VoiceGatewayCommand::MessageWaitingAck {
+                mailbox: mailbox.to_string(),
+                new_messages,
             })
             .map_err(|_| MgwError::Unavailable)
     }
@@ -394,7 +441,10 @@ async fn send_command(
             session_id,
             called_number,
             caller_number,
+            caller_name,
             service_option,
+            caller_privacy,
+            diversion,
         } => control_tx
             .send(proto::MscToGatewayEvent {
                 event_id: handle.0.to_string(),
@@ -403,7 +453,10 @@ async fn send_command(
                         session_id,
                         called_number,
                         caller_number,
+                        caller_name,
                         service_option: u32::from(service_option),
+                        caller_privacy,
+                        diversion: diversion.map(diversion_to_proto),
                         ..Default::default()
                     },
                 )),
@@ -497,6 +550,30 @@ async fn send_command(
             })
             .await
             .map_err(|_| "voice gateway control stream closed".to_string()),
+        VoiceGatewayCommand::SetHold { session_id, hold } => control_tx
+            .send(proto::MscToGatewayEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event: Some(proto::msc_to_gateway_event::Event::SetCallHold(
+                    proto::SetCallHold { session_id, hold },
+                )),
+            })
+            .await
+            .map_err(|_| "voice gateway control stream closed".to_string()),
+        VoiceGatewayCommand::MessageWaitingAck {
+            mailbox,
+            new_messages,
+        } => control_tx
+            .send(proto::MscToGatewayEvent {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                event: Some(proto::msc_to_gateway_event::Event::MessageWaitingAck(
+                    proto::MessageWaitingAck {
+                        mailbox,
+                        new_messages,
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| "voice gateway control stream closed".to_string()),
     }
 }
 
@@ -535,12 +612,26 @@ fn convert_gateway_event(
                 called_number: call.called_number,
                 caller_number: call.caller_number,
                 caller_display: call.caller_display,
+                caller_privacy: call.caller_privacy,
+                diversion: call.diversion.map(diversion_from_proto),
                 offered_codecs: call.offered_codecs,
             })
         }
         proto::gateway_to_msc_event::Event::InboundCancel(cancel) => {
             Some(MediaGatewayEvent::InboundCancel {
                 session_id: cancel.session_id,
+            })
+        }
+        proto::gateway_to_msc_event::Event::RemoteHold(hold) => {
+            Some(MediaGatewayEvent::RemoteHold {
+                handle: handle_for_session(handles, &hold.session_id)?,
+                held: hold.held,
+            })
+        }
+        proto::gateway_to_msc_event::Event::MessageWaiting(waiting) => {
+            Some(MediaGatewayEvent::MessageWaiting {
+                mailbox: waiting.mailbox,
+                new_messages: waiting.new_messages,
             })
         }
     }
@@ -607,6 +698,40 @@ fn release_cause_from_i32(reason: i32) -> ReleaseCause {
         }
         proto::ReleaseReason::SetupFailed => ReleaseCause::SetupFailed,
         _ => ReleaseCause::RemoteReleased,
+    }
+}
+
+fn diversion_to_proto(diversion: crate::media_gateway::Diversion) -> proto::Diversion {
+    use crate::media_gateway::DiversionReason;
+    let reason = match diversion.reason {
+        DiversionReason::Unknown => proto::DiversionReason::Unknown,
+        DiversionReason::Unconditional => proto::DiversionReason::Unconditional,
+        DiversionReason::Busy => proto::DiversionReason::UserBusy,
+        DiversionReason::NoAnswer => proto::DiversionReason::NoAnswer,
+        DiversionReason::DoNotDisturb => proto::DiversionReason::DoNotDisturb,
+        DiversionReason::Unavailable => proto::DiversionReason::Unavailable,
+    };
+    proto::Diversion {
+        number: diversion.number,
+        reason: reason as i32,
+        counter: u32::from(diversion.counter),
+    }
+}
+
+fn diversion_from_proto(diversion: proto::Diversion) -> crate::media_gateway::Diversion {
+    use crate::media_gateway::DiversionReason;
+    let reason = match diversion.reason() {
+        proto::DiversionReason::Unconditional => DiversionReason::Unconditional,
+        proto::DiversionReason::UserBusy => DiversionReason::Busy,
+        proto::DiversionReason::NoAnswer => DiversionReason::NoAnswer,
+        proto::DiversionReason::DoNotDisturb => DiversionReason::DoNotDisturb,
+        proto::DiversionReason::Unavailable => DiversionReason::Unavailable,
+        _ => DiversionReason::Unknown,
+    };
+    crate::media_gateway::Diversion {
+        number: diversion.number,
+        reason,
+        counter: u8::try_from(diversion.counter).unwrap_or(u8::MAX),
     }
 }
 

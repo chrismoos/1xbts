@@ -66,6 +66,11 @@ pub struct TxMetrics {
     pub synth_pilot_us: u64,
     pub synth_sync_us: u64,
     pub synth_paging_us: u64,
+    pub synth_qpch_us: u64,
+    /// QPCH slots sent with every indicator on because no plan was ready.
+    pub qpch_missed_plans: u64,
+    /// Fraction of Paging Channel payload bits that carried messages.
+    pub paging_occupancy: f32,
     pub synth_spread_us: u64,
     pub sync_fragments_sent: u64,
     pub paging_fragments_sent: u64,
@@ -544,6 +549,11 @@ impl WalshAllocator {
     }
 
     /// Mark system channels (pilot=0, paging=1, sync=32) as reserved.
+    /// Keeps `code` out of traffic allocation.
+    pub fn reserve(&mut self, code: u8) {
+        self.in_use[code as usize] = true;
+    }
+
     pub fn reserve_system_channels(&mut self, pilot: u8, paging: u8, sync: u8) {
         self.in_use[pilot as usize] = true;
         self.in_use[paging as usize] = true;
@@ -649,6 +659,8 @@ pub struct BtsHandle {
     pub rx_measurements: super::settings::RxMeasurementStore,
     pub air_clock: super::time_source::AirClock,
     pub tx_digital_backoff: TxDigitalBackoff,
+    pub qpch_plans: QpchPlanQueue,
+    pub paging_occupancy: Arc<crate::lac::PagingOccupancy>,
 }
 
 impl BtsHandle {
@@ -1091,7 +1103,12 @@ pub(crate) struct BtsHandleSenders {
     pub hrpd_harq_bus: Arc<HarqBus>,
     pub air_clock: super::time_source::AirClock,
     pub tx_digital_backoff: TxDigitalBackoff,
+    pub qpch_plans: QpchPlanQueue,
+    pub paging_occupancy: Arc<crate::lac::PagingOccupancy>,
 }
+
+/// Quick Paging Channel slot plans from the paging supplier to the TX thread.
+pub type QpchPlanQueue = Arc<ArrayQueue<super::qpch_planner::QpchSlotPlan>>;
 
 /// Create a matched pair of (senders for BTS internals, handle for BSC).
 pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSenders, BtsHandle) {
@@ -1124,8 +1141,15 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         config.downlink.paging.walsh_code as u8,
         config.downlink.sync.walsh_code as u8,
     );
+    if config.downlink.quick_paging.enabled {
+        walsh_alloc.reserve(super::settings::QPCH_WALSH_CODE_64);
+    }
+    let qpch_plans: QpchPlanQueue = Arc::new(ArrayQueue::new(
+        super::qpch_planner::QPCH_PLAN_QUEUE_CAPACITY,
+    ));
 
     let tx_digital_backoff = TxDigitalBackoff::new(config.tx_digital_backoff);
+    let paging_occupancy = Arc::new(crate::lac::PagingOccupancy::default());
     let senders = BtsHandleSenders {
         tx_metrics: tx_metrics_tx,
         rx_metrics: rx_metrics_tx,
@@ -1146,6 +1170,8 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         hrpd_harq_bus: hrpd_harq_bus.clone(),
         air_clock: air_clock.clone(),
         tx_digital_backoff: tx_digital_backoff.clone(),
+        qpch_plans: qpch_plans.clone(),
+        paging_occupancy: paging_occupancy.clone(),
     };
 
     let handle = BtsHandle {
@@ -1172,6 +1198,8 @@ pub(crate) fn create_handle(config: Arc<BtsRuntimeSettings>) -> (BtsHandleSender
         rx_measurements,
         air_clock,
         tx_digital_backoff,
+        qpch_plans,
+        paging_occupancy,
     };
 
     (senders, handle)

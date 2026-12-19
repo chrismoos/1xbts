@@ -6,7 +6,8 @@ use crate::{
     BaseStationChallengeMessage, BaseStationChallengeResponseMessage, BsServiceRequestMessage,
     BsServiceResponseMessage, ClearCommandMessage, ClearCompleteMessage, ClearRequestMessage,
     CmServiceRequestMessage, CompleteLayer3InformationMessage, ConnectMessage,
-    HandoffCommandMessage, HandoffCommencedMessage, HandoffCompleteMessage, HandoffFailureMessage,
+    FlashWithInformationAckMessage, FlashWithInformationMessage, HandoffCommandMessage,
+    HandoffCommencedMessage, HandoffCompleteMessage, HandoffFailureMessage,
     HandoffPerformedMessage, HandoffRequestAcknowledgeMessage, HandoffRequestMessage,
     HandoffRequiredMessage, HandoffRequiredRejectMessage, LocationUpdatingAcceptMessage,
     LocationUpdatingRejectMessage, LocationUpdatingRequestMessage, PagingRequestMessage,
@@ -337,7 +338,10 @@ impl CallControlProcedure {
         _message: &AlertWithInformationMessage,
     ) -> Result<Transition<CallControlState, CallControlTimer>> {
         match self.state {
-            CallControlState::Assigned | CallControlState::Alerting => {
+            // Connected re-alerts the mobile for a waiting call (A.S0013-D 3.6.2).
+            CallControlState::Assigned
+            | CallControlState::Alerting
+            | CallControlState::Connected => {
                 let previous = self.state;
                 self.state = CallControlState::Alerting;
                 Ok(transition(previous, self.state, None))
@@ -345,7 +349,24 @@ impl CallControlProcedure {
             state => Err(invalid_transition(
                 "CallControl",
                 state.as_str(),
-                "Alert With Information is only valid from Assigned or Alerting",
+                "Alert With Information is only valid from Assigned, Alerting or Connected",
+            )),
+        }
+    }
+
+    /// Applies `Flash with Information` or its Ack without changing state
+    /// (A.S0014-D 2.2.1.1).
+    pub fn on_flash_with_information(
+        &mut self,
+    ) -> Result<Transition<CallControlState, CallControlTimer>> {
+        match self.state {
+            CallControlState::Assigned
+            | CallControlState::Alerting
+            | CallControlState::Connected => Ok(transition(self.state, self.state, None)),
+            state => Err(invalid_transition(
+                "CallControl",
+                state.as_str(),
+                "Flash with Information is only valid from Assigned, Alerting or Connected",
             )),
         }
     }
@@ -1458,6 +1479,8 @@ pub enum ProcedureMessage {
     ClearCommand(ClearCommandMessage),
     ClearComplete(ClearCompleteMessage),
     AlertWithInformation(AlertWithInformationMessage),
+    FlashWithInformation(FlashWithInformationMessage),
+    FlashWithInformationAck(FlashWithInformationAckMessage),
     BsServiceRequest(BsServiceRequestMessage),
     BsServiceResponse(BsServiceResponseMessage),
     UserZoneUpdate(UserZoneUpdateMessage),
@@ -1502,6 +1525,8 @@ impl ProcedureMessage {
             Self::ClearCommand(_) => "Clear Command",
             Self::ClearComplete(_) => "Clear Complete",
             Self::AlertWithInformation(_) => "Alert With Information",
+            Self::FlashWithInformation(_) => "Flash with Information",
+            Self::FlashWithInformationAck(_) => "Flash with Information Ack",
             Self::BsServiceRequest(_) => "BS Service Request",
             Self::BsServiceResponse(_) => "BS Service Response",
             Self::UserZoneUpdate(_) => "User Zone Update",
@@ -1528,6 +1553,7 @@ impl ProcedureMessage {
         match self {
             Self::CompleteLayer3Information(_)
             | Self::CmServiceRequest(_)
+            | Self::FlashWithInformationAck(_)
             | Self::PagingResponse(_)
             | Self::AuthenticationResponse(_)
             | Self::BaseStationChallenge(_)
@@ -1559,6 +1585,7 @@ impl ProcedureMessage {
             | Self::HandoffRequiredReject(_)
             | Self::Progress(_)
             | Self::AlertWithInformation(_)
+            | Self::FlashWithInformation(_)
             | Self::ParameterUpdateRequest(_)
             | Self::PrivacyModeCommand(_)
             | Self::LocationUpdatingAccept(_)
@@ -1637,7 +1664,8 @@ impl ProcedureEngine {
         message: &ProcedureMessage,
     ) -> Result<EngineEvent> {
         let expected = message.expected_direction();
-        if direction != expected {
+        let either_direction = matches!(message, ProcedureMessage::FlashWithInformation(_));
+        if direction != expected && !either_direction {
             return Err(ProcedureError::InvalidDirection {
                 procedure: "A1ProcedureEngine",
                 message: message.name(),
@@ -1723,6 +1751,10 @@ impl ProcedureEngine {
             )),
             ProcedureMessage::AlertWithInformation(message) => Ok(EngineEvent::CallControl(
                 self.call_control.on_alert_with_information(message)?,
+            )),
+            ProcedureMessage::FlashWithInformation(_)
+            | ProcedureMessage::FlashWithInformationAck(_) => Ok(EngineEvent::CallControl(
+                self.call_control.on_flash_with_information()?,
             )),
             ProcedureMessage::BsServiceRequest(message) => {
                 Ok(EngineEvent::BsService(self.bs_service.on_request(message)?))
@@ -1813,5 +1845,23 @@ impl ProcedureEngine {
                 self.target_handoff.on_timer_expired(timer)?,
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod flash_tests {
+    use super::*;
+
+    #[test]
+    fn flash_is_accepted_only_on_an_assigned_call() {
+        let mut idle = CallControlProcedure::new();
+        assert!(idle.on_flash_with_information().is_err());
+
+        let mut connected = CallControlProcedure {
+            state: CallControlState::Connected,
+        };
+        let transition = connected.on_flash_with_information().unwrap();
+        assert_eq!(transition.new_state, CallControlState::Connected);
+        assert_eq!(connected.state(), CallControlState::Connected);
     }
 }

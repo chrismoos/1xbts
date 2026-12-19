@@ -3,13 +3,14 @@ use std::fmt::{Display, Formatter};
 use async_trait::async_trait;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InterconnectSms {
+    pub priority: Option<u8>,
     pub sms_id: Uuid,
     pub source: String,
     pub destination: String,
     pub text: String,
-    /// C.S0015 bearer data must be delivered verbatim.
+    /// User Data octets for the specified C.S0015 teleservice.
     pub bearer_data: Option<Vec<u8>>,
     pub teleservice: Option<u16>,
 }

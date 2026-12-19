@@ -5,16 +5,18 @@ use cdma_bts::lac::sar_fragment_ftch_pdu_dsch;
 use cdma_bts::receiver::access_layer3::{FdschMessage, FdschPdu};
 use cdma_bts::receiver::layer3::SystemParametersMessage;
 use cdma_common::access::{
-    AccessMessage, AccessMessageHeader, BdtmfmOffLength, BdtmfmOnLength,
-    PowerMeasurementReportMessage, SendBurstDtmfMessage, bdtmfm_digit,
+    AccessInfoRecord, AccessMessage, AccessMessageHeader, BdtmfmOffLength, BdtmfmOnLength,
+    FlashWithInfoMessage, PowerMeasurementReportMessage, SendBurstDtmfMessage, bdtmfm_digit,
+    bdtmfm_digit_char,
 };
 use cdma_common::bits::Bitstream;
+use cdma_common::lac::info_records::{ReverseInfoRecordType, encode_keypad_facility};
 use cdma_voice::{SAMPLES_PER_FRAME, VoiceCodec, VoiceDecoder, VoiceEncoder, VoiceRate};
 
 use crate::forward_traffic_rx::UnsupportedForwardPdu;
+use crate::traffic_tx::encode_multipart_sms_submit;
 use cdma_common::consts::{BURST_TYPE_SMS, SERVICE_OPTION_SMS};
 use cdma_common::lac::message_types::{MessageId, WireChannel};
-use cdma_common::sms::encode_mo_sms_submit;
 use num_complex::Complex32;
 
 use crate::forward_rx::directed::{
@@ -103,8 +105,15 @@ pub enum TrafficOutcome {
     ServiceConnected {
         service_option: u16,
     },
-    Ringing {
-        caller_number: Option<String>,
+    Ringing(CallerId),
+    FlashReceived {
+        records: String,
+    },
+    MessageWaiting {
+        count: u8,
+    },
+    BurstDtmfReceived {
+        digits: String,
     },
     DataBurst {
         burst_type: u8,
@@ -232,6 +241,183 @@ impl DtmfBurst {
     }
 }
 
+const FLASH_WITH_INFORMATION: &str = "Flash With Information";
+
+pub struct Flash {
+    body: Bitstream,
+}
+
+impl Flash {
+    /// A bare flash, or one with the digits in a Keypad Facility record
+    /// (C.S0005-E 2.7.4.2).
+    pub fn new(digits: &str) -> Result<Self, String> {
+        let records = if digits.is_empty() {
+            Vec::new()
+        } else {
+            vec![AccessInfoRecord {
+                record_type: ReverseInfoRecordType::KeypadFacility as u8,
+                data: encode_keypad_facility(digits).map_err(|error| error.to_string())?,
+            }]
+        };
+        let body = AccessMessage::FlashWithInfo(FlashWithInfoMessage {
+            header: AccessMessageHeader {
+                pd: 0,
+                message_id: MessageId::FlashWithInfo,
+            },
+            con_ref: None,
+            records,
+            remaining_bits: 0,
+        })
+        .to_rdsch_sdu()?;
+        Ok(Self { body })
+    }
+}
+
+pub fn describe_forward_flash(records: &cdma_common::lac::InfoRecordList) -> String {
+    use cdma_common::lac::paging_messages::{CallingPartyNumberRecord, InfoRecordType};
+    let parts: Vec<String> = records
+        .iter()
+        .map(
+            |record| match InfoRecordType::from_wire(record.record_type) {
+                Some(InfoRecordType::Signal) => match record.signal_info() {
+                    Ok(Some(signal)) if signal.signal_type == SIGNAL_TYPE_TONE => {
+                        tone_name(signal.signal)
+                    }
+                    Ok(Some(signal)) => format!("signal 0x{:02x}", signal.signal),
+                    _ => "signal".to_string(),
+                },
+                Some(InfoRecordType::CallingPartyNumber) => {
+                    match CallingPartyNumberRecord::decode_content_bytes(&record.data) {
+                        Ok(number) => format!("caller {}", number.digits),
+                        Err(_) => "caller".to_string(),
+                    }
+                }
+                Some(InfoRecordType::CallWaitingIndicator) => {
+                    match record.call_waiting_indicator_info() {
+                        Ok(Some(indicator)) => format!(
+                            "call waiting {}",
+                            if indicator.call_waiting { "on" } else { "off" }
+                        ),
+                        _ => "call waiting".to_string(),
+                    }
+                }
+                _ => format!("record 0x{:02x}", record.record_type),
+            },
+        )
+        .collect();
+    if parts.is_empty() {
+        "no records".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// C.S0005-E Table 3.7.5.5-1 SIGNAL_TYPE for a tone signal.
+const SIGNAL_TYPE_TONE: u8 = 0b00;
+const SIGNAL_TYPE_ISDN_ALERTING: u8 = 0b01;
+const SIGNAL_TYPE_IS54B_ALERTING: u8 = 0b10;
+
+/// The cadence of an alert other than the standard ring (C.S0005-E Tables
+/// 3.7.5.5-4 and 3.7.5.5-5).
+fn alert_cadence(signal_type: u8, signal: u8) -> Option<String> {
+    let name = match (signal_type, signal) {
+        (SIGNAL_TYPE_ISDN_ALERTING, 0x00) | (SIGNAL_TYPE_IS54B_ALERTING, 0x01) => return None,
+        (SIGNAL_TYPE_ISDN_ALERTING, 0x01) => "intergroup",
+        (SIGNAL_TYPE_ISDN_ALERTING, 0x02) => "special/priority",
+        (SIGNAL_TYPE_ISDN_ALERTING, 0x04) => "ping ring",
+        (SIGNAL_TYPE_IS54B_ALERTING, 0x02) => "short-short",
+        (SIGNAL_TYPE_IS54B_ALERTING, 0x03) => "short-short-long",
+        (SIGNAL_TYPE_IS54B_ALERTING, 0x04) => "short-short-2",
+        (SIGNAL_TYPE_IS54B_ALERTING, 0x05) => "short-long-short",
+        (SIGNAL_TYPE_IS54B_ALERTING, 0x06) => "short-short-short-short",
+        _ => return Some(format!("signal type {signal_type} 0x{signal:02x}")),
+    };
+    Some(name.to_string())
+}
+
+/// The caller identity of an alert (C.S0005-E 3.7.5.3, 3.7.5.1, 3.7.5.11).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CallerId {
+    pub number: Option<String>,
+    pub name: Option<String>,
+    /// The network withheld the number (PI restricted).
+    pub restricted: bool,
+    pub redirecting_number: Option<String>,
+    /// The cadence when the network asked for a distinctive ring.
+    #[serde(default)]
+    pub alert_cadence: Option<String>,
+}
+
+impl CallerId {
+    pub fn from_alert(
+        alert: &cdma_common::lac::paging_messages::AlertWithInformationMessage,
+    ) -> Self {
+        use cdma_common::lac::paging_messages::{InfoRecordType, presentation_indicator};
+        let calling = alert.calling_party();
+        let restricted = calling.as_ref().is_some_and(|record| {
+            record.presentation_indicator == presentation_indicator::RESTRICTED
+        });
+        let redirecting_number = alert.records.0.iter().find_map(|record| {
+            (record.record_type == InfoRecordType::RedirectingNumber as u8)
+                .then(|| record.party_number_info().ok().flatten())
+                .flatten()
+                .map(|number| number.digits)
+                .filter(|digits| !digits.is_empty())
+        });
+        Self {
+            number: calling
+                .map(|record| record.digits)
+                .filter(|digits| !digits.is_empty()),
+            name: alert.display_text(),
+            restricted,
+            redirecting_number,
+            alert_cadence: alert
+                .signal()
+                .filter(|signal| signal.signal_type != SIGNAL_TYPE_TONE)
+                .and_then(|signal| alert_cadence(signal.signal_type, signal.signal)),
+        }
+    }
+
+    /// The text a phone shows for the caller.
+    pub fn label(&self) -> String {
+        let number = if self.restricted {
+            "Restricted".to_string()
+        } else {
+            self.number.clone().unwrap_or_else(|| "Unknown".to_string())
+        };
+        let mut label = match &self.name {
+            Some(name) => format!("{name} <{number}>"),
+            None => number,
+        };
+        if let Some(redirecting) = &self.redirecting_number {
+            label.push_str(&format!(" (forwarded from {redirecting})"));
+        }
+        if let Some(cadence) = &self.alert_cadence {
+            label.push_str(&format!(" [{cadence} ring]"));
+        }
+        label
+    }
+}
+
+/// SIGNAL names of C.S0005-E Table 3.7.5.5-3 for tone signals.
+fn tone_name(signal: u8) -> String {
+    match signal {
+        0x00 => "dial tone".to_string(),
+        0x01 => "ringback".to_string(),
+        0x02 => "intercept".to_string(),
+        0x03 => "abbreviated intercept".to_string(),
+        0x04 => "reorder".to_string(),
+        0x05 => "abbreviated reorder".to_string(),
+        0x06 => "busy".to_string(),
+        0x07 => "confirm".to_string(),
+        0x08 => "answer".to_string(),
+        0x09 => "call waiting tone".to_string(),
+        0x0A => "pip".to_string(),
+        0x3F => "tones off".to_string(),
+        other => format!("tone 0x{other:02x}"),
+    }
+}
+
 pub struct TrafficSession {
     esn: u32,
     assignment: ChannelAssignment,
@@ -246,6 +432,7 @@ pub struct TrafficSession {
     last_rx_ack_seq: u8,
     sms: Option<OutgoingSms>,
     sms_sent: bool,
+    sms_parts_awaiting_ack: usize,
     sms_cause_deadline_frame: Option<u64>,
     forward_confirmed: bool,
     initialization_deadline_chip: u64,
@@ -258,6 +445,8 @@ pub struct TrafficSession {
     connected: bool,
     incoming: bool,
     ringing: bool,
+    /// Alerting again for a waiting call during a connected call.
+    realerting: bool,
     answered: bool,
     end_chip: Option<u64>,
     released_by: Option<&'static str>,
@@ -301,6 +490,7 @@ impl TrafficSession {
             last_rx_ack_seq: ACK_SEQ_NONE,
             sms,
             sms_sent: false,
+            sms_parts_awaiting_ack: 0,
             sms_cause_deadline_frame: None,
             forward_confirmed: false,
             initialization_deadline_chip: now.saturating_add(TRAFFIC_INITIALIZATION_CHIPS),
@@ -310,6 +500,7 @@ impl TrafficSession {
             connected: false,
             incoming,
             ringing: false,
+            realerting: false,
             answered: false,
             end_chip: None,
             released_by: None,
@@ -382,7 +573,49 @@ impl TrafficSession {
         Ok(())
     }
 
+    /// Sends a Flash With Information Message in assured mode.
+    pub fn send_flash(&mut self, flash: Flash) -> Result<(), String> {
+        if !self.connected
+            || VoiceCodec::from_service_option(self.service_option).is_none()
+            || (self.incoming && !self.answered)
+            || self.release_msg_seq.is_some()
+            || self.end_chip.is_some()
+            || self.ended
+        {
+            return Err("a flash requires an active voice call".into());
+        }
+        self.queue_pdu(FLASH_WITH_INFORMATION, flash.body, true);
+        Ok(())
+    }
+
+    fn on_alert(
+        &mut self,
+        alert: &cdma_common::lac::paging_messages::AlertWithInformationMessage,
+        out: &mut Vec<TrafficOutcome>,
+    ) {
+        let alerting_signal = alert
+            .signal()
+            .is_some_and(|signal| signal.signal_type != SIGNAL_TYPE_TONE);
+        if self.connected && (!self.incoming || self.answered) && alerting_signal {
+            // An alerting AWIM in the Conversation Substate rings again
+            // (C.S0005-E Waiting for Mobile Station Answer Substate), and
+            // answering sends a Connect Order.
+            self.realerting = true;
+            self.ringing = true;
+            out.push(TrafficOutcome::Ringing(CallerId::from_alert(alert)));
+        } else if self.incoming && !self.answered {
+            self.ringing = true;
+            out.push(TrafficOutcome::Ringing(CallerId::from_alert(alert)));
+        }
+    }
+
     pub fn answer(&mut self) -> bool {
+        if self.realerting {
+            self.realerting = false;
+            self.ringing = false;
+            self.queue_pdu("Connect Order", connect_order_body(), true);
+            return true;
+        }
         if !self.incoming || !self.ringing || self.answered {
             return false;
         }
@@ -444,6 +677,11 @@ impl TrafficSession {
         if !self.sms_sent || self.release_msg_seq.is_some() {
             return;
         }
+        if self.sms_parts_awaiting_ack > 1 {
+            self.sms_parts_awaiting_ack -= 1;
+            return;
+        }
+        self.sms_parts_awaiting_ack = 0;
         self.pending = None;
         self.release();
     }
@@ -741,30 +979,42 @@ impl TrafficSession {
         if !self.connected {
             log::info!("cdma-ms: no service connection yet, sending the SMS anyway");
         }
-        let sms_bytes = encode_mo_sms_submit(&sms.destination, &sms.text, SMS_MESSAGE_ID);
-        let msg_seq = self.seq.next(true);
-        let pdu = build_reverse_data_burst_pdu(
-            &sms_bytes,
-            BURST_TYPE_SMS,
-            1,
-            msg_seq,
-            self.last_rx_ack_seq,
-            true,
-        );
-        self.outbox.push_back(OutPdu {
-            name: "Data Burst (SMS)",
-            bits: pdu,
-            ack_seq: self.last_rx_ack_seq,
-            msg_seq,
-            ack_req: true,
-        });
-        self.tx_notices.push_back(TrafficTxNotice {
-            name: "Data Burst (SMS)",
-            msg_seq,
-            ack_seq: self.last_rx_ack_seq,
-            ack_req: true,
-            retransmission: false,
-        });
+        let segments =
+            match encode_multipart_sms_submit(&sms.destination, &sms.text, SMS_MESSAGE_ID) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    log::warn!("cdma-ms: cannot encode SMS: {error}");
+                    self.sms_sent = true;
+                    self.release();
+                    return;
+                }
+            };
+        self.sms_parts_awaiting_ack = segments.len();
+        for sms_bytes in segments {
+            let msg_seq = self.seq.next(true);
+            let pdu = build_reverse_data_burst_pdu(
+                &sms_bytes,
+                BURST_TYPE_SMS,
+                1,
+                msg_seq,
+                self.last_rx_ack_seq,
+                true,
+            );
+            self.outbox.push_back(OutPdu {
+                name: "Data Burst (SMS)",
+                bits: pdu,
+                ack_seq: self.last_rx_ack_seq,
+                msg_seq,
+                ack_req: true,
+            });
+            self.tx_notices.push_back(TrafficTxNotice {
+                name: "Data Burst (SMS)",
+                msg_seq,
+                ack_seq: self.last_rx_ack_seq,
+                ack_req: true,
+                retransmission: false,
+            });
+        }
         self.sms_sent = true;
         self.sms_cause_deadline_frame =
             Some(self.frames_sent.saturating_add(SMS_CAUSE_WAIT_FRAMES));
@@ -906,16 +1156,31 @@ impl TrafficSession {
                     _ => {}
                 }
             }
-            FdschMessage::AlertWithInformation(alert) => {
-                if self.incoming && !self.answered {
-                    self.ringing = true;
-                    out.push(TrafficOutcome::Ringing {
-                        caller_number: alert
-                            .calling_party
-                            .as_ref()
-                            .map(|record| record.digits.clone()),
+            FdschMessage::AlertWithInformation(alert) => self.on_alert(alert, &mut out),
+            FdschMessage::ExtendedAlertWithInformation(alert) => {
+                let alert = cdma_common::lac::paging_messages::AlertWithInformationMessage {
+                    records: alert.records.clone(),
+                };
+                self.on_alert(&alert, &mut out);
+            }
+            FdschMessage::FlashWithInformation(flash) => {
+                out.push(TrafficOutcome::FlashReceived {
+                    records: describe_forward_flash(&flash.records),
+                });
+                if let Some(count) = flash
+                    .records
+                    .iter()
+                    .find_map(|record| record.message_waiting_info().ok().flatten())
+                {
+                    out.push(TrafficOutcome::MessageWaiting {
+                        count: count.msg_count,
                     });
                 }
+            }
+            FdschMessage::SendBurstDtmf(burst) => {
+                out.push(TrafficOutcome::BurstDtmfReceived {
+                    digits: burst.digits.iter().map(|&d| bdtmfm_digit_char(d)).collect(),
+                });
             }
             FdschMessage::ServiceConnect(sc) => {
                 self.queue_pdu(
@@ -1010,6 +1275,7 @@ fn rdsch_pdu(name: &str, body: &Bitstream, ack_seq: u8, msg_seq: u8, ack_req: bo
             MessageId::Order
         }
         SEND_BURST_DTMF => MessageId::SendBurstDtmf,
+        FLASH_WITH_INFORMATION => MessageId::FlashWithInfo,
         "Service Connect Completion" => MessageId::ServiceConnectCompletion,
         "Power Measurement Report" => MessageId::PowerMeasurementReport,
         "Status Response" => MessageId::StatusResponse,
@@ -1187,6 +1453,78 @@ mod tests {
     }
 
     #[test]
+    fn flash_is_sent_assured_with_keypad_digits() {
+        for digits in ["", "5551234"] {
+            let mut session = connected_voice_session();
+            session.send_flash(Flash::new(digits).unwrap()).unwrap();
+            let pdu = session
+                .outbox
+                .iter()
+                .find(|pdu| pdu.name == FLASH_WITH_INFORMATION)
+                .expect("flash queued");
+            assert!(pdu.ack_req);
+            let decoded = RdschPdu::decode(&byte_aligned(&pdu.bits)).unwrap();
+            let AccessMessage::FlashWithInfo(message) = decoded.l3 else {
+                panic!("expected Flash With Information")
+            };
+            assert_eq!(message.dialed_digits().unwrap_or_default(), digits);
+            assert_eq!(message.records.is_empty(), digits.is_empty());
+        }
+        let mut idle = TrafficSession::new(7, assignment(), 3, None, true, None, 0, FRAME_CHIPS);
+        assert!(idle.send_flash(Flash::new("").unwrap()).is_err());
+    }
+
+    #[test]
+    fn forward_flash_and_burst_dtmf_are_reported() {
+        use cdma_common::lac::paging_messages::{
+            ForwardFlashWithInformationMessage, ForwardSendBurstDtmfMessage, InformationRecord,
+        };
+        let mut session = connected_voice_session();
+        let arq = RdschArqHeader {
+            ack_seq: 7,
+            msg_seq: 3,
+            ack_req: true,
+            encryption: 0,
+        };
+        let mut records = cdma_common::lac::InfoRecordList::default();
+        records.push(InformationRecord::signal(SignalInfoRecord {
+            signal_type: 0,
+            alert_pitch: 0,
+            signal: 0x09,
+        }));
+        records.push(InformationRecord {
+            record_type: 0x15,
+            data: vec![0x80],
+        });
+        let outcomes = session.on_forward(&FdschPdu {
+            message_id: MessageId::FlashWithInfo,
+            raw_msg_type: 0,
+            arq: arq.clone(),
+            body: FdschMessage::FlashWithInformation(ForwardFlashWithInformationMessage {
+                records,
+            }),
+        });
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            TrafficOutcome::FlashReceived { records } if records == "call waiting tone, call waiting on"
+        )));
+        let outcomes = session.on_forward(&FdschPdu {
+            message_id: MessageId::SendBurstDtmf,
+            raw_msg_type: 0,
+            arq: RdschArqHeader { msg_seq: 4, ..arq },
+            body: FdschMessage::SendBurstDtmf(ForwardSendBurstDtmfMessage {
+                dtmf_on_length: BdtmfmOnLength::Ms95,
+                dtmf_off_length: BdtmfmOffLength::Ms60,
+                digits: vec![1, bdtmfm_digit::ZERO, bdtmfm_digit::POUND],
+            }),
+        });
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            TrafficOutcome::BurstDtmfReceived { digits } if digits == "10#"
+        )));
+    }
+
+    #[test]
     fn dtmf_burst_requires_connected_voice_and_stops_at_release() {
         let burst = || DtmfBurst::new("1").unwrap();
         let mut session = connected_voice_session();
@@ -1244,6 +1582,59 @@ mod tests {
         assigned.frame_offset = 7;
         let session = TrafficSession::new(7, assigned, 6, None, false, None, 24_576, 0);
         assert_eq!(session.start_chip(), 35_328);
+    }
+
+    #[test]
+    fn multipart_sms_waits_for_each_transport_ack_before_release() {
+        let sms = OutgoingSms {
+            destination: "5912".into(),
+            text: "你好😀".repeat(20),
+        };
+        let mut session = TrafficSession::new(
+            7,
+            assignment(),
+            6,
+            Some(sms),
+            false,
+            None,
+            1_000,
+            FRAME_CHIPS,
+        );
+        session.set_forward_confirmed(true);
+        session.frames_sent = PREAMBLE_FRAMES + SERVICE_WAIT_FRAMES;
+        session.maybe_send_sms();
+        assert_eq!(session.sms_parts_awaiting_ack, 2);
+        session.complete_sms();
+        assert_eq!(session.sms_parts_awaiting_ack, 1);
+        assert!(session.release_msg_seq.is_none());
+        session.complete_sms();
+        assert!(session.release_msg_seq.is_some());
+    }
+
+    #[test]
+    fn oversized_sms_releases_traffic_without_sending_a_data_burst() {
+        let sms = OutgoingSms {
+            destination: "5551234".into(),
+            text: "a".repeat(2000),
+        };
+        let mut session = TrafficSession::new(
+            7,
+            assignment(),
+            6,
+            Some(sms),
+            false,
+            None,
+            1_000,
+            FRAME_CHIPS,
+        );
+        session.set_forward_confirmed(true);
+        session.frames_sent = PREAMBLE_FRAMES + SERVICE_WAIT_FRAMES;
+        session.maybe_send_sms();
+        assert!(session.sms_sent);
+        assert!(session.release_msg_seq.is_some());
+        assert!(session.release_deadline_chip.is_some());
+        assert_eq!(session.outbox.len(), 1);
+        assert_eq!(session.outbox[0].name, "Release Order");
     }
 
     #[test]
@@ -1434,28 +1825,35 @@ mod tests {
                 ack_req: true,
                 encryption: 0,
             },
-            body: FdschMessage::AlertWithInformation(AlertWithInformationMessage {
-                signal_info: Some(SignalInfoRecord {
-                    signal_type: 2,
-                    alert_pitch: 0,
-                    signal: 1,
-                }),
-                calling_party: Some(CallingPartyNumberRecord {
-                    number_type: 3,
-                    number_plan: 1,
-                    presentation_indicator: 0,
-                    screening_indicator: 3,
-                    digits: "5551212".to_string(),
-                }),
+            body: FdschMessage::AlertWithInformation({
+                let mut alert = AlertWithInformationMessage::with_signal(
+                    SignalInfoRecord {
+                        signal_type: 2,
+                        alert_pitch: 0,
+                        signal: 1,
+                    },
+                    Some(&CallingPartyNumberRecord {
+                        number_type: 3,
+                        number_plan: 1,
+                        presentation_indicator: 0,
+                        screening_indicator: 3,
+                        digits: "5551212".to_string(),
+                    }),
+                );
+                alert.records.0.push(
+                    cdma_common::lac::paging_messages::InformationRecord::display("Ada").unwrap(),
+                );
+                alert
             }),
         };
 
         let outcomes = session.on_forward(&alert);
         assert!(outcomes.iter().any(|outcome| matches!(
             outcome,
-            TrafficOutcome::Ringing {
-                caller_number: Some(number)
-            } if number == "5551212"
+            TrafficOutcome::Ringing(caller)
+                if caller.number.as_deref() == Some("5551212")
+                    && caller.name.as_deref() == Some("Ada")
+                    && caller.label() == "Ada <5551212>"
         )));
         assert!(session.answer());
         assert!(!session.answer(), "answer is idempotent");
@@ -1465,6 +1863,58 @@ mod tests {
             .find(|pdu| pdu.name == "Connect Order")
             .expect("answer must queue the Connect Order");
         assert_eq!(&connect.bits.bits()[17..23], &[0, 1, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn distinctive_alert_names_its_cadence() {
+        let caller = |signal_type, signal| {
+            CallerId::from_alert(&AlertWithInformationMessage::with_signal(
+                SignalInfoRecord {
+                    signal_type,
+                    alert_pitch: 0,
+                    signal,
+                },
+                None,
+            ))
+        };
+        assert_eq!(caller(2, 1).alert_cadence, None);
+        let recall = caller(2, 3);
+        assert_eq!(recall.alert_cadence.as_deref(), Some("short-short-long"));
+        assert_eq!(recall.label(), "Unknown [short-short-long ring]");
+    }
+
+    #[test]
+    fn connected_call_is_realerted_and_answers_with_connect_order() {
+        let mut session =
+            TrafficSession::new(7, assignment(), 3, None, false, None, 0, FRAME_CHIPS);
+        session.connected = true;
+        let alert = FdschPdu {
+            message_id: MessageId::AlertWithInformation,
+            raw_msg_type: 0,
+            arq: RdschArqHeader {
+                ack_seq: 7,
+                msg_seq: 3,
+                ack_req: true,
+                encryption: 0,
+            },
+            body: FdschMessage::AlertWithInformation(AlertWithInformationMessage::with_signal(
+                SignalInfoRecord {
+                    signal_type: 2,
+                    alert_pitch: 0,
+                    signal: 1,
+                },
+                None,
+            )),
+        };
+        assert!(
+            session
+                .on_forward(&alert)
+                .iter()
+                .any(|outcome| matches!(outcome, TrafficOutcome::Ringing(_)))
+        );
+        assert!(session.answer());
+        assert!(!session.answer());
+        assert!(session.outbox.iter().any(|pdu| pdu.name == "Connect Order"));
     }
 
     #[test]
@@ -1487,7 +1937,7 @@ mod tests {
             !session
                 .on_forward(&alert)
                 .iter()
-                .any(|outcome| matches!(outcome, TrafficOutcome::Ringing { .. }))
+                .any(|outcome| matches!(outcome, TrafficOutcome::Ringing(_)))
         );
         assert!(!session.answer());
     }

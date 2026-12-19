@@ -1409,7 +1409,7 @@ impl PacaProcedure {
                         self.mobile_identity_imsi = Some(imsi.clone());
                     }
                 }
-                MobileIdentity::Esn(_) => {
+                MobileIdentity::Esn(_) | MobileIdentity::BroadcastAddress(_) => {
                     return Err(Error::InvalidMessage {
                         message_type: MessageType::PacaUpdate.value(),
                         reason: "PACA Update mobile identity must be IMSI when present",

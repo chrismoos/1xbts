@@ -60,6 +60,10 @@ pub const SERVICE_OPTION_QCELP13: u16 = 32768;
 /// Data Burst Message BURST_TYPE for SMS (TIA-637).
 pub const BURST_TYPE_SMS: u8 = 0b000011;
 
+/// The longest encapsulated Paging Channel PDU. MSG_LENGTH is eight bits and
+/// counts octets of MSG_LENGTH, PDU and CRC (C.S0004-E §3.1.2.4.1.2).
+pub const MAX_PCH_MESSAGE_BITS: usize = u8::MAX as usize * 8;
+
 /// Data Burst Message BURST_TYPE for OTASP/OTAPA payloads (C.S0016-D §2.3).
 pub const BURST_TYPE_OTASP: u8 = 0b000100;
 

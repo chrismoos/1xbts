@@ -98,6 +98,63 @@ impl SduId {
 pub enum MobileIdentity {
     Imsi(String),
     Esn(u32),
+    /// Type of Identity '010', the IS-2001 §6.2.2.16 Broadcast Address that
+    /// A.S0003-A §7.4 refers to. Used on Abis-PCH Msg Transfer for an SMS
+    /// broadcast, the same element and type as A1 ADDS Page.
+    BroadcastAddress(BroadcastAddress),
+}
+
+/// Broadcast Address value octets after the type octet (A.S0014-D §4.2.13):
+/// Priority(2) Message ID(6), Zone ID, Service (MSB first), Language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BroadcastAddress {
+    pub priority: u8,
+    pub message_id: u8,
+    pub zone_id: u8,
+    pub service: u16,
+    pub language: u8,
+}
+
+impl BroadcastAddress {
+    /// Type octet: Reserved(5) Type of Identity(3) = '010'.
+    pub const TYPE_OCTET: u8 = 0x02;
+    pub const ENCODED_LEN: usize = 6;
+    const MAX_PRIORITY: u8 = 0b11;
+    const MAX_MESSAGE_ID: u8 = 0b11_1111;
+
+    pub fn encode(&self) -> Result<[u8; Self::ENCODED_LEN]> {
+        if self.priority > Self::MAX_PRIORITY || self.message_id > Self::MAX_MESSAGE_ID {
+            return Err(Error::InvalidValue {
+                context: "Broadcast Address",
+                reason: "priority must fit 2 bits and message id 6 bits",
+            });
+        }
+        let [service_hi, service_lo] = self.service.to_be_bytes();
+        Ok([
+            Self::TYPE_OCTET,
+            self.priority << 6 | self.message_id,
+            self.zone_id,
+            service_hi,
+            service_lo,
+            self.language,
+        ])
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self> {
+        let [_, first, zone_id, service_hi, service_lo, language] =
+            <[u8; Self::ENCODED_LEN]>::try_from(input).map_err(|_| Error::InvalidLength {
+                context: "Broadcast Address Mobile Identity",
+                expected: Self::ENCODED_LEN,
+                actual: input.len(),
+            })?;
+        Ok(Self {
+            priority: first >> 6,
+            message_id: first & Self::MAX_MESSAGE_ID,
+            zone_id,
+            service: u16::from_be_bytes([service_hi, service_lo]),
+            language,
+        })
+    }
 }
 
 impl MobileIdentity {
@@ -110,6 +167,7 @@ impl MobileIdentity {
                 out.extend_from_slice(&esn.to_be_bytes());
                 Ok(out)
             }
+            MobileIdentity::BroadcastAddress(address) => Ok(address.encode()?.to_vec()),
         }
     }
 
@@ -124,6 +182,9 @@ impl MobileIdentity {
         };
         match first & 0x07 {
             0x06 => decode_imsi(first, rest),
+            BroadcastAddress::TYPE_OCTET => Ok(MobileIdentity::BroadcastAddress(
+                BroadcastAddress::decode(input)?,
+            )),
             0x05 => {
                 if input.len() != 5 {
                     return Err(Error::InvalidLength {

@@ -1440,7 +1440,7 @@ mod tests {
                                 let lc_gen = LongCodeGenerator::new_paging_channel_with_state(
                                     1, pilot_pn, lc_state,
                                 );
-                                let (unrepeat_factor, paging_ch_rate) = match paging_rate {
+                                let (symbol_repeats, paging_ch_rate) = match paging_rate {
                                     PagingRate::Rate9600 => (1, PagingChannelRate::Rate9600),
                                     PagingRate::Rate4800 => (2, PagingChannelRate::Rate4800),
                                 };
@@ -1449,13 +1449,14 @@ mod tests {
                                         WalshDecoder::new::<64>(1),
                                         WalshDecoder::new::<64>(0),
                                     )),
-                                    Box::new(Unrepeater::new(unrepeat_factor)),
                                     Box::new(LongCodeDescrambler::new(lc_gen, 64)),
+                                    // Repeats are combined after deinterleaving
+                                    // because repetition precedes the interleaver.
                                     Box::new(DeinterleaverProcessor::new(
                                         BitReversalInterleaver::new(
                                             block_interleaver::SR1_PARAMS_384,
                                         ),
-                                        1,
+                                        symbol_repeats,
                                     )),
                                     Box::new(SoftViterbiDecoderProcessor::new(
                                         SoftViterbiDecoder::new(get_1_2_k9_encoder()),

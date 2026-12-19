@@ -203,6 +203,16 @@ pub struct SipConfig {
     /// Auto-reject inbound INVITEs with 408 if MSC hasn't decided in this many ms; 0 disables.
     #[serde(default = "default_inbound_decision_timeout_ms")]
     pub inbound_decision_timeout_ms: u64,
+    pub message_waiting: SipMessageWaitingConfig,
+}
+
+/// RFC 3842 message-summary NOTIFY.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SipMessageWaitingConfig {
+    pub enabled: bool,
+    /// Empty accepts any source.
+    pub allowed_sources: Vec<std::net::IpAddr>,
 }
 
 fn default_inbound_decision_timeout_ms() -> u64 {
@@ -222,6 +232,7 @@ impl Default for SipConfig {
             auth: SipAuthConfig::default(),
             registration: SipRegistrationConfig::default(),
             inbound_decision_timeout_ms: default_inbound_decision_timeout_ms(),
+            message_waiting: SipMessageWaitingConfig::default(),
         }
     }
 }

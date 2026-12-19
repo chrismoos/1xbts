@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
 use cdma_interconnect::{BindRole, InterconnectConfig};
-use cdma_interconnect::{IncomingSms, MtSink};
+use cdma_interconnect::{IncomingSms, MtAcceptError, MtSink};
 
 const SUBMIT_QUEUE: usize = 64;
 
@@ -149,18 +149,13 @@ where
                         let _ = reply.send(Err(InterconnectError::NotConnected));
                         continue;
                     }
-                    let (data_coding, text) = match smpp_core::text::encode(&message.text) {
-                        Ok(encoded) => encoded,
-                        Err(error) => {
-                            let _ = reply.send(Err(InterconnectError::Rejected(error.to_string())));
-                            continue;
-                        }
-                    };
+                    let (data_coding, text) = crate::text::encode(&message.text);
                     let body = MessageBody {
                         source: Address::unknown(&message.source),
                         destination: Address::unknown(&message.destination),
                         data_coding,
                         text,
+                        priority_flag: message.priority.unwrap_or(0),
                         bearer_data: message.bearer_data.clone(),
                         teleservice: message.teleservice,
                         ..MessageBody::default()
@@ -185,23 +180,48 @@ where
     result
 }
 
-async fn accept(sink: &Arc<dyn MtSink>, body: MessageBody) -> CommandStatus {
-    let text = match smpp_core::text::decode(&body) {
-        Ok(text) => text,
+async fn accept(sink: &Arc<dyn MtSink>, mut body: MessageBody) -> CommandStatus {
+    const SMPP_BINARY: u8 = 4;
+    const WEMT_TELESERVICE: u16 = 4101;
+    let binary_header =
+        body.data_coding == SMPP_BINARY && body.esm_class & smpp_core::esm_class::UDHI != 0;
+    let original_payload = binary_header.then(|| body.text.clone());
+    let concat = match crate::text::strip_header(&mut body) {
+        Ok(concat) => concat,
         Err(_) => return CommandStatus::InvalidMsgLength,
     };
+    let text = if binary_header {
+        String::new()
+    } else {
+        match crate::text::decode(&body) {
+            Ok(text) => text,
+            Err(_) => return CommandStatus::InvalidMsgLength,
+        }
+    };
     let message = IncomingSms {
+        header_ind: binary_header,
+        concat: if binary_header { None } else { concat },
+        priority: Some(body.priority_flag),
+        callback_number: None,
         source: body.source.digits,
         destination: body.destination.digits,
         text,
-        bearer_data: body.bearer_data,
-        teleservice: body.teleservice,
+        bearer_data: original_payload.or(body.bearer_data),
+        teleservice: if binary_header {
+            Some(WEMT_TELESERVICE)
+        } else {
+            body.teleservice
+        },
     };
     let destination = message.destination.clone();
     match sink.deliver(message).await {
         Ok(sms_id) => {
             tracing::info!(%destination, %sms_id, "took a message from the interconnect");
             CommandStatus::Ok
+        }
+        Err(MtAcceptError::InvalidPayload(error)) => {
+            tracing::warn!(%destination, %error, "interconnect message rejected");
+            CommandStatus::InvalidMsgLength
         }
         Err(err) => {
             tracing::error!(%destination, "could not take a delivery: {err}");

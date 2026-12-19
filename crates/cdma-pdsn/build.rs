@@ -1,5 +1,6 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
+        .boxed(".bsc.v1.DecodedSms.bearer")
         .build_server(false)
         .enum_attribute(
             ".management.v1.ManagementEvent.body",

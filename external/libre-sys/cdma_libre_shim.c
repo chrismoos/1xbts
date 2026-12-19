@@ -23,15 +23,27 @@ static int desc_handler(struct mbuf **descp, const struct sa *src,
 
 	return provide_desc(arg, descp);
 }
-#else
-static int offer_handler(struct mbuf **descp, const struct sip_msg *msg,
-			 void *arg)
-{
-	(void)msg;
-
-	return provide_desc(arg, descp);
-}
 #endif
+
+/* Without an offer handler libre answers a re-INVITE with 488, so both
+ * directions install this one. */
+static int remote_offer_handler(struct mbuf **descp, const struct sip_msg *msg,
+				void *arg)
+{
+	struct cdma_libre_sipsess_ctx *ctx = arg;
+	const uint8_t *body = NULL;
+	size_t body_len = 0;
+
+	if (msg && msg->mb) {
+		body = mbuf_buf(msg->mb);
+		body_len = mbuf_get_left(msg->mb);
+	}
+
+	if (ctx && ctx->handlers && ctx->handlers->offer)
+		return ctx->handlers->offer(ctx->arg, body, body_len, descp);
+
+	return provide_desc(ctx, descp);
+}
 
 static int auth_handler(char **username, char **password, const char *realm,
 			void *arg)
@@ -164,6 +176,46 @@ int cdma_libre_sip_options_listen(struct sip_lsnr **listener, struct sip *sip)
 }
 
 void cdma_libre_sip_options_deref(struct sip_lsnr *listener)
+{
+	mem_deref(listener);
+}
+
+static bool is_message_summary_event(const struct sip_msg *msg)
+{
+	const struct sip_hdr *hdr = sip_msg_hdr(msg, SIP_HDR_EVENT);
+	struct pl package;
+
+	if (!hdr)
+		return false;
+	if (re_regex(hdr->val.p, hdr->val.l, "[^; \t]+", &package))
+		return false;
+	return !pl_strcasecmp(&package, "message-summary");
+}
+
+static bool message_summary_handler(const struct sip_msg *msg, void *arg)
+{
+	struct cdma_libre_message_summary_ctx *ctx = arg;
+	uint16_t scode;
+
+	if (pl_strcmp(&msg->met, "NOTIFY") || !is_message_summary_event(msg))
+		return false;
+
+	scode = ctx->notify ? ctx->notify(ctx->arg, msg) : 500;
+	(void)sip_reply(ctx->sip, msg, scode, scode < 300 ? "OK" : "Rejected");
+	return true;
+}
+
+int cdma_libre_sip_message_summary_listen(
+	struct sip_lsnr **listener, struct sip *sip,
+	struct cdma_libre_message_summary_ctx *ctx)
+{
+	if (!listener || !sip || !ctx)
+		return EINVAL;
+	ctx->sip = sip;
+	return sip_listen(listener, sip, true, message_summary_handler, ctx);
+}
+
+void cdma_libre_sip_message_summary_deref(struct sip_lsnr *listener)
 {
 	mem_deref(listener);
 }
@@ -311,15 +363,17 @@ int cdma_libre_sipsess_connect(struct sipsess **sessp,
 			       call->from_uri, call->contact_user, NULL, 0,
 			       "application/sdp", authh, call->ctx, false,
 #ifdef CDMA_LIBRE_SIPSESS_CONNECT_HAS_CALL_ID
-			       call->call_id, desc_handler, NULL,
+			       call->call_id, desc_handler, remote_offer_handler,
 #else
-			       desc_handler, NULL,
+			       desc_handler, remote_offer_handler,
 #endif
 			       answer_handler, progress_handler,
 #ifdef CDMA_LIBRE_HAS_SIPSESS_ESTAB_H
 			       established_handler,
 #endif
-			       NULL, NULL, close_handler, call->ctx, NULL);
+			       NULL, NULL, close_handler, call->ctx,
+			       call->extra_headers ? "%s" : NULL,
+			       call->extra_headers);
 #else
 	struct mbuf *desc = NULL;
 	int err = provide_desc(call->ctx, &desc);
@@ -329,11 +383,14 @@ int cdma_libre_sipsess_connect(struct sipsess **sessp,
 	return sipsess_connect(sessp, sock, call->to_uri, call->from_name,
 			       call->from_uri, call->contact_user, NULL, 0,
 			       "application/sdp", desc, authh, call->ctx, false,
-			       offer_handler, answer_handler, progress_handler,
+			       remote_offer_handler, answer_handler,
+			       progress_handler,
 #ifdef CDMA_LIBRE_HAS_SIPSESS_ESTAB_H
 			       established_handler,
 #endif
-			       NULL, NULL, close_handler, call->ctx, NULL);
+			       NULL, NULL, close_handler, call->ctx,
+			       call->extra_headers ? "%s" : NULL,
+			       call->extra_headers);
 #endif
 }
 
@@ -344,6 +401,20 @@ void cdma_libre_sipsess_abort(struct sipsess *sess)
 #else
 	(void)sess;
 #endif
+}
+
+int cdma_libre_sipsess_modify(struct sipsess *sess, struct mbuf *desc)
+{
+	int err;
+
+	if (!sess || !desc) {
+		mem_deref(desc);
+		return EINVAL;
+	}
+
+	err = sipsess_modify(sess, desc);
+	mem_deref(desc);
+	return err;
 }
 
 void cdma_libre_sipsess_deref(struct sipsess *sess)
@@ -395,7 +466,8 @@ int cdma_libre_sipsess_accept(struct sipsess **sessp,
 	return sipsess_accept(sessp, sock, msg, scode,
 			      reason ? reason : "Trying", REL100_DISABLED,
 			      contact_user, "application/sdp", desc, NULL,
-			      NULL, false, NULL, NULL,
+			      NULL, false, remote_offer_handler,
+			      answer_handler,
 #ifdef CDMA_LIBRE_HAS_SIPSESS_ESTAB_H
 			      established_handler,
 #endif
@@ -473,12 +545,45 @@ int cdma_libre_sip_msg_from_user(const struct sip_msg *msg, char *out,
 	return copy_pl_str(&msg->from.uri.user, out, out_len);
 }
 
+int cdma_libre_sip_msg_to_user(const struct sip_msg *msg, char *out,
+			       size_t out_len)
+{
+	if (!msg)
+		return -1;
+	return copy_pl_str(&msg->to.uri.user, out, out_len);
+}
+
+int cdma_libre_sip_msg_source_ip(const struct sip_msg *msg, char *out,
+				 size_t out_len)
+{
+	int len;
+
+	if (!msg || !out || !out_len)
+		return -1;
+	len = re_snprintf(out, out_len, "%j", &msg->src);
+	return len >= 0 && (size_t)len < out_len ? len : -1;
+}
+
 int cdma_libre_sip_msg_from_display(const struct sip_msg *msg, char *out,
 				    size_t out_len)
 {
 	if (!msg)
 		return -1;
 	return copy_pl_str(&msg->from.dname, out, out_len);
+}
+
+/* The value of the first header called `name`, compared without case. */
+int cdma_libre_sip_msg_header(const struct sip_msg *msg, const char *name,
+			      char *out, size_t out_len)
+{
+	const struct sip_hdr *hdr;
+
+	if (!msg || !name)
+		return -1;
+	hdr = sip_msg_xhdr(msg, name);
+	if (!hdr)
+		return -1;
+	return copy_pl_str(&hdr->val, out, out_len);
 }
 
 int cdma_libre_sip_msg_transaction(const struct sip_msg *msg, char *out,

@@ -258,6 +258,18 @@ pub trait HlrRepository: Send + Sync {
         firstchp: Option<u16>,
     ) -> Result<(), String>;
 
+    async fn get_service_profile(&self, _subscriber_id: Uuid) -> Result<ServiceProfile, String> {
+        Ok(ServiceProfile::default())
+    }
+
+    async fn set_service_profile(
+        &self,
+        _subscriber_id: Uuid,
+        _profile: &ServiceProfile,
+    ) -> Result<(), String> {
+        Err("service profiles are not supported by this repository".into())
+    }
+
     async fn set_subscriber_a_key(
         &self,
         _identity: &MobileIdentityKey,
@@ -1586,6 +1598,37 @@ impl HlrRepository for GrpcHlrRepository {
             .await
             .map(|_| ())
             .map_err(|status| format!("HLR SetSubscriberFirstchpOverride: {status}"))
+    }
+
+    async fn get_service_profile(&self, subscriber_id: Uuid) -> Result<ServiceProfile, String> {
+        let mut client = self.client();
+        let response = client
+            .get_service_profile(proto::GetServiceProfileRequest {
+                subscriber_id: subscriber_id.to_string(),
+            })
+            .await
+            .map_err(|status| format!("HLR GetServiceProfile: {status}"))?
+            .into_inner();
+        Ok(response
+            .profile
+            .map(service_profile_from_proto)
+            .unwrap_or_default())
+    }
+
+    async fn set_service_profile(
+        &self,
+        subscriber_id: Uuid,
+        profile: &ServiceProfile,
+    ) -> Result<(), String> {
+        let mut client = self.client();
+        client
+            .set_service_profile(proto::SetServiceProfileRequest {
+                subscriber_id: subscriber_id.to_string(),
+                profile: Some(service_profile_to_proto(profile)),
+            })
+            .await
+            .map(|_| ())
+            .map_err(|status| format!("HLR SetServiceProfile: {status}"))
     }
 
     async fn set_subscriber_a_key(
@@ -3695,6 +3738,167 @@ impl HlrRepository for PostgresHlrRepository {
         Ok(())
     }
 
+    async fn get_service_profile(&self, subscriber_id: Uuid) -> Result<ServiceProfile, String> {
+        let row = sqlx::query(
+            "SELECT call_waiting_authorized, call_waiting_active, three_way_calling_authorized, \
+             cnip_authorized, cnap_authorized, cnir_mode, do_not_disturb, termination_denied, \
+             origination_restriction, origination_single_number, voicemail_enabled, \
+             message_waiting_count, message_waiting_notified, caller_id_name \
+             FROM subscriber_service_profile WHERE subscriber_id = $1",
+        )
+        .bind(subscriber_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("get_service_profile: {e}"))?;
+        let mut profile = match row {
+            None => ServiceProfile::default(),
+            Some(row) => {
+                use sqlx::Row;
+                let column = |e: sqlx::Error| format!("get_service_profile: {e}");
+                ServiceProfile {
+                    call_waiting_authorized: row.try_get(0).map_err(column)?,
+                    call_waiting_active: row.try_get(1).map_err(column)?,
+                    three_way_calling_authorized: row.try_get(2).map_err(column)?,
+                    cnip_authorized: row.try_get(3).map_err(column)?,
+                    cnap_authorized: row.try_get(4).map_err(column)?,
+                    cnir_mode: row.try_get(5).map_err(column)?,
+                    do_not_disturb: row.try_get(6).map_err(column)?,
+                    termination_denied: row.try_get(7).map_err(column)?,
+                    origination_restriction: OriginationRestriction::from_parts(
+                        row.try_get(8).map_err(column)?,
+                        row.try_get(9).map_err(column)?,
+                    ),
+                    voicemail_enabled: row.try_get(10).map_err(column)?,
+                    message_waiting_count: u8::try_from(row.try_get::<i16, _>(11).map_err(column)?)
+                        .unwrap_or(u8::MAX),
+                    message_waiting_notified: row
+                        .try_get::<Option<i16>, _>(12)
+                        .map_err(column)?
+                        .and_then(|count| u8::try_from(count).ok()),
+                    caller_id_name: row.try_get(13).map_err(column)?,
+                    forwarding: Vec::new(),
+                }
+            }
+        };
+        let forwarding: Vec<(
+            ForwardingCondition,
+            bool,
+            bool,
+            Option<String>,
+            bool,
+            Option<i16>,
+        )> = sqlx::query_as(
+            "SELECT condition, authorized, active, forward_to, to_voicemail, no_answer_seconds \
+                 FROM subscriber_call_forwarding WHERE subscriber_id = $1 ORDER BY condition",
+        )
+        .bind(subscriber_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("get_service_profile forwarding: {e}"))?;
+        profile.forwarding = forwarding
+            .into_iter()
+            .map(
+                |(condition, authorized, active, forward_to, to_voicemail, seconds)| {
+                    CallForwarding {
+                        condition,
+                        authorized,
+                        active,
+                        forward_to,
+                        to_voicemail,
+                        no_answer_seconds: seconds.and_then(|s| u16::try_from(s).ok()),
+                    }
+                },
+            )
+            .collect();
+        Ok(profile)
+    }
+
+    async fn set_service_profile(
+        &self,
+        subscriber_id: Uuid,
+        profile: &ServiceProfile,
+    ) -> Result<(), String> {
+        let map_err = |context: &str, e: sqlx::Error| match e {
+            sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
+                "subscriber not found".to_string()
+            }
+            e => format!("{context}: {e}"),
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("set_service_profile: {e}"))?;
+        sqlx::query(
+            "INSERT INTO subscriber_service_profile \
+             (subscriber_id, call_waiting_authorized, call_waiting_active, three_way_calling_authorized, \
+              cnip_authorized, cnap_authorized, cnir_mode, do_not_disturb, termination_denied, \
+              origination_restriction, origination_single_number, voicemail_enabled, \
+              message_waiting_count, message_waiting_notified, caller_id_name) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             ON CONFLICT (subscriber_id) DO UPDATE SET \
+             call_waiting_authorized = EXCLUDED.call_waiting_authorized, \
+             call_waiting_active = EXCLUDED.call_waiting_active, \
+             three_way_calling_authorized = EXCLUDED.three_way_calling_authorized, \
+             cnip_authorized = EXCLUDED.cnip_authorized, \
+             cnap_authorized = EXCLUDED.cnap_authorized, \
+             cnir_mode = EXCLUDED.cnir_mode, \
+             do_not_disturb = EXCLUDED.do_not_disturb, \
+             termination_denied = EXCLUDED.termination_denied, \
+             origination_restriction = EXCLUDED.origination_restriction, \
+             origination_single_number = EXCLUDED.origination_single_number, \
+             voicemail_enabled = EXCLUDED.voicemail_enabled, \
+             message_waiting_count = EXCLUDED.message_waiting_count, \
+             message_waiting_notified = EXCLUDED.message_waiting_notified, \
+             caller_id_name = EXCLUDED.caller_id_name, \
+             updated_at = NOW()",
+        )
+        .bind(subscriber_id)
+        .bind(profile.call_waiting_authorized)
+        .bind(profile.call_waiting_active)
+        .bind(profile.three_way_calling_authorized)
+        .bind(profile.cnip_authorized)
+        .bind(profile.cnap_authorized)
+        .bind(profile.cnir_mode)
+        .bind(profile.do_not_disturb)
+        .bind(profile.termination_denied)
+        .bind(profile.origination_restriction.kind())
+        .bind(profile.origination_restriction.single_number())
+        .bind(profile.voicemail_enabled)
+        .bind(i16::from(profile.message_waiting_count))
+        .bind(profile.message_waiting_notified.map(i16::from))
+        .bind(profile.caller_id_name.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_err("set_service_profile", e))?;
+        sqlx::query("DELETE FROM subscriber_call_forwarding WHERE subscriber_id = $1")
+            .bind(subscriber_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_err("set_service_profile forwarding", e))?;
+        for entry in &profile.forwarding {
+            sqlx::query(
+                "INSERT INTO subscriber_call_forwarding \
+                 (subscriber_id, condition, authorized, active, forward_to, to_voicemail, no_answer_seconds) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(subscriber_id)
+            .bind(entry.condition)
+            .bind(entry.authorized)
+            .bind(entry.active)
+            .bind(entry.forward_to.as_deref())
+            .bind(entry.to_voicemail)
+            .bind(entry.no_answer_seconds.map(|s| s as i16))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_err("set_service_profile forwarding", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("set_service_profile: {e}"))?;
+        Ok(())
+    }
+
     async fn set_subscriber_firstchp_override(
         &self,
         subscriber_id: Uuid,
@@ -4430,5 +4634,115 @@ impl From<OtaspSessionDbRow> for OtaspSessionRow {
             event_count: r.event_count,
             events_proto: r.events_proto,
         }
+    }
+}
+
+pub fn service_profile_from_proto(profile: proto::ServiceProfile) -> ServiceProfile {
+    let cnir_mode = match profile.cnir_mode() {
+        proto::CnirMode::AllowedDefault => CnirMode::AllowedDefault,
+        proto::CnirMode::NotAuthorized => CnirMode::NotAuthorized,
+        proto::CnirMode::RestrictedDefault => CnirMode::RestrictedDefault,
+        proto::CnirMode::PermanentlyRestricted => CnirMode::PermanentlyRestricted,
+    };
+    let single_number = (!profile.origination_single_number.is_empty())
+        .then(|| profile.origination_single_number.clone());
+    let origination_restriction = OriginationRestriction::from_parts(
+        match profile.origination_restriction() {
+            proto::OriginationRestriction::Unrestricted => OriginationRestrictionKind::Unrestricted,
+            proto::OriginationRestriction::Denied => OriginationRestrictionKind::Denied,
+            proto::OriginationRestriction::SingleNumber => OriginationRestrictionKind::SingleNumber,
+        },
+        single_number,
+    );
+    let forwarding = profile
+        .forwarding
+        .iter()
+        .filter_map(|entry| {
+            let condition = match entry.condition() {
+                proto::ForwardingCondition::Unspecified => return None,
+                proto::ForwardingCondition::Unconditional => ForwardingCondition::Unconditional,
+                proto::ForwardingCondition::Busy => ForwardingCondition::Busy,
+                proto::ForwardingCondition::NoAnswer => ForwardingCondition::NoAnswer,
+            };
+            Some(CallForwarding {
+                condition,
+                authorized: entry.authorized,
+                active: entry.active,
+                forward_to: (!entry.forward_to.is_empty()).then(|| entry.forward_to.clone()),
+                to_voicemail: entry.to_voicemail,
+                no_answer_seconds: u16::try_from(entry.no_answer_seconds)
+                    .ok()
+                    .filter(|seconds| *seconds > 0),
+            })
+        })
+        .collect();
+    ServiceProfile {
+        call_waiting_authorized: profile.call_waiting_authorized,
+        call_waiting_active: profile.call_waiting_active,
+        three_way_calling_authorized: profile.three_way_calling_authorized,
+        cnip_authorized: profile.cnip_authorized,
+        cnap_authorized: profile.cnap_authorized,
+        cnir_mode,
+        do_not_disturb: profile.do_not_disturb,
+        termination_denied: profile.termination_denied,
+        origination_restriction,
+        voicemail_enabled: profile.voicemail_enabled,
+        caller_id_name: Some(profile.caller_id_name.trim().to_string())
+            .filter(|name| !name.is_empty()),
+        message_waiting_count: u8::try_from(profile.message_waiting_count).unwrap_or(u8::MAX),
+        message_waiting_notified: profile
+            .message_waiting_notified
+            .and_then(|count| u8::try_from(count).ok()),
+        forwarding,
+    }
+}
+
+pub fn service_profile_to_proto(profile: &ServiceProfile) -> proto::ServiceProfile {
+    let cnir_mode = match profile.cnir_mode {
+        CnirMode::AllowedDefault => proto::CnirMode::AllowedDefault,
+        CnirMode::NotAuthorized => proto::CnirMode::NotAuthorized,
+        CnirMode::RestrictedDefault => proto::CnirMode::RestrictedDefault,
+        CnirMode::PermanentlyRestricted => proto::CnirMode::PermanentlyRestricted,
+    };
+    let origination_restriction = match profile.origination_restriction.kind() {
+        OriginationRestrictionKind::Unrestricted => proto::OriginationRestriction::Unrestricted,
+        OriginationRestrictionKind::Denied => proto::OriginationRestriction::Denied,
+        OriginationRestrictionKind::SingleNumber => proto::OriginationRestriction::SingleNumber,
+    };
+    proto::ServiceProfile {
+        call_waiting_authorized: profile.call_waiting_authorized,
+        call_waiting_active: profile.call_waiting_active,
+        three_way_calling_authorized: profile.three_way_calling_authorized,
+        cnip_authorized: profile.cnip_authorized,
+        cnap_authorized: profile.cnap_authorized,
+        cnir_mode: cnir_mode as i32,
+        do_not_disturb: profile.do_not_disturb,
+        termination_denied: profile.termination_denied,
+        origination_restriction: origination_restriction as i32,
+        origination_single_number: profile
+            .origination_restriction
+            .single_number()
+            .unwrap_or_default()
+            .to_string(),
+        voicemail_enabled: profile.voicemail_enabled,
+        caller_id_name: profile.caller_id_name.clone().unwrap_or_default(),
+        message_waiting_count: u32::from(profile.message_waiting_count),
+        message_waiting_notified: profile.message_waiting_notified.map(u32::from),
+        forwarding: profile
+            .forwarding
+            .iter()
+            .map(|entry| proto::CallForwarding {
+                condition: match entry.condition {
+                    ForwardingCondition::Unconditional => proto::ForwardingCondition::Unconditional,
+                    ForwardingCondition::Busy => proto::ForwardingCondition::Busy,
+                    ForwardingCondition::NoAnswer => proto::ForwardingCondition::NoAnswer,
+                } as i32,
+                authorized: entry.authorized,
+                active: entry.active,
+                forward_to: entry.forward_to.clone().unwrap_or_default(),
+                to_voicemail: entry.to_voicemail,
+                no_answer_seconds: entry.no_answer_seconds.map(u32::from).unwrap_or_default(),
+            })
+            .collect(),
     }
 }

@@ -946,6 +946,7 @@ mod tests {
                 data: vec![0x00, 0x11, 0x22, 0x33],
             },
             tag: Some(Tag(7)),
+            cell_identifier_list: None,
             slot_cycle_index: None,
         };
         let message = Message::new(

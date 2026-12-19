@@ -1,6 +1,7 @@
 pub mod abis_agent;
 pub mod bearer_agent;
 pub mod bearer_transport_service;
+pub mod broadcast;
 pub mod config;
 pub mod evdo;
 pub mod global_challenge;
@@ -18,6 +19,7 @@ pub mod paging_service;
 pub mod paging_supplier;
 pub mod power_control;
 pub mod power_control_service;
+pub mod qpch_planner;
 pub(crate) mod realtime;
 pub mod resource_controller;
 pub mod reverse_power_predictor;
@@ -30,7 +32,7 @@ pub mod traffic_lac;
 pub use bearer_transport_service::BearerTransportService;
 pub use config::{
     BtsAbisTimers, BtsNodeConfig, RadioConfig, ReverseRxTarget, load_radio_from_path,
-    validate_page_chan_alignment,
+    prat_for_paging_rate, validate_page_chan_alignment, validate_paging_rate,
 };
 pub use evdo::{EvdoConfig, ResolvedEvdoConfig};
 pub use handle::*;
@@ -190,11 +192,14 @@ pub struct Bts {
     /// thread) and per-MAC reverse traffic RX workers.
     hrpd_harq_bus: std::sync::Arc<crate::bts::hrpd::HarqBus>,
     hrpd_power_control: crate::bts::hrpd::HrpdPowerControlRegistry,
+    qpch_plans: handle::QpchPlanQueue,
+    paging_occupancy: std::sync::Arc<crate::lac::PagingOccupancy>,
 }
 
 type PilotWalshChannel = WalshChannelWrapper<ForwardPilotChannel>;
 type SyncWalshChannel = WalshChannelWrapper<ForwardSyncChannel<9, 2>>;
 type PagingWalshChannel = WalshChannelWrapper<ForwardPagingChannel<9, 2>>;
+type QpchWalshChannel = WalshChannelWrapper<crate::channels::qpch::ForwardQuickPagingChannel>;
 
 pub(crate) struct TxLoopState {
     chip_rate: u64,
@@ -225,6 +230,7 @@ pub(crate) struct TxLoopState {
     synth_pilot_us: u64,
     synth_fsch_us: u64,
     synth_fpch_us: u64,
+    synth_qpch_us: u64,
     synth_ftch_us: u64,
     synth_spread_us: u64,
     tx_time_sum_us: u64,
@@ -243,6 +249,8 @@ pub(crate) struct TxLoopState {
     pub(super) scratch_pilot: Vec<num::complex::Complex32>,
     pub(super) scratch_sync: Vec<num::complex::Complex32>,
     pub(super) scratch_paging: Vec<num::complex::Complex32>,
+    pub(super) qpch: Option<QpchWalshChannel>,
+    pub(super) scratch_qpch: Vec<num::complex::Complex32>,
     pub(super) scratch_tc_snapshot: Vec<(u8, f32, handle::TrafficChannelWrapper)>,
     /// Share of total forward power each traffic channel took in the last
     /// block, by Walsh code. A silent channel reads 0.
@@ -325,6 +333,8 @@ impl Bts {
             tx_digital_backoff: senders.tx_digital_backoff,
             hrpd_harq_bus: senders.hrpd_harq_bus,
             hrpd_power_control: crate::bts::hrpd::HrpdPowerControlRegistry::default(),
+            qpch_plans: senders.qpch_plans,
+            paging_occupancy: senders.paging_occupancy,
         };
         (bts, handle)
     }
@@ -358,8 +368,8 @@ impl Bts {
             db(dl.sync.power_fraction),
             dl.paging.power_fraction * 100.0,
             db(dl.paging.power_fraction),
-            dl.traffic.power_fraction * 100.0,
-            db(dl.traffic.power_fraction),
+            dl.traffic_power_fraction() * 100.0,
+            db(dl.traffic_power_fraction()),
             dl.traffic.max_channel_power_fraction * 100.0,
             db(dl.total_power_fraction()
                 * self.runtime.tx_digital_backoff
@@ -580,6 +590,7 @@ impl Bts {
 
         let one_x_enabled = !self.evdo.as_ref().is_some_and(|cfg| cfg.uses_hrpd_only());
         let (pch, fsch, fpch) = downlink::build_channels(&self.config, &self.runtime)?;
+        let qpch = downlink::build_quick_paging_channel(&self.runtime, self.qpch_plans.clone());
         let pilot_offset_chips = timing::pilot_offset_chips(self.config.pilot_offset);
 
         let mut state = TxLoopState {
@@ -610,6 +621,7 @@ impl Bts {
             synth_pilot_us: 0,
             synth_fsch_us: 0,
             synth_fpch_us: 0,
+            synth_qpch_us: 0,
             synth_ftch_us: 0,
             synth_spread_us: 0,
             tx_time_sum_us: 0,
@@ -628,6 +640,8 @@ impl Bts {
             scratch_pilot: vec![Complex32::default(); self.runtime.block_size_chips],
             scratch_sync: vec![Complex32::default(); self.runtime.block_size_chips],
             scratch_paging: vec![Complex32::default(); self.runtime.block_size_chips],
+            qpch,
+            scratch_qpch: vec![Complex32::default(); self.runtime.block_size_chips],
             scratch_tc_snapshot: Vec::new(),
             traffic_power_fractions: Vec::new(),
             scratch_tc_blocks: Vec::new(),
@@ -892,6 +906,15 @@ impl Bts {
         // (C.S0002-E §3.1.3.3.2). Every other channel frames on System Time.
         fsch.prefill_silence(pilot_offset_chips as usize);
         fpch.channel.advance_lc_to_chip(paging_start_chip);
+        if let Some(qpch) = state.qpch.as_ref() {
+            qpch.prefill_silence((paging_start_chip - chip_cursor) as usize);
+            qpch.channel.align_to_chip(paging_start_chip);
+            info!(
+                "QPCH: on, {} bps indicators, {:+} dB",
+                self.runtime.downlink.quick_paging.indicator_rate_bps,
+                self.runtime.downlink.quick_paging.power_level_page_db
+            );
+        }
 
         radio_tx.enable_transmit(true)?;
         info!(
@@ -913,6 +936,7 @@ impl Bts {
         realtime::prefault_complex(&mut state.scratch_pilot);
         realtime::prefault_complex(&mut state.scratch_sync);
         realtime::prefault_complex(&mut state.scratch_paging);
+        realtime::prefault_complex(&mut state.scratch_qpch);
         realtime::prefault_complex(&mut synth_block);
         realtime::prefault_complex(&mut tx_batch);
         if let Some(batch) = evdo_tx_batch.as_mut() {
@@ -1155,6 +1179,12 @@ impl Bts {
                     synth_pilot_us: state.synth_pilot_us,
                     synth_sync_us: state.synth_fsch_us,
                     synth_paging_us: state.synth_fpch_us,
+                    synth_qpch_us: state.synth_qpch_us,
+                    qpch_missed_plans: state
+                        .qpch
+                        .as_ref()
+                        .map_or(0, |qpch| qpch.channel.missed_plans()),
+                    paging_occupancy: self.paging_occupancy.take_fraction(),
                     synth_spread_us: state.synth_spread_us,
                     sync_fragments_sent: state.sync_sent_fragments as u64,
                     paging_fragments_sent: state.paging_sent_fragments as u64,
@@ -1169,6 +1199,7 @@ impl Bts {
                 state.synth_pilot_us = 0;
                 state.synth_fsch_us = 0;
                 state.synth_fpch_us = 0;
+                state.synth_qpch_us = 0;
                 state.synth_ftch_us = 0;
                 state.synth_spread_us = 0;
                 state.tx_time_sum_us = 0;
@@ -1253,6 +1284,7 @@ impl Bts {
                     let prev_synth_pilot_us = state.synth_pilot_us;
                     let prev_synth_fsch_us = state.synth_fsch_us;
                     let prev_synth_fpch_us = state.synth_fpch_us;
+                    let prev_synth_qpch_us = state.synth_qpch_us;
                     let prev_synth_ftch_us = state.synth_ftch_us;
                     let prev_synth_spread_us = state.synth_spread_us;
                     let block_gen_start = Instant::now();
@@ -1273,13 +1305,14 @@ impl Bts {
                     let block_gen_us = block_gen_start.elapsed().as_micros() as u64;
                     if block_gen_us > Self::TX_BLOCK_SLOW_GEN_THRESHOLD_US {
                         log::debug!(
-                            "tx_slow_gen: {}us (block #{}, chip={}) pilot={}us sync={}us paging={}us ftch={}us [snap={}us tc_n={} tc_sum={}us tc_max={}us] spread={}us",
+                            "tx_slow_gen: {}us (block #{}, chip={}) pilot={}us sync={}us paging={}us qpch={}us ftch={}us [snap={}us tc_n={} tc_sum={}us tc_max={}us] spread={}us",
                             block_gen_us,
                             state.synth_blocks,
                             block_chip,
                             state.synth_pilot_us.saturating_sub(prev_synth_pilot_us),
                             state.synth_fsch_us.saturating_sub(prev_synth_fsch_us),
                             state.synth_fpch_us.saturating_sub(prev_synth_fpch_us),
+                            state.synth_qpch_us.saturating_sub(prev_synth_qpch_us),
                             state.synth_ftch_us.saturating_sub(prev_synth_ftch_us),
                             state.last_snap_us,
                             state.last_tc_n,

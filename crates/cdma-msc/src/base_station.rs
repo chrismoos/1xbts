@@ -70,6 +70,7 @@ pub struct ServedCell {
     pub mcc_digits: String,
     pub imsi_11_12_digits: String,
     pub in_service: bool,
+    pub reg_prd: Option<u8>,
 }
 
 /// What the MSC knows about one configured base station.
@@ -133,6 +134,10 @@ pub trait MscA1Endpoint: Send + Sync {
     /// Whether the MSC currently holds `node`'s A1 connection.
     fn is_attached(&self, node: &BaseStationId) -> bool;
 
+    fn attached_nodes(&self) -> Vec<BaseStationId> {
+        Vec::new()
+    }
+
     fn supports_binary_sms_adds_page(&self, _node: &BaseStationId) -> bool {
         false
     }
@@ -143,6 +148,10 @@ pub trait MscA1Endpoint: Send + Sync {
     /// The MCC and IMSI_11_12 digits `node` broadcasts, used to complete an
     /// abbreviated IMSI_S into a full IMSI. Taken from an enrolled cell.
     fn serving_imsi_prefix(&self, node: &BaseStationId) -> Option<(String, String)>;
+
+    fn registration_period(&self, _node: &BaseStationId) -> crate::vlr::RegistrationPeriod {
+        crate::vlr::RegistrationPeriod::Unknown
+    }
 }
 
 /// Digit counts for the parts of a CDMA IMSI (C.S0005-E 2.3.1): MCC, the
@@ -500,6 +509,16 @@ impl MscA1Endpoint for BaseStations {
         self.link_for(node).is_some()
     }
 
+    fn attached_nodes(&self) -> Vec<BaseStationId> {
+        self.entries
+            .lock()
+            .expect("base station registry lock")
+            .iter()
+            .filter(|entry| entry.link.is_some())
+            .filter_map(|entry| entry.node_id.clone())
+            .collect()
+    }
+
     fn supports_binary_sms_adds_page(&self, node: &BaseStationId) -> bool {
         self.entries
             .lock()
@@ -522,6 +541,19 @@ impl MscA1Endpoint for BaseStations {
                     .iter()
                     .find(|served| served.cell == cell)
                     .cloned()
+            })
+    }
+
+    fn registration_period(&self, node: &BaseStationId) -> crate::vlr::RegistrationPeriod {
+        self.entries
+            .lock()
+            .expect("base station registry lock")
+            .iter()
+            .find(|entry| entry.node_id.as_ref() == Some(node))
+            .map_or(crate::vlr::RegistrationPeriod::Unknown, |entry| {
+                crate::vlr::RegistrationPeriod::of_cells(
+                    entry.cells.iter().map(|served| served.reg_prd),
+                )
             })
     }
 
@@ -698,6 +730,9 @@ async fn enroll(
                 mcc_digits: served.mcc_digits,
                 imsi_11_12_digits: served.imsi_11_12_digits,
                 in_service: served.in_service,
+                reg_prd: served
+                    .reg_prd
+                    .and_then(|reg_prd| u8::try_from(reg_prd).ok()),
             })
         })
         .collect();

@@ -88,7 +88,9 @@ async fn ringback_and_caller_id_follow_the_correct_context_in_either_completion_
             .mt_plans
             .get_mut(&setup.page.tag.unwrap().0)
             .unwrap()
-            .caller_number = Some(CALLER_NUMBER.to_string());
+            .caller = Some(crate::caller_identity::CallerIdentity::number(Some(
+            CALLER_NUMBER.to_string(),
+        )));
         let assignment = assign_callee(&mut runtime, &endpoint, &client, &setup).await;
         assert!(assignment.ms_information_records.is_some());
         let order = if caller_first {
@@ -580,7 +582,7 @@ async fn independent_bearers_stay_silent_until_answer_and_route_both_directions(
 }
 
 #[tokio::test]
-async fn busy_and_stale_destinations_clear_the_caller_without_paging_or_sip_fallback() {
+async fn busy_and_stale_destinations_give_the_caller_a_treatment_without_paging_or_sip_fallback() {
     use cdma_hlr::model::RegistrationState;
     const EXISTING_CALL: CallId = CallId(100);
     const ORIGINATING_CALL: CallId = CallId(4242);
@@ -615,10 +617,16 @@ async fn busy_and_stale_destinations_clear_the_caller_without_paging_or_sip_fall
             receive(&client).await.message_type(),
             cdma_ios::MessageType::AssignmentRequest
         );
-        let clear = receive(&client).await;
-        assert_eq!(clear.message_type(), cdma_ios::MessageType::ClearCommand);
-        assert_eq!(clear.call_id(), Some(ORIGINATING_CALL.0));
         assert_no_message(&client).await;
+        let expected = if state == RegistrationState::Registered {
+            crate::forwarding::CallerTreatment::Busy
+        } else {
+            crate::forwarding::CallerTreatment::Reorder
+        };
+        assert_eq!(
+            runtime.forwarding.feature_treatments.get(&ORIGINATING_CALL),
+            Some(&expected)
+        );
         assert!(gateway.created.lock().unwrap().is_empty());
         assert!(runtime.circuits.m2m_calls.is_empty());
         assert!(runtime.mt_call.mt_plans.is_empty());
@@ -627,4 +635,106 @@ async fn busy_and_stale_destinations_clear_the_caller_without_paging_or_sip_fall
             state == RegistrationState::Registered
         );
     }
+}
+
+async fn callee_alert_records(
+    caller: crate::caller_identity::CallerIdentity,
+) -> cdma_common::lac::paging_messages::AlertWithInformationMessage {
+    callee_alert_records_with(M2mHlrRepo::new(), caller).await
+}
+
+async fn callee_alert_records_with(
+    hlr: M2mHlrRepo,
+    caller: crate::caller_identity::CallerIdentity,
+) -> cdma_common::lac::paging_messages::AlertWithInformationMessage {
+    let (client, endpoint) = cdma_bsc_a1_edge_compat::InProcessMscClient::pair(8);
+    let mut runtime = m2m_runtime(Arc::new(hlr));
+    let setup = begin_m2m_setup(&mut runtime, &endpoint, &client).await;
+    runtime
+        .mt_call
+        .mt_plans
+        .get_mut(&setup.page.tag.unwrap().0)
+        .unwrap()
+        .caller = Some(caller);
+    let assignment = assign_callee(&mut runtime, &endpoint, &client, &setup).await;
+    let records = assignment
+        .ms_information_records
+        .map(|records| cdma_ios::info_records::info_record_list(&records))
+        .unwrap_or_default();
+    cdma_common::lac::paging_messages::AlertWithInformationMessage { records }
+}
+
+#[tokio::test]
+async fn presented_caller_alert_includes_number_and_name() {
+    let alert = callee_alert_records(crate::caller_identity::CallerIdentity {
+        name: Some("Ada".to_string()),
+        ..crate::caller_identity::CallerIdentity::number(Some(CALLER_NUMBER.to_string()))
+    })
+    .await;
+    let calling = alert.calling_party().expect("calling party record");
+    assert_eq!(calling.digits, CALLER_NUMBER);
+    assert_eq!(
+        calling.presentation_indicator,
+        cdma_common::lac::paging_messages::presentation_indicator::ALLOWED
+    );
+    assert_eq!(alert.display_text().as_deref(), Some("Ada"));
+}
+
+#[tokio::test]
+async fn restricted_caller_alert_withholds_number_and_name() {
+    let alert = callee_alert_records(crate::caller_identity::CallerIdentity {
+        name: Some("Ada".to_string()),
+        presentation: Some(crate::caller_identity::Presentation::Restricted),
+        ..crate::caller_identity::CallerIdentity::number(Some(CALLER_NUMBER.to_string()))
+    })
+    .await;
+    let calling = alert.calling_party().expect("calling party record");
+    assert!(calling.digits.is_empty());
+    assert_eq!(
+        calling.presentation_indicator,
+        cdma_common::lac::paging_messages::presentation_indicator::RESTRICTED
+    );
+    assert_eq!(alert.display_text(), None);
+}
+
+#[tokio::test]
+async fn subscriber_display_name_is_presented_when_the_call_has_no_name() {
+    let alert = callee_alert_records(crate::caller_identity::CallerIdentity::number(Some(
+        "5559876543".to_string(),
+    )))
+    .await;
+    assert_eq!(alert.display_text().as_deref(), Some("M2M Test"));
+}
+
+#[tokio::test]
+async fn caller_id_name_replaces_the_display_name() {
+    let hlr = M2mHlrRepo::new();
+    hlr.profile.lock().unwrap().caller_id_name = Some("Front Desk".to_string());
+    let caller = crate::caller_identity::CallerIdentity::number(Some("5559876543".to_string()));
+    let alert = callee_alert_records_with(hlr, caller.clone()).await;
+    assert_eq!(alert.display_text().as_deref(), Some("Front Desk"));
+
+    let hlr = M2mHlrRepo::new();
+    hlr.profile.lock().unwrap().caller_id_name = Some("Front Desk".to_string());
+    let restricted = crate::caller_identity::CallerIdentity {
+        presentation: Some(crate::caller_identity::Presentation::Restricted),
+        ..caller
+    };
+    let alert = callee_alert_records_with(hlr, restricted).await;
+    assert_eq!(alert.display_text(), None);
+}
+
+#[test]
+fn inbound_sip_privacy_and_anonymous_restrict_the_caller() {
+    use crate::caller_identity::Presentation;
+    let private = inbound_caller_identity("5551212".into(), "Ada".into(), true, None);
+    assert_eq!(private.presentation, Some(Presentation::Restricted));
+    assert_eq!(private.name, None);
+    let anonymous = inbound_caller_identity("anonymous".into(), String::new(), false, None);
+    assert_eq!(anonymous.number, None);
+    assert_eq!(anonymous.presentation, Some(Presentation::Restricted));
+    let open = inbound_caller_identity("5551212".into(), "Ada".into(), false, None);
+    assert_eq!(open.number.as_deref(), Some("5551212"));
+    assert_eq!(open.name.as_deref(), Some("Ada"));
+    assert_eq!(open.presentation, None);
 }

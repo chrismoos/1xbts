@@ -26,6 +26,7 @@ pub struct MoSmsFingerprint {
 /// An SMS submission tracked by the SMSC from origination through delivery.
 #[derive(Debug, Clone)]
 pub struct SmsSubmission {
+    pub metadata: SmsMetadata,
     pub sms_id: Uuid,
     pub message_idempotency_key: Option<String>,
     pub originating_number: String,
@@ -172,6 +173,68 @@ impl DeliveryAttemptState {
             "failed" => Some(Self::Failed),
             "expired" => Some(Self::Expired),
             _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BearerOptions {
+    pub text_encoding: Option<crate::config::TextEncoding>,
+    pub concat: Option<crate::config::ConcatPolicy>,
+    pub unencodable: Option<crate::config::UnencodablePolicy>,
+    pub priority: Option<u8>,
+    pub privacy: Option<u8>,
+    pub callback_number: Option<String>,
+    pub language: Option<u8>,
+    pub alert_priority: Option<u8>,
+    pub display_mode: Option<u8>,
+    pub user_ack_requested: bool,
+    pub read_ack_requested: bool,
+    pub delivery_ack_requested: bool,
+    pub user_response_code: Option<u8>,
+    pub number_of_messages: Option<u8>,
+    pub origin_message_id: Option<u16>,
+    pub message_status: Option<cdma_common::sms::bearer::MessageStatus>,
+    pub header_ind: bool,
+    pub category_program_data: Option<cdma_common::sms::bearer::CategoryProgramData>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SmsMetadata {
+    pub mt_segments: Vec<crate::mt_build::MtSegment>,
+    pub store_only: bool,
+    pub category_results: Vec<cdma_common::sms::bearer::CategoryProgramResult>,
+    pub original_user_data: Option<cdma_common::sms::EncodedUserData>,
+    pub options: BearerOptions,
+    pub mt_message_type: u8,
+    pub mt_segments_total: Option<u32>,
+    pub mt_segments_done: u32,
+    pub mt_encoding: Option<u8>,
+    pub mo_encoding: Option<u8>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub not_before: Option<DateTime<Utc>>,
+    pub ack_of_sms_id: Option<Uuid>,
+    pub degraded: bool,
+}
+impl Default for SmsMetadata {
+    fn default() -> Self {
+        Self {
+            mt_segments: Vec::new(),
+            store_only: false,
+            category_results: Vec::new(),
+            original_user_data: None,
+            options: BearerOptions::default(),
+            mt_message_type: 1,
+            mt_segments_total: None,
+            mt_segments_done: 0,
+            mt_encoding: None,
+            mo_encoding: None,
+            expires_at: None,
+            not_before: None,
+            ack_of_sms_id: None,
+            degraded: false,
         }
     }
 }

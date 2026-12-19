@@ -90,6 +90,10 @@ pub enum MsAddress {
         mcc: u16,
         imsi_11_12: u8,
     },
+    /// ADDR_TYPE = 101, BC_ADDR. Its layout depends on the burst type, so it
+    /// is held as octets (C.S0004-E §3.1.2.2.1.3.2). For SMS it is the
+    /// C.S0015-B §3.3.1 address, see [`crate::sms_broadcast::SmsBroadcastAddress`].
+    Broadcast { bc_addr: Vec<u8> },
 }
 
 impl MsAddress {
@@ -118,6 +122,7 @@ impl MsAddress {
             MsAddress::ImsiS { .. } => 0b000,
             MsAddress::Esn(_) => 0b001,
             MsAddress::ImsiClass0 { .. } => 0b010,
+            MsAddress::Broadcast { .. } => 0b101,
         }
     }
 
@@ -127,6 +132,7 @@ impl MsAddress {
         match self {
             MsAddress::ImsiS { .. } => 5,
             MsAddress::Esn(_) => 4,
+            MsAddress::Broadcast { bc_addr } => bc_addr.len() as u8,
             MsAddress::ImsiClass0 {
                 mcc, imsi_11_12, ..
             } => {
@@ -155,6 +161,11 @@ impl MsAddress {
             }
             MsAddress::Esn(esn) => {
                 bs.write_u32(*esn, 32);
+            }
+            MsAddress::Broadcast { bc_addr } => {
+                for octet in bc_addr {
+                    bs.write_u8(*octet, 8);
+                }
             }
             MsAddress::ImsiClass0 {
                 imsi_m_s1,
@@ -223,6 +234,11 @@ impl MsAddress {
             }
             MsAddress::Esn(esn) => {
                 body.write_u32(*esn, 32);
+            }
+            MsAddress::Broadcast { bc_addr } => {
+                for octet in bc_addr {
+                    body.write_u8(*octet, 8);
+                }
             }
             MsAddress::ImsiClass0 {
                 imsi_m_s1,
@@ -351,9 +367,15 @@ pub enum MsPageAddress {
     Esn(u32),
 }
 
-impl From<&MsAddress> for MsPageAddress {
-    fn from(addr: &MsAddress) -> Self {
-        match addr {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a broadcast address cannot be paged with a mobile station page record")]
+pub struct BroadcastNotPageable;
+
+impl TryFrom<&MsAddress> for MsPageAddress {
+    type Error = BroadcastNotPageable;
+
+    fn try_from(addr: &MsAddress) -> Result<Self, Self::Error> {
+        Ok(match addr {
             MsAddress::ImsiS {
                 imsi_m_s1,
                 imsi_m_s2,
@@ -375,7 +397,8 @@ impl From<&MsAddress> for MsPageAddress {
                 imsi_11_12: Some(*imsi_11_12),
             },
             MsAddress::Esn(esn) => MsPageAddress::Esn(*esn),
-        }
+            MsAddress::Broadcast { .. } => return Err(BroadcastNotPageable),
+        })
     }
 }
 
@@ -474,6 +497,153 @@ pub enum PagingMessageKind {
     GeneralPage,
     Order,
     AlternativeTechnologiesInformation,
+    GlobalServiceRedirection,
+    ExtendedGlobalServiceRedirection,
+    GeneralNeighborList,
+    ExtendedCdmaChannelList,
+}
+
+/// General Neighbor List Message content (C.S0005-E 3.7.2.3.2.22).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralNeighborListDefaults {
+    pub pilot_inc: u8,
+    /// NGHBR_SRCH_MODE. 1 sends SEARCH_PRIORITY, 2 sends SRCH_WIN_NGHBR,
+    /// and 3 sends both for every neighbor.
+    pub nghbr_srch_mode: u8,
+    pub neighbors: Vec<GeneralNeighborConfig>,
+}
+
+impl Default for GeneralNeighborListDefaults {
+    fn default() -> Self {
+        Self {
+            pilot_inc: ExtendedNeighborListDefaults::default().pilot_inc,
+            nghbr_srch_mode: 0,
+            neighbors: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralNeighborConfig {
+    #[serde(default)]
+    pub nghbr_config: u8,
+    pub nghbr_pn: u16,
+    #[serde(default)]
+    pub search_priority: Option<u8>,
+    #[serde(default)]
+    pub srch_win_nghbr: Option<u8>,
+    #[serde(default)]
+    pub nghbr_band: Option<u8>,
+    #[serde(default)]
+    pub nghbr_freq: Option<u16>,
+}
+
+/// Extended CDMA Channel List Message content (C.S0005-E 3.7.2.3.2.28).
+/// `channels` are in the serving band class.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtendedCdmaChannelListDefaults {
+    pub channels: Vec<u16>,
+    pub additional_bands: Vec<ExtendedChannelBandConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtendedChannelBandConfig {
+    pub band_class: u8,
+    pub channels: Vec<u16>,
+}
+
+impl GeneralNeighborListDefaults {
+    pub fn message(&self, pilot_pn: u16, config_msg_seq: u8) -> GeneralNeighborListMessage {
+        let neighbors: Vec<GeneralNeighborRecord> = self
+            .neighbors
+            .iter()
+            .map(|n| GeneralNeighborRecord {
+                nghbr_config: Some(n.nghbr_config),
+                nghbr_pn: Some(n.nghbr_pn),
+                search_priority: n.search_priority,
+                srch_win_nghbr: n.srch_win_nghbr,
+                nghbr_band: n.nghbr_band,
+                nghbr_freq: n.nghbr_freq,
+                timing: None,
+            })
+            .collect();
+        GeneralNeighborListMessage {
+            pilot_pn,
+            config_msg_seq,
+            pilot_inc: self.pilot_inc,
+            nghbr_srch_mode: self.nghbr_srch_mode,
+            nghbr_config_pn_incl: true,
+            freq_fields_incl: neighbors.iter().any(|n| n.nghbr_band.is_some()),
+            use_timing: false,
+            global_timing: None,
+            pilot_info: neighbors
+                .iter()
+                .map(|_| GeneralNeighborPilotInfo {
+                    pilot_record: None,
+                    srch_offset_nghbr: None,
+                })
+                .collect(),
+            pdch_supported: vec![false; neighbors.len()],
+            neighbors,
+            analog_neighbors: Vec::new(),
+            srch_offset_incl: false,
+            bcch_support: None,
+            resq: None,
+            hrpd_neighbors: None,
+        }
+    }
+}
+
+impl ExtendedCdmaChannelListDefaults {
+    /// `channels` falls back to the serving channel when it is empty.
+    pub fn message(
+        &self,
+        pilot_pn: u16,
+        config_msg_seq: u8,
+        band_class: u8,
+        serving_channel: u16,
+    ) -> ExtendedCdmaChannelListMessage {
+        let cdma_freqs = if self.channels.is_empty() {
+            vec![serving_channel]
+        } else {
+            self.channels.clone()
+        };
+        ExtendedCdmaChannelListMessage {
+            pilot_pn,
+            config_msg_seq,
+            cdma_freqs,
+            rc_qpch_hash_ind: None,
+            td_selection: None,
+            cdma_band: band_class,
+            subclasses: None,
+            cdma_freq_weights: None,
+            additional_bands: self
+                .additional_bands
+                .iter()
+                .map(|band| ExtendedCdmaAdditionalBand {
+                    add_cdma_band: band.band_class,
+                    subclasses: None,
+                    add_td_mode: None,
+                    bypass_sys_det_ind: false,
+                    frequencies: band
+                        .channels
+                        .iter()
+                        .map(|channel| ExtendedCdmaAdditionalFrequency {
+                            add_cdma_freq: *channel,
+                            add_rc_qpch_hash_ind: None,
+                            add_td_hash_ind: None,
+                            add_td_power_level: None,
+                            add_cdma_freq_weight: None,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -488,6 +658,135 @@ pub struct PagingMessageDefaults {
     pub extended_system_parameters: ExtendedSystemParametersDefaults,
     pub general_page: GeneralPageDefaults,
     pub order: OrderDefaults,
+    pub global_redirection: GlobalRedirectionDefaults,
+    pub general_neighbor_list: GeneralNeighborListDefaults,
+    pub extended_cdma_channel_list: ExtendedCdmaChannelListDefaults,
+}
+
+/// A system that a redirection sends mobiles to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RedirectionTarget {
+    pub band_class: u8,
+    /// 0 accepts any SID.
+    pub expected_sid: u16,
+    /// 65535 accepts any NID.
+    pub expected_nid: u16,
+    pub channels: Vec<u16>,
+}
+
+/// EXPECTED_NID value that accepts any NID (C.S0005-E Table 3.7.2.3.2.16-2).
+pub const REDIRECT_ANY_NID: u16 = 0xffff;
+/// Access overload classes 0 to 9 are the ordinary subscriber classes.
+const SUBSCRIBER_ACCESS_OVERLOAD_CLASSES: std::ops::RangeInclusive<u8> = 0..=9;
+pub const MAX_ACCESS_OVERLOAD_CLASS: u8 = 15;
+/// EGSRDM NUM_ADD_RECORD is 3 bits.
+pub const MAX_ADDITIONAL_REDIRECTION_TARGETS: usize = 7;
+
+impl Default for RedirectionTarget {
+    fn default() -> Self {
+        Self {
+            band_class: 1,
+            expected_sid: 0,
+            expected_nid: REDIRECT_ANY_NID,
+            channels: Vec::new(),
+        }
+    }
+}
+
+impl RedirectionTarget {
+    pub fn record(&self) -> ExtendedRedirectionRecord {
+        ExtendedRedirectionRecord::Cdma {
+            band_class: self.band_class,
+            expected_sid: self.expected_sid,
+            expected_nid: self.expected_nid,
+            cdma_chans: self.channels.clone(),
+            redirect_subclasses: None,
+        }
+    }
+}
+
+/// Global Service Redirection and Extended Global Service Redirection
+/// overhead (C.S0005-E 3.7.2.3.2.18 and 3.7.2.3.2.27).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalRedirectionDefaults {
+    pub enabled: bool,
+    pub access_overload_classes: Vec<u8>,
+    pub return_if_fail: bool,
+    pub delete_tmsi: bool,
+    pub target: RedirectionTarget,
+    /// Sent in the EGSRDM only.
+    pub additional_targets: Vec<RedirectionTarget>,
+}
+
+impl Default for GlobalRedirectionDefaults {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            access_overload_classes: SUBSCRIBER_ACCESS_OVERLOAD_CLASSES.collect(),
+            return_if_fail: true,
+            delete_tmsi: false,
+            target: RedirectionTarget::default(),
+            additional_targets: Vec::new(),
+        }
+    }
+}
+
+impl GlobalRedirectionDefaults {
+    /// REDIRECT_ACCOLC, with the bit for ACCOLC_0 first.
+    pub fn redirect_accolc(&self) -> u16 {
+        self.access_overload_classes
+            .iter()
+            .filter(|class| **class <= MAX_ACCESS_OVERLOAD_CLASS)
+            .fold(0, |bits, class| {
+                bits | 1 << (MAX_ACCESS_OVERLOAD_CLASS - class)
+            })
+    }
+
+    /// GSRDM with EXCL_P_REV_MS set, so that mobiles with MOB_P_REV 6 or
+    /// higher follow the EGSRDM.
+    pub fn gsrdm(
+        &self,
+        pilot_pn: u16,
+        config_msg_seq: u8,
+    ) -> Result<GlobalServiceRedirectionMessage, crate::error::Error> {
+        GlobalServiceRedirectionMessage::with_record(
+            pilot_pn,
+            config_msg_seq,
+            self.redirect_accolc(),
+            self.return_if_fail,
+            self.delete_tmsi,
+            true,
+            &self.target.record(),
+        )
+    }
+
+    pub fn egsrdm(
+        &self,
+        pilot_pn: u16,
+        config_msg_seq: u8,
+    ) -> ExtendedGlobalServiceRedirectionMessage {
+        let target = |target: &RedirectionTarget, last: bool| ExtendedGlobalRedirectionTarget {
+            redirect_accolc: self.redirect_accolc(),
+            delete_tmsi: self.delete_tmsi,
+            p_rev: None,
+            record: target.record(),
+            last_search_record_ind: last,
+        };
+        ExtendedGlobalServiceRedirectionMessage {
+            pilot_pn,
+            config_msg_seq,
+            return_if_fail: self.return_if_fail,
+            primary: target(&self.target, self.additional_targets.is_empty()),
+            additional_records: self
+                .additional_targets
+                .iter()
+                .enumerate()
+                .map(|(index, t)| target(t, index + 1 == self.additional_targets.len()))
+                .collect(),
+        }
+    }
 }
 
 impl Default for PagingMessageDefaults {
@@ -512,6 +811,9 @@ impl Default for PagingMessageDefaults {
             extended_system_parameters: ExtendedSystemParametersDefaults::default(),
             general_page: GeneralPageDefaults::default(),
             order: OrderDefaults::default(),
+            global_redirection: GlobalRedirectionDefaults::default(),
+            general_neighbor_list: GeneralNeighborListDefaults::default(),
+            extended_cdma_channel_list: ExtendedCdmaChannelListDefaults::default(),
         }
     }
 }
@@ -563,7 +865,7 @@ impl Default for SystemParametersDefaults {
             home_reg: true,
             for_sid_reg: true,
             for_nid_reg: true,
-            power_down_reg: false,
+            power_down_reg: true,
             reg_prd: 0,
             base_lat: 0,
             base_long: 0,
@@ -948,9 +1250,9 @@ pub enum GeneralPageRecord {
         special_service: bool,
         service_option: Option<u16>,
     },
-    Broadcast {
-        bc_addr: u16,
-    },
+    /// Page record format 12, Paging Channel only (C.S0004-E §3.1.2.2.1.1.2):
+    /// PAGE_CLASS '11', PAGE_SUBCLASS '00', BURST_TYPE(6), ADDR_LEN(4), BC_ADDR.
+    Broadcast { burst_type: u8, bc_addr: Vec<u8> },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1185,7 +1487,7 @@ pub struct ExtendedSystemParametersMessage {
     pub meid_reqd: Option<bool>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct GeneralPageMessage {
     pub config_msg_seq: u8,
     pub acc_msg_seq: u8,
@@ -2026,6 +2328,13 @@ fn write_ascii_digits(bits: &mut Bitstream, digits: &str) {
     }
 }
 
+pub(crate) fn decode_party_number_content(
+    record_type: InfoRecordType,
+    data: &[u8],
+) -> Result<PartyNumberRecord, crate::error::Error> {
+    decode_party_number_record(record_type, data)
+}
+
 fn decode_party_number_record(
     record_type: InfoRecordType,
     data: &[u8],
@@ -2617,7 +2926,7 @@ fn decode_international_extended_record(
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureNotificationMessage {
     pub release: bool,
     pub records: Vec<InformationRecord>,
@@ -3662,114 +3971,335 @@ pub struct SignalInfoRecord {
     pub signal: u8,
 }
 
-/// C.S0005-E §3.7.3.3.2.3: Alert With Information Message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// C.S0005-E 3.7.3.3.2.3. Zero or more records, in transmit order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlertWithInformationMessage {
-    /// Signal info record (RECORD_TYPE=0x05). If present, the MS plays
-    /// the indicated call progress tone.
-    pub signal_info: Option<SignalInfoRecord>,
-    /// Calling Party Number record (RECORD_TYPE=0x03). Delivers caller ID
-    /// to the mobile station.
-    pub calling_party: Option<CallingPartyNumberRecord>,
+    pub records: crate::lac::InfoRecordList,
 }
 
-impl AlertWithInformationMessage {
-    /// Create a standard ringback tone AWIM (normal IS-54B alerting,
-    /// medium pitch).
-    pub fn ringback() -> Self {
-        Self {
-            signal_info: Some(SignalInfoRecord {
-                signal_type: 0x00, // Tone signal ('00') per Table 3.7.5.5-1
-                alert_pitch: 0x00, // ignored for tone signals ('00')
-                signal: 0x01,      // Ring back tone on ('000001') per Table 3.7.5.5-3
-            }),
-            calling_party: None,
+/// C.S0005-E 3.7.3.3.2.14. At least one record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardFlashWithInformationMessage {
+    pub records: crate::lac::InfoRecordList,
+}
+
+impl ForwardFlashWithInformationMessage {
+    pub fn to_ftch_sdu(&self) -> Result<Bitstream, crate::error::Error> {
+        if self.records.is_empty() {
+            return Err("Flash With Information needs at least one record".into());
         }
+        self.records.to_bits()
     }
 
-    /// Encode the f-dsch Alert With Information Message SDU.
-    ///
-    /// Per C.S0005-E 3.7.3.3.2.3: zero or more information records,
-    /// each: RECORD_TYPE(8) + RECORD_LEN(8) + type-specific fields(8×RECORD_LEN).
-    /// No USE_TIME, no ACTION_TIME, no NUM_INFO_RECS — just raw records.
-    pub fn to_ftch_sdu(&self) -> Bitstream {
+    pub fn from_ftch_sdu(bs: &mut Bitstream) -> Result<Self, crate::error::Error> {
+        let records = crate::lac::InfoRecordList::from_bits(bs)?;
+        if records.is_empty() {
+            return Err("Flash With Information has no records".into());
+        }
+        Ok(Self { records })
+    }
+}
+
+/// C.S0005-E 3.7.3.3.2.9. CON_REF_INCL is written as '0'.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardSendBurstDtmfMessage {
+    pub dtmf_on_length: crate::access::BdtmfmOnLength,
+    pub dtmf_off_length: crate::access::BdtmfmOffLength,
+    /// Digit codes of C.S0005-E Table 2.7.1.3.2.4-4.
+    pub digits: Vec<u8>,
+}
+
+const BDTMFM_NUM_DIGITS_BITS: usize = 8;
+const BDTMFM_LENGTH_BITS: usize = 3;
+const BDTMFM_DIGIT_BITS: usize = 4;
+const CON_REF_BITS: usize = 8;
+
+impl ForwardSendBurstDtmfMessage {
+    pub fn to_ftch_sdu(&self) -> Result<Bitstream, crate::error::Error> {
+        if self.digits.is_empty() || self.digits.len() > u8::MAX as usize {
+            return Err("Send Burst DTMF takes 1 to 255 digits".into());
+        }
         let mut bs = Bitstream::new();
-
-        if let Some(ref sig) = self.signal_info {
-            bs.write_u8(InfoRecordType::Signal as u8, 8); // RECORD_TYPE
-            bs.write_u8(0x02, 8); // RECORD_LEN = 2 octets
-            bs.write_u8(sig.signal_type, 2); // SIGNAL_TYPE
-            bs.write_u8(sig.alert_pitch, 2); // ALERT_PITCH
-            bs.write_u8(sig.signal, 6); // SIGNAL
-            bs.write_u8(0, 6); // RESERVED (pad to 16 bits = 2 octets)
+        bs.write_u8(self.digits.len() as u8, BDTMFM_NUM_DIGITS_BITS);
+        bs.write_u8(self.dtmf_on_length as u8, BDTMFM_LENGTH_BITS);
+        bs.write_u8(self.dtmf_off_length as u8, BDTMFM_LENGTH_BITS);
+        for &digit in &self.digits {
+            bs.write_u8(digit, BDTMFM_DIGIT_BITS);
         }
-
-        if let Some(ref cpn) = self.calling_party {
-            let content = cpn.encode_content_bytes();
-            bs.write_u8(InfoRecordType::CallingPartyNumber as u8, 8);
-            bs.write_u8(content.len() as u8, 8);
-            for &byte in &content {
-                bs.write_u8(byte, 8);
-            }
-        }
-
-        bs
+        bs.write_u8(0, 1);
+        Ok(bs)
     }
 
     pub fn from_ftch_sdu(bs: &mut Bitstream) -> Result<Self, String> {
-        let mut signal_info = None;
-        let mut calling_party = None;
-        while !bs.is_empty() {
-            if bs.len() < 16 {
-                if bs.bits().iter().all(|bit| *bit == 0) {
-                    bs.read_bits(bs.len()).map_err(|error| error.to_string())?;
-                    break;
-                }
-                return Err("AWIM information record header truncated".to_string());
-            }
-            let record_type = bs.read_bits(8).map_err(|error| error.to_string())? as u8;
-            let record_len = bs.read_bits(8).map_err(|error| error.to_string())? as usize;
-            if bs.len() < record_len * 8 {
-                return Err("AWIM information record length exceeds remaining SDU".to_string());
-            }
-            let mut data = Vec::with_capacity(record_len);
-            for _ in 0..record_len {
-                data.push(bs.read_bits(8).map_err(|error| error.to_string())? as u8);
-            }
-            match InfoRecordType::from_wire(record_type) {
-                Some(InfoRecordType::Signal) => {
-                    if data.len() != 2 {
-                        return Err(format!(
-                            "AWIM Signal record has {} octets, expected 2",
-                            data.len()
-                        ));
-                    }
-                    let mut signal = Bitstream::new_bytes(&data);
-                    signal_info = Some(SignalInfoRecord {
-                        signal_type: signal.read_bits(2).map_err(|error| error.to_string())? as u8,
-                        alert_pitch: signal.read_bits(2).map_err(|error| error.to_string())? as u8,
-                        signal: signal.read_bits(6).map_err(|error| error.to_string())? as u8,
-                    });
-                }
-                Some(InfoRecordType::CallingPartyNumber) => {
-                    calling_party = Some(
-                        CallingPartyNumberRecord::decode_content_bytes(&data)
-                            .map_err(str::to_string)?,
-                    );
-                }
-                _ => {}
-            }
+        let err = |e: crate::error::Error| e.to_string();
+        let num_digits = bs.read_bits(BDTMFM_NUM_DIGITS_BITS).map_err(err)? as usize;
+        let on = bs.read_bits(BDTMFM_LENGTH_BITS).map_err(err)? as u8;
+        let off = bs.read_bits(BDTMFM_LENGTH_BITS).map_err(err)? as u8;
+        let dtmf_on_length = crate::access::BdtmfmOnLength::from_code(on)
+            .ok_or_else(|| format!("BDTMFM DTMF_ON_LENGTH 0b{on:03b} is reserved"))?;
+        let dtmf_off_length = crate::access::BdtmfmOffLength::from_code(off)
+            .ok_or_else(|| format!("BDTMFM DTMF_OFF_LENGTH 0b{off:03b} is reserved"))?;
+        let mut digits = Vec::with_capacity(num_digits);
+        for _ in 0..num_digits {
+            digits.push(bs.read_bits(BDTMFM_DIGIT_BITS).map_err(err)? as u8);
+        }
+        if bs.read_bits(1).map_err(err)? != 0 {
+            bs.read_bits(CON_REF_BITS).map_err(err)?;
         }
         Ok(Self {
-            signal_info,
-            calling_party,
+            dtmf_on_length,
+            dtmf_off_length,
+            digits,
         })
+    }
+}
+
+impl AlertWithInformationMessage {
+    pub fn from_records(records: Vec<InformationRecord>) -> Self {
+        Self {
+            records: crate::lac::InfoRecordList(records),
+        }
+    }
+
+    /// A Signal record followed by an optional Calling Party Number record.
+    pub fn with_signal(
+        signal: SignalInfoRecord,
+        calling_party: Option<&CallingPartyNumberRecord>,
+    ) -> Self {
+        let mut records = vec![InformationRecord::signal(signal)];
+        if let Some(calling_party) = calling_party {
+            records.push(InformationRecord {
+                record_type: InfoRecordType::CallingPartyNumber as u8,
+                data: calling_party.encode_content_bytes(),
+            });
+        }
+        Self::from_records(records)
+    }
+
+    /// Ringback tone on (C.S0005-E Table 3.7.5.5-3).
+    pub fn ringback() -> Self {
+        Self::with_signal(
+            SignalInfoRecord {
+                signal_type: signal_type::TONE,
+                alert_pitch: 0,
+                signal: tone_signal::RINGBACK,
+            },
+            None,
+        )
+    }
+
+    /// The first Signal record.
+    pub fn signal(&self) -> Option<SignalInfoRecord> {
+        self.records
+            .0
+            .iter()
+            .find_map(|record| record.signal_info().ok().flatten())
+    }
+
+    /// The first Calling Party Number record.
+    pub fn calling_party(&self) -> Option<CallingPartyNumberRecord> {
+        self.records.0.iter().find_map(|record| {
+            (record.record_type == InfoRecordType::CallingPartyNumber as u8)
+                .then(|| CallingPartyNumberRecord::decode_content_bytes(&record.data).ok())
+                .flatten()
+        })
+    }
+
+    /// The Display record text, else the calling party name segment of an
+    /// Extended Display record.
+    pub fn display_text(&self) -> Option<String> {
+        self.records
+            .0
+            .iter()
+            .find_map(|record| record.display_text().ok().flatten())
+            .or_else(|| {
+                self.records.0.iter().find_map(|record| {
+                    record
+                        .extended_display_info()
+                        .ok()
+                        .flatten()?
+                        .segments
+                        .into_iter()
+                        .find(|segment| segment.display_tag == display_tag::CALLING_PARTY_NAME)
+                        .map(|segment| segment.chars.iter().map(|&ch| char::from(ch)).collect())
+                })
+            })
+    }
+
+    pub fn to_ftch_sdu(&self) -> Result<Bitstream, crate::error::Error> {
+        self.records.to_bits()
+    }
+
+    pub fn from_ftch_sdu(bs: &mut Bitstream) -> Result<Self, String> {
+        let records = crate::lac::InfoRecordList::from_bits(bs).map_err(|e| e.to_string())?;
+        Ok(Self { records })
+    }
+}
+
+/// C.S0005-E 3.7.3.3.2.44. CON_REF addresses one call control instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtendedAlertWithInformationMessage {
+    pub con_ref: Option<u8>,
+    pub records: crate::lac::InfoRecordList,
+}
+
+const EAWIM_NUM_REC_BITS: usize = 4;
+const EAWIM_MAX_RECORDS: usize = (1 << EAWIM_NUM_REC_BITS) - 1;
+const EAWIM_RECORD_TYPE_BITS: usize = 8;
+const EAWIM_RECORD_LEN_BITS: usize = 8;
+
+impl ExtendedAlertWithInformationMessage {
+    pub fn to_ftch_sdu(&self) -> Result<Bitstream, crate::error::Error> {
+        if self.records.0.len() > EAWIM_MAX_RECORDS {
+            return Err("Extended Alert With Information takes at most 15 records".into());
+        }
+        let mut bs = Bitstream::new();
+        bs.write_u8(u8::from(self.con_ref.is_some()), 1);
+        if let Some(con_ref) = self.con_ref {
+            bs.write_u8(con_ref, CON_REF_BITS);
+        }
+        bs.write_u8(self.records.0.len() as u8, EAWIM_NUM_REC_BITS);
+        for record in &self.records.0 {
+            if record.data.len() > u8::MAX as usize {
+                return Err("information record content exceeds RECORD_LEN".into());
+            }
+            bs.write_u8(record.record_type, EAWIM_RECORD_TYPE_BITS);
+            bs.write_u8(record.data.len() as u8, EAWIM_RECORD_LEN_BITS);
+            for &byte in &record.data {
+                bs.write_u8(byte, 8);
+            }
+        }
+        Ok(bs)
+    }
+
+    pub fn from_ftch_sdu(bs: &mut Bitstream) -> Result<Self, String> {
+        let err = |e: crate::error::Error| e.to_string();
+        let con_ref = if bs.read_bits(1).map_err(err)? != 0 {
+            Some(bs.read_bits(CON_REF_BITS).map_err(err)? as u8)
+        } else {
+            None
+        };
+        let num_rec = bs.read_bits(EAWIM_NUM_REC_BITS).map_err(err)? as usize;
+        let mut records = Vec::with_capacity(num_rec);
+        for _ in 0..num_rec {
+            let record_type = bs.read_bits(EAWIM_RECORD_TYPE_BITS).map_err(err)? as u8;
+            let record_len = bs.read_bits(EAWIM_RECORD_LEN_BITS).map_err(err)? as usize;
+            let mut data = Vec::with_capacity(record_len);
+            for _ in 0..record_len {
+                data.push(bs.read_bits(8).map_err(err)? as u8);
+            }
+            records.push(InformationRecord { record_type, data });
+        }
+        Ok(Self {
+            con_ref,
+            records: crate::lac::InfoRecordList(records),
+        })
+    }
+}
+
+/// C.S0005-E Table 3.7.5.5-1 SIGNAL_TYPE.
+pub mod signal_type {
+    pub const TONE: u8 = 0b00;
+    pub const ISDN_ALERTING: u8 = 0b01;
+    pub const IS54B_ALERTING: u8 = 0b10;
+}
+
+/// C.S0005-E Table 3.7.5.5-3 SIGNAL values for tone signals.
+pub mod tone_signal {
+    pub const RINGBACK: u8 = 0b000001;
+}
+
+/// C.S0005-E Table 3.7.5.16-2 DISPLAY_TAG.
+pub mod display_tag {
+    pub const BLANK: u8 = 0x80;
+    pub const SKIP: u8 = 0x81;
+    pub const CALLING_PARTY_NAME: u8 = 0x8D;
+    pub const REDIRECTING_NAME: u8 = 0x90;
+    pub const TEXT: u8 = 0x9E;
+}
+
+/// C.S0005-E Table 2.7.4.4-1 PI.
+pub mod presentation_indicator {
+    pub const ALLOWED: u8 = 0b00;
+    pub const RESTRICTED: u8 = 0b01;
+    pub const NOT_AVAILABLE: u8 = 0b10;
+}
+
+/// C.S0005-E Table 2.7.4.4-2 SI.
+pub mod screening_indicator {
+    pub const USER_NOT_SCREENED: u8 = 0b00;
+    pub const USER_PASSED: u8 = 0b01;
+    pub const USER_FAILED: u8 = 0b10;
+    pub const NETWORK_PROVIDED: u8 = 0b11;
+}
+
+/// C.S0005-E Table 3.7.5.11-1 REDIRECTION_REASON.
+pub mod redirection_reason {
+    pub const UNKNOWN: u8 = 0b0000;
+    pub const BUSY: u8 = 0b0001;
+    pub const NO_REPLY: u8 = 0b0010;
+    pub const UNCONDITIONAL: u8 = 0b1111;
+}
+
+/// The longest Display or Extended Display segment text.
+const MAX_DISPLAY_CHARS: usize = u8::MAX as usize;
+
+/// 7-bit ASCII, with other characters replaced by '?'.
+fn display_chars(text: &str) -> Vec<u8> {
+    text.chars()
+        .take(MAX_DISPLAY_CHARS)
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                ch as u8
+            } else {
+                b'?'
+            }
+        })
+        .collect()
+}
+
+impl InformationRecord {
+    /// C.S0005-E 3.7.5.1.
+    pub fn display(text: &str) -> Result<Self, crate::error::Error> {
+        let data = display_chars(text);
+        if data.is_empty() {
+            return Err("Display information record requires at least one character".into());
+        }
+        Ok(Self {
+            record_type: InfoRecordType::Display as u8,
+            data,
+        })
+    }
+
+    /// C.S0005-E 3.7.5.16 with one text segment under `display_tag`.
+    pub fn extended_display_text(display_tag: u8, text: &str) -> Result<Self, crate::error::Error> {
+        let chars = display_chars(text);
+        if chars.is_empty() {
+            return Err("Extended Display text segment requires at least one character".into());
+        }
+        if !is_valid_extended_display_tag(display_tag) || is_blank_or_skip_display_tag(display_tag)
+        {
+            return Err(format!("DISPLAY_TAG 0x{display_tag:02X} is not a text tag").into());
+        }
+        // The segment and its tag and length octets must fit RECORD_LEN.
+        let chars: Vec<u8> = chars.into_iter().take(MAX_DISPLAY_CHARS - 3).collect();
+        Ok(Self::extended_display(ExtendedDisplayRecord {
+            display_type: 0,
+            segments: vec![ExtendedDisplaySegment {
+                display_tag,
+                display_len: chars.len() as u8,
+                chars,
+            }],
+        }))
     }
 }
 
 #[cfg(test)]
 mod calling_party_number_codec_tests {
-    use super::{AlertWithInformationMessage, CallingPartyNumberRecord, SignalInfoRecord};
+    use super::{
+        AlertWithInformationMessage, CallingPartyNumberRecord, ExtendedAlertWithInformationMessage,
+        InformationRecord, SignalInfoRecord,
+    };
 
     #[test]
     fn roundtrip_basic() {
@@ -3785,40 +4315,112 @@ mod calling_party_number_codec_tests {
         assert_eq!(decoded, rec);
     }
 
+    fn caller() -> CallingPartyNumberRecord {
+        CallingPartyNumberRecord {
+            number_type: 3,
+            number_plan: 1,
+            presentation_indicator: 0,
+            screening_indicator: 3,
+            digits: "5558675309".to_string(),
+        }
+    }
+
     #[test]
     fn alert_with_information_roundtrips_signal_and_caller_id() {
-        let message = AlertWithInformationMessage {
-            signal_info: Some(SignalInfoRecord {
+        let message = AlertWithInformationMessage::with_signal(
+            SignalInfoRecord {
                 signal_type: 2,
                 alert_pitch: 1,
                 signal: 1,
-            }),
-            calling_party: Some(CallingPartyNumberRecord {
-                number_type: 3,
-                number_plan: 1,
-                presentation_indicator: 0,
-                screening_indicator: 3,
-                digits: "5558675309".to_string(),
-            }),
-        };
+            },
+            Some(&caller()),
+        );
 
         let decoded =
-            AlertWithInformationMessage::from_ftch_sdu(&mut message.to_ftch_sdu()).unwrap();
+            AlertWithInformationMessage::from_ftch_sdu(&mut message.to_ftch_sdu().unwrap())
+                .unwrap();
 
         assert_eq!(decoded, message);
+        assert_eq!(decoded.calling_party(), Some(caller()));
+        assert_eq!(decoded.signal().map(|signal| signal.signal_type), Some(2));
+    }
+
+    #[test]
+    fn alert_with_information_keeps_every_record_in_order() {
+        let display = InformationRecord::display("Ada Lovelace").unwrap();
+        assert_eq!(display.record_type, 0x01);
+        assert_eq!(display.data, b"Ada Lovelace");
+        let unknown = InformationRecord {
+            record_type: 0x42,
+            data: vec![0xAA, 0x55],
+        };
+        let mut message = AlertWithInformationMessage::with_signal(
+            SignalInfoRecord {
+                signal_type: 2,
+                alert_pitch: 0,
+                signal: 1,
+            },
+            Some(&caller()),
+        );
+        message.records.0.push(display);
+        message.records.0.push(unknown);
+        let decoded =
+            AlertWithInformationMessage::from_ftch_sdu(&mut message.to_ftch_sdu().unwrap())
+                .unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(
+            decoded
+                .records
+                .0
+                .iter()
+                .map(|record| record.record_type)
+                .collect::<Vec<_>>(),
+            vec![0x05, 0x03, 0x01, 0x42]
+        );
+        assert_eq!(decoded.display_text().as_deref(), Some("Ada Lovelace"));
+    }
+
+    #[test]
+    fn extended_display_name_is_read_as_display_text() {
+        let name =
+            InformationRecord::extended_display_text(super::display_tag::CALLING_PARTY_NAME, "Bob")
+                .unwrap();
+        // EXT_DISPLAY_IND=1, DISPLAY_TYPE=0, tag 0x8D, length 3, "Bob".
+        assert_eq!(name.data, vec![0x80, 0x8D, 0x03, b'B', b'o', b'b']);
+        let message = AlertWithInformationMessage::from_records(vec![name]);
+        assert_eq!(message.display_text().as_deref(), Some("Bob"));
+        assert_eq!(
+            InformationRecord::display("Zoë").unwrap().data,
+            b"Zo?".to_vec()
+        );
+    }
+
+    #[test]
+    fn extended_alert_with_information_roundtrips() {
+        let message = ExtendedAlertWithInformationMessage {
+            con_ref: Some(1),
+            records: crate::lac::InfoRecordList(vec![InformationRecord::display("Hi").unwrap()]),
+        };
+        let mut bits = message.to_ftch_sdu().unwrap();
+        // CON_REF_INCL=1, CON_REF=1, NUM_REC=1, then the record.
+        assert_eq!(&bits.bits()[..13], &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]);
+        assert_eq!(
+            ExtendedAlertWithInformationMessage::from_ftch_sdu(&mut bits).unwrap(),
+            message
+        );
     }
 
     #[test]
     fn alert_with_information_accepts_outer_pdu_zero_padding() {
-        let message = AlertWithInformationMessage {
-            signal_info: Some(SignalInfoRecord {
+        let message = AlertWithInformationMessage::with_signal(
+            SignalInfoRecord {
                 signal_type: 2,
                 alert_pitch: 1,
                 signal: 1,
-            }),
-            calling_party: None,
-        };
-        let mut encoded = message.to_ftch_sdu();
+            },
+            None,
+        );
+        let mut encoded = message.to_ftch_sdu().unwrap();
         encoded.write_u8(0, 7);
 
         let decoded = AlertWithInformationMessage::from_ftch_sdu(&mut encoded).unwrap();
@@ -4394,7 +4996,92 @@ pub struct ExtendedChannelAssignmentMessage {
     pub tx_pwr_limit: Option<u8>,
 }
 
+/// ECAM ASSIGN_MODE '001', which sends the mobile to the paging channel of
+/// another pilot or frequency (C.S0005-E 3.7.2.3.2.21).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcamPagingChannelAssignment {
+    /// The mobile repeats its Origination or Page Response on the new
+    /// paging channel.
+    pub respond: bool,
+    pub band_class_and_freq: Option<(u8, u16)>,
+    pub pilot_pns: Vec<u16>,
+}
+
+pub const ECAM_ASSIGN_MODE_PAGING_CHANNEL: u8 = 0b001;
+/// NUM_PILOTS is 6 bits and holds the pilot count less one.
+pub const ECAM_MAX_PAGING_CHANNEL_PILOTS: usize = 64;
+const MAX_PILOT_PN: u16 = 0x01ff;
+
+impl EcamPagingChannelAssignment {
+    fn to_fields(&self) -> Result<Bitstream, crate::error::Error> {
+        if self.pilot_pns.is_empty() || self.pilot_pns.len() > ECAM_MAX_PAGING_CHANNEL_PILOTS {
+            return Err(format!(
+                "ECAM paging channel assignment needs 1..={ECAM_MAX_PAGING_CHANNEL_PILOTS} pilots"
+            )
+            .into());
+        }
+        if self.pilot_pns.iter().any(|pn| *pn > MAX_PILOT_PN) {
+            return Err("ECAM PILOT_PN must fit in 9 bits".into());
+        }
+        let mut bs = Bitstream::new();
+        bs.write_u8(self.respond as u8, 1);
+        bs.write_u8(self.band_class_and_freq.is_some() as u8, 1);
+        if let Some((band_class, freq)) = self.band_class_and_freq {
+            if band_class > 0x1f || freq > 0x07ff {
+                return Err("ECAM BAND_CLASS must fit in 5 bits and CDMA_FREQ in 11".into());
+            }
+            bs.write_u8(band_class, 5);
+            bs.write_u32(freq as u32, 11);
+        }
+        bs.write_u8((self.pilot_pns.len() - 1) as u8, 6);
+        for pn in &self.pilot_pns {
+            bs.write_u32(*pn as u32, 9);
+        }
+        Ok(bs)
+    }
+
+    fn from_fields(bs: &mut Bitstream) -> Result<Self, crate::error::Error> {
+        let respond = bs.read_bits(1)? != 0;
+        let band_class_and_freq = if bs.read_bits(1)? != 0 {
+            Some((bs.read_bits(5)? as u8, bs.read_bits(11)? as u16))
+        } else {
+            None
+        };
+        let num_pilots = bs.read_bits(6)? as usize + 1;
+        let mut pilot_pns = Vec::with_capacity(num_pilots);
+        for _ in 0..num_pilots {
+            pilot_pns.push(bs.read_bits(9)? as u16);
+        }
+        Ok(Self {
+            respond,
+            band_class_and_freq,
+            pilot_pns,
+        })
+    }
+}
+
 impl ExtendedChannelAssignmentMessage {
+    pub fn new_paging_channel_assignment(
+        assignment: &EcamPagingChannelAssignment,
+    ) -> Result<Self, crate::error::Error> {
+        let mut ecam = Self::new_f_fch_r_fch_assignment(0, 0, 0, 1, 1, false);
+        ecam.assign_mode = ECAM_ASSIGN_MODE_PAGING_CHANNEL;
+        ecam.raw_additional_record_fields = Some(assignment.to_fields()?);
+        Ok(ecam)
+    }
+
+    /// The ASSIGN_MODE '001' fields, or `None` for any other mode.
+    pub fn paging_channel_assignment(
+        &self,
+    ) -> Option<Result<EcamPagingChannelAssignment, crate::error::Error>> {
+        if self.assign_mode != ECAM_ASSIGN_MODE_PAGING_CHANNEL {
+            return None;
+        }
+        let raw = self.raw_additional_record_fields.as_ref()?;
+        Some(EcamPagingChannelAssignment::from_fields(
+            &mut Bitstream::new_init(raw.bits()),
+        ))
+    }
     /// Map RC pair to DEFAULT_CONFIG per C.S0005-E Table 3.7.2.3.2.21-2.
     ///
     /// With GRANTED_MODE='00':
@@ -6811,11 +7498,26 @@ impl GeneralPageMessage {
                     });
                 }
                 3 => {
-                    if bs.len() < 16 {
+                    if bs.len() < BROADCAST_PAGE_RECORD_FIXED_BITS {
                         break;
                     }
-                    let bc_addr = bs.read_bits(16)? as u16;
-                    page_records.push(GeneralPageRecord::Broadcast { bc_addr });
+                    let page_subclass = bs.read_bits(2)? as u8;
+                    if page_subclass != PAGE_SUBCLASS_BROADCAST_PAGING_CHANNEL {
+                        break;
+                    }
+                    let burst_type = bs.read_bits(6)? as u8;
+                    let addr_len = bs.read_bits(4)? as usize;
+                    if bs.len() < addr_len * 8 {
+                        break;
+                    }
+                    let mut bc_addr = Vec::with_capacity(addr_len);
+                    for _ in 0..addr_len {
+                        bc_addr.push(bs.read_bits(8)? as u8);
+                    }
+                    page_records.push(GeneralPageRecord::Broadcast {
+                        burst_type,
+                        bc_addr,
+                    });
                 }
                 _ => break,
             }
@@ -6868,6 +7570,31 @@ impl SsdUpdateMessage {
 }
 
 impl FeatureNotificationMessage {
+    /// The Message Waiting count, when the FNM holds one.
+    pub fn message_count(&self) -> Option<u8> {
+        self.records
+            .iter()
+            .find_map(|record| record.message_waiting_info().ok().flatten())
+            .map(|record| record.msg_count)
+    }
+
+    /// Encodes the FNM, or returns an error for an empty or invalid record
+    /// list where `to_sdu` panics.
+    pub fn try_to_sdu(&self) -> Result<Bitstream, crate::error::Error> {
+        if self.records.is_empty() {
+            return Err(
+                "Feature Notification Message requires at least one information record".into(),
+            );
+        }
+        for record in &self.records {
+            record.validate_for_feature_notification()?;
+            if record.data.len() > u8::MAX as usize {
+                return Err("Feature Notification information record is too long".into());
+            }
+        }
+        Ok(self.to_sdu())
+    }
+
     /// Encode FNM per C.S0005-E 3.7.2.3.2.12:
     /// RELEASE(1) + one or more information records.
     pub fn to_sdu(&self) -> Bitstream {
@@ -6898,10 +7625,7 @@ impl FeatureNotificationMessage {
     pub fn from_sdu(bs: &mut Bitstream) -> Result<Self, crate::error::Error> {
         let release = bs.read_bits(1)? != 0;
         let mut records = Vec::new();
-        while !bs.is_empty() {
-            if bs.len() < 16 {
-                return Err("FNM information record header truncated".into());
-            }
+        while bs.len() >= 16 {
             let record_type = bs.read_bits(8)? as u8;
             let record_len = bs.read_bits(8)? as usize;
             if bs.len() < record_len * 8 {
@@ -6914,6 +7638,9 @@ impl FeatureNotificationMessage {
             let record = InformationRecord { record_type, data };
             record.validate_for_feature_notification()?;
             records.push(record);
+        }
+        if bs.bits().iter().any(|bit| *bit != 0) {
+            return Err("FNM information record header truncated".into());
         }
         if records.is_empty() {
             return Err("FNM requires at least one information record".into());
@@ -7194,6 +7921,93 @@ impl StatusRequestMessage {
         Ok(Self {
             qual_info,
             record_types,
+        })
+    }
+}
+
+/// CDMA NUM_CHANS is 4 bits (C.S0005-E Table 3.7.2.3.2.16-2).
+pub const MAX_REDIRECTION_CHANNELS: usize = 15;
+
+impl ExtendedRedirectionRecord {
+    /// RECORD_TYPE and type-specific octets of the SRDM and GSRDM form, which
+    /// has no REDIRECT_SUBCLASS fields (C.S0005-E Table 3.7.2.3.2.16-2).
+    pub fn to_parts(&self) -> Result<(u8, Vec<u8>), crate::error::Error> {
+        match self {
+            Self::Cdma {
+                band_class,
+                expected_sid,
+                expected_nid,
+                cdma_chans,
+                redirect_subclasses,
+            } => {
+                if redirect_subclasses.is_some() {
+                    return Err("REDIRECT_SUBCLASS is only valid in the EGSRDM".into());
+                }
+                if cdma_chans.is_empty() || cdma_chans.len() > MAX_REDIRECTION_CHANNELS {
+                    return Err(format!(
+                        "a CDMA redirection record lists 1 to {MAX_REDIRECTION_CHANNELS} channels"
+                    )
+                    .into());
+                }
+                let mut bs = Bitstream::new();
+                bs.write_u8(*band_class, 5);
+                bs.write_u32(u32::from(*expected_sid), 15);
+                bs.write_u32(u32::from(*expected_nid), 16);
+                bs.write_u8(0, 4);
+                bs.write_u8(cdma_chans.len() as u8, 4);
+                for chan in cdma_chans {
+                    bs.write_u32(u32::from(*chan), 11);
+                }
+                pad_to_octet(&mut bs);
+                Ok((0x02, bitstream_to_byte_vec(&bs)))
+            }
+            Self::Ds41(data) if data.len() > u8::MAX as usize => {
+                Err("a DS-41 redirection record must fit RECORD_LEN".into())
+            }
+            other => Ok(ExtendedGlobalServiceRedirectionMessage::encode_redirection_record(other)),
+        }
+    }
+}
+
+impl ServiceRedirectionMessage {
+    pub fn with_record(
+        return_if_fail: bool,
+        delete_tmsi: bool,
+        ndss: bool,
+        record: &ExtendedRedirectionRecord,
+    ) -> Result<Self, crate::error::Error> {
+        let (record_type, record) = record.to_parts()?;
+        Ok(Self {
+            return_if_fail,
+            delete_tmsi,
+            redirect_type: ndss,
+            record_type,
+            record,
+        })
+    }
+}
+
+impl GlobalServiceRedirectionMessage {
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_record(
+        pilot_pn: u16,
+        config_msg_seq: u8,
+        redirect_accolc: u16,
+        return_if_fail: bool,
+        delete_tmsi: bool,
+        excl_p_rev_ms: bool,
+        record: &ExtendedRedirectionRecord,
+    ) -> Result<Self, crate::error::Error> {
+        let (record_type, record) = record.to_parts()?;
+        Ok(Self {
+            pilot_pn,
+            config_msg_seq,
+            redirect_accolc,
+            return_if_fail,
+            delete_tmsi,
+            excl_p_rev_ms,
+            record_type,
+            record,
         })
     }
 }
@@ -14467,6 +15281,13 @@ fn bitstream_to_byte_vec(bs: &Bitstream) -> Vec<u8> {
         .collect()
 }
 
+/// PAGE_CLASS '11' (C.S0004-E Table 3.1.2.2.1.1.1.2-1).
+const PAGE_CLASS_BROADCAST: u8 = 0b11;
+/// PAGE_SUBCLASS '00' with PAGE_CLASS '11': broadcast on the Paging Channel.
+const PAGE_SUBCLASS_BROADCAST_PAGING_CHANNEL: u8 = 0b00;
+/// PAGE_SUBCLASS(2) BURST_TYPE(6) ADDR_LEN(4) after PAGE_CLASS.
+const BROADCAST_PAGE_RECORD_FIXED_BITS: usize = 12;
+
 fn write_general_page_record(bs: &mut Bitstream, record: &GeneralPageRecord) {
     match record {
         GeneralPageRecord::Class0 {
@@ -14538,9 +15359,17 @@ fn write_general_page_record(bs: &mut Bitstream, record: &GeneralPageRecord) {
                 bs.write_u32(service_option.unwrap_or(0) as u32, 16);
             }
         }
-        GeneralPageRecord::Broadcast { bc_addr } => {
-            bs.write_u8(3, 2);
-            bs.write_u32(*bc_addr as u32, 16);
+        GeneralPageRecord::Broadcast {
+            burst_type,
+            bc_addr,
+        } => {
+            bs.write_u8(PAGE_CLASS_BROADCAST, 2);
+            bs.write_u8(PAGE_SUBCLASS_BROADCAST_PAGING_CHANNEL, 2);
+            bs.write_u8(*burst_type, 6);
+            bs.write_u8(bc_addr.len() as u8, 4);
+            for octet in bc_addr {
+                bs.write_u8(*octet, 8);
+            }
         }
     }
 }
@@ -15994,6 +16823,40 @@ mod forward_overhead_decode_tests {
         let err = StatusRequestMessage::from_sdu(&mut bits).unwrap_err();
 
         assert!(err.to_string().contains("reserved QUAL_INFO_TYPE"));
+    }
+
+    #[test]
+    fn service_redirection_record_parts_match_the_srdm_cdma_record() {
+        let record = ExtendedRedirectionRecord::Cdma {
+            band_class: 3,
+            expected_sid: 42,
+            expected_nid: 65535,
+            cdma_chans: vec![384],
+            redirect_subclasses: None,
+        };
+        let srdm = ServiceRedirectionMessage::with_record(true, false, false, &record).unwrap();
+        assert_eq!(srdm.record_type, 0x02);
+        assert_eq!(srdm.record, cdma_redirection_record_bytes());
+        assert_eq!(srdm.redirection_record().unwrap(), record);
+        let gsrdm =
+            GlobalServiceRedirectionMessage::with_record(7, 1, 0xffc0, true, false, true, &record)
+                .unwrap();
+        assert_eq!(gsrdm.redirection_record().unwrap(), record);
+        assert!(
+            ExtendedRedirectionRecord::Cdma {
+                band_class: 1,
+                expected_sid: 0,
+                expected_nid: 65535,
+                cdma_chans: vec![],
+                redirect_subclasses: None,
+            }
+            .to_parts()
+            .is_err()
+        );
+        assert_eq!(
+            ExtendedRedirectionRecord::NdssOff.to_parts().unwrap(),
+            (0, vec![])
+        );
     }
 
     #[test]
@@ -19561,6 +20424,30 @@ mod escam_tests {
         assert!(decoded.rev_fch_gating_mode);
         assert_eq!(decoded.rev_pwr_cntl_delay, Some(0b10));
         assert_eq!(decoded.to_sdu().bits(), encoded.bits());
+    }
+
+    #[test]
+    fn ecam_paging_channel_assignment_roundtrips() {
+        let assignment = EcamPagingChannelAssignment {
+            respond: true,
+            band_class_and_freq: Some((1, 75)),
+            pilot_pns: vec![12, 300],
+        };
+        let ecam =
+            ExtendedChannelAssignmentMessage::new_paging_channel_assignment(&assignment).unwrap();
+        let encoded = ecam.try_to_sdu().unwrap();
+        let decoded =
+            ExtendedChannelAssignmentMessage::from_sdu(&mut Bitstream::new_init(encoded.bits()))
+                .unwrap();
+        assert_eq!(
+            decoded.paging_channel_assignment().unwrap().unwrap(),
+            assignment
+        );
+        let mut too_many = assignment.clone();
+        too_many.pilot_pns = vec![0; ECAM_MAX_PAGING_CHANNEL_PILOTS + 1];
+        assert!(
+            ExtendedChannelAssignmentMessage::new_paging_channel_assignment(&too_many).is_err()
+        );
     }
 
     #[test]

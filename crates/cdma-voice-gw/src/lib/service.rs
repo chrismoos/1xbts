@@ -27,6 +27,8 @@ type ControlResponseStream =
 type MediaResponseStream =
     Pin<Box<dyn Stream<Item = Result<GatewayVoiceFrame, Status>> + Send + 'static>>;
 
+const MESSAGE_WAITING_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct VoiceGatewayService {
     sip_backend: Arc<dyn SipBackend>,
@@ -128,17 +130,33 @@ impl VoiceGateway for VoiceGatewayService {
             log::warn!("VoiceGW failed to register inbound SIP handler: {error}");
         }
 
+        // Weak, or this task keeps the backend alive and shutdown hangs.
+        let resend_backend = Arc::downgrade(&sip_backend);
         tokio::spawn(async move {
-            while let Some(event) = sip_event_rx.recv().await {
-                if logging.control_events {
-                    log::debug!(
-                        "VoiceGW control event to MSC: {}",
-                        describe_gateway_event(&event)
-                    );
-                }
-                let gateway_event = sip_backend_event_to_gateway_event(event);
-                if sip_outbound_tx.send(Ok(gateway_event)).await.is_err() {
-                    break;
+            let mut resend = tokio::time::interval(MESSAGE_WAITING_RESEND_INTERVAL);
+            resend.tick().await;
+            loop {
+                let events = tokio::select! {
+                    event = sip_event_rx.recv() => match event {
+                        Some(event) => vec![event],
+                        None => break,
+                    },
+                    _ = resend.tick() => match resend_backend.upgrade() {
+                        Some(backend) => backend.unacknowledged_message_waiting(),
+                        None => break,
+                    },
+                };
+                for event in events {
+                    if logging.control_events {
+                        log::debug!(
+                            "VoiceGW control event to MSC: {}",
+                            describe_gateway_event(&event)
+                        );
+                    }
+                    let gateway_event = sip_backend_event_to_gateway_event(event);
+                    if sip_outbound_tx.send(Ok(gateway_event)).await.is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -287,8 +305,11 @@ async fn handle_control_event(
                 session_id: start.session_id,
                 called_number: start.called_number,
                 caller_number: start.caller_number,
+                caller_name: start.caller_name.filter(|name| !name.trim().is_empty()),
                 service_option,
                 air_codec,
+                caller_privacy: start.caller_privacy,
+                diversion: start.diversion,
             };
 
             if let Err(err) = sip_backend.start_outbound_call(call, sip_event_tx).await {
@@ -346,6 +367,14 @@ async fn handle_control_event(
                 log::warn!("VoiceGW send_dtmf({}) failed: {}", d.session_id, err);
             }
         }
+        Some(MscEvent::SetCallHold(h)) => {
+            if let Err(err) = sip_backend.set_hold(&h.session_id, h.hold).await {
+                log::warn!("VoiceGW set_hold({}) failed: {}", h.session_id, err);
+            }
+        }
+        Some(MscEvent::MessageWaitingAck(ack)) => {
+            sip_backend.message_waiting_acknowledged(&ack.mailbox, ack.new_messages);
+        }
         None => {
             log::warn!("received empty VoiceGW control event from MSC");
         }
@@ -379,6 +408,13 @@ fn describe_msc_event(event: &MscToGatewayEvent) -> String {
         Some(MscEvent::SendDtmf(d)) => format!(
             "SendDtmf session={} event={} duration={} end={} start={}",
             d.session_id, d.event_code, d.duration_samples, d.end, d.start_of_event
+        ),
+        Some(MscEvent::SetCallHold(h)) => {
+            format!("SetCallHold session={} hold={}", h.session_id, h.hold)
+        }
+        Some(MscEvent::MessageWaitingAck(ack)) => format!(
+            "MessageWaitingAck mailbox={} new={}",
+            ack.mailbox, ack.new_messages
         ),
         None => "Empty".to_string(),
     }
@@ -418,6 +454,14 @@ fn describe_gateway_event(event: &SipBackendEvent) -> String {
         SipBackendEvent::InboundCancel { session_id } => {
             format!("InboundCancel session={session_id}")
         }
+        SipBackendEvent::RemoteHold { session_id, held } => {
+            format!("RemoteHold session={session_id} held={held}")
+        }
+        SipBackendEvent::MessageWaiting {
+            mailbox,
+            new_messages,
+            old_messages,
+        } => format!("MessageWaiting mailbox={mailbox} new={new_messages} old={old_messages}"),
     }
 }
 
@@ -475,6 +519,8 @@ fn sip_backend_event_to_gateway_event(event: SipBackendEvent) -> GatewayToMscEve
             called_number,
             caller_number,
             caller_display,
+            caller_privacy,
+            diversion,
             offered_codecs,
             telephone_event_payload_type,
         } => GatewayEvent::InboundCall(crate::proto::GatewayInboundCall {
@@ -482,12 +528,26 @@ fn sip_backend_event_to_gateway_event(event: SipBackendEvent) -> GatewayToMscEve
             called_number,
             caller_number,
             caller_display,
+            caller_privacy,
+            diversion,
             offered_codecs,
             telephone_event_payload_type: telephone_event_payload_type.map(u32::from),
         }),
         SipBackendEvent::InboundCancel { session_id } => {
             GatewayEvent::InboundCancel(crate::proto::GatewayInboundCancel { session_id })
         }
+        SipBackendEvent::RemoteHold { session_id, held } => {
+            GatewayEvent::RemoteHold(crate::proto::GatewayRemoteHold { session_id, held })
+        }
+        SipBackendEvent::MessageWaiting {
+            mailbox,
+            new_messages,
+            old_messages,
+        } => GatewayEvent::MessageWaiting(crate::proto::GatewayMessageWaiting {
+            mailbox,
+            new_messages,
+            old_messages,
+        }),
     };
 
     GatewayToMscEvent {
@@ -700,6 +760,7 @@ mod tests {
                         caller_number: "15551230000".to_string(),
                         service_option: 68,
                         air_codec: 0,
+                        ..Default::default()
                     },
                 )),
             },
@@ -719,8 +780,11 @@ mod tests {
                 session_id: "session-1".to_string(),
                 called_number: "18005550199".to_string(),
                 caller_number: "15551230000".to_string(),
+                caller_name: None,
                 service_option: 68,
                 air_codec: crate::proto::AirCodec::Unspecified,
+                caller_privacy: false,
+                diversion: None,
             }]
         );
         assert!(outbound_rx.try_recv().is_err());
@@ -745,6 +809,7 @@ mod tests {
                         caller_number: "15551230000".to_string(),
                         service_option: 3,
                         air_codec: 0,
+                        ..Default::default()
                     },
                 )),
             },

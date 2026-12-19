@@ -34,6 +34,11 @@ impl AutoAssignmentMscClient {
             ..Self::new()
         }
     }
+
+    /// Queues `message` as if the MSC had sent it to the BSC.
+    pub async fn inject_from_msc(&self, message: EncodedA1Message) {
+        let _ = self.inbound_tx.send(message).await;
+    }
 }
 
 impl Default for AutoAssignmentMscClient {
@@ -163,6 +168,7 @@ impl Bsc {
 pub struct RecordingMscClient {
     inner: AutoAssignmentMscClient,
     adds_deliver: std::sync::Mutex<Vec<AddsDeliverRecord>>,
+    adds_page_acks: std::sync::Mutex<Vec<cdma_ios::AddsPageAckMessage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -176,11 +182,20 @@ impl RecordingMscClient {
         Self {
             inner: AutoAssignmentMscClient::new(),
             adds_deliver: std::sync::Mutex::new(Vec::new()),
+            adds_page_acks: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     pub fn adds_deliver(&self) -> Vec<AddsDeliverRecord> {
         self.adds_deliver.lock().unwrap().clone()
+    }
+
+    pub fn adds_page_acks(&self) -> Vec<cdma_ios::AddsPageAckMessage> {
+        self.adds_page_acks.lock().unwrap().clone()
+    }
+
+    pub async fn inject_from_msc(&self, message: EncodedA1Message) {
+        self.inner.inject_from_msc(message).await;
     }
 }
 
@@ -193,6 +208,12 @@ impl Default for RecordingMscClient {
 #[tonic::async_trait]
 impl MscClient for RecordingMscClient {
     async fn send_a1(&self, message: EncodedA1Message) -> Result<(), cdma_ios::A1TransportError> {
+        if message.message_type() == cdma_ios::MessageType::AddsPageAck
+            && let Ok(decoded) = message.decode()
+            && let Ok(ack) = cdma_ios::AddsPageAckMessage::decode(&decoded.payload)
+        {
+            self.adds_page_acks.lock().unwrap().push(ack);
+        }
         if message.message_type() == cdma_ios::MessageType::AddsDeliver {
             if let Ok(decoded) = message.decode() {
                 if let Ok(adds) = cdma_ios::AddsDeliverMessage::decode(&decoded.payload) {

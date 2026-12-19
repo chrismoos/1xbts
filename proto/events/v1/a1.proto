@@ -102,6 +102,8 @@ enum A1MobileIdentityForm {
   A1_MOBILE_IDENTITY_FORM_IMSI = 1;
   A1_MOBILE_IDENTITY_FORM_ESN = 2;
   A1_MOBILE_IDENTITY_FORM_MEID = 3;
+  // Type of Identity '010', the SMS broadcast address of ADDS Page.
+  A1_MOBILE_IDENTITY_FORM_BROADCAST_ADDRESS = 4;
 }
 
 // Mobile Identity (IEI 0x0D). One IE carries exactly one form, and a message
@@ -114,6 +116,8 @@ message A1MobileIdentityIe {
   uint32 esn = 3;
   // Set for the MEID form, lowercase hex.
   string meid = 4;
+  // Set for the Broadcast Address form: the five BC_ADDR octets, lowercase hex.
+  string broadcast_address = 5;
 }
 
 // Service Option (IEI 0x03). Enum values retain the wire service-option numbers.

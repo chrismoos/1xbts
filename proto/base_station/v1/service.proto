@@ -43,4 +43,7 @@ message ServedCell {
   string imsi_11_12_digits = 5;
   // Whether the cell currently carries traffic.
   bool in_service = 6;
+  // REG_PRD the cell broadcasts (C.S0005 3.7.2.3.2.1). Absent when the base
+  // station does not report it.
+  optional uint32 reg_prd = 7;
 }

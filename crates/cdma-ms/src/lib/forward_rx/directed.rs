@@ -3,7 +3,8 @@
 use cdma_common::bits::Bitstream;
 use cdma_common::lac::message_types::{MessageId, WireChannel};
 use cdma_common::lac::paging_messages::{
-    ChannelAssignmentMessage, ExtendedChannelAssignmentMessage,
+    ChannelAssignmentMessage, ExtendedChannelAssignmentMessage, ExtendedRedirectionRecord,
+    FeatureNotificationMessage, ServiceRedirectionMessage,
 };
 
 use crate::forward_traffic_rx::FORWARD_WALSH_CODES;
@@ -12,9 +13,9 @@ use crate::ms::ChannelAssignment;
 /// ADDR_TYPE values (C.S0004-E Table 3.1.2.2.1.3.1-1).
 const ADDR_TYPE_IMSI_S: u8 = 0b000;
 const ADDR_TYPE_ESN: u8 = 0b001;
-const ADDR_TYPE_IMSI_CLASS_0: u8 = 0b010;
-const ADDR_TYPE_IMSI_ESN: u8 = 0b011;
-const ADDR_TYPE_TMSI: u8 = 0b101;
+const ADDR_TYPE_IMSI: u8 = 0b010;
+const ADDR_TYPE_TMSI: u8 = 0b011;
+const ADDR_TYPE_BROADCAST: u8 = 0b101;
 
 /// Order codes on the forward channels (C.S0005-E Table 3.7.4-1).
 pub const ORDER_BS_ACK: u8 = 0b010000;
@@ -69,11 +70,39 @@ pub enum DirectedBody {
         record_types: Vec<u8>,
     },
     ChannelAssignment(ChannelAssignment),
+    FeatureNotification(FeatureNotificationMessage),
+    ServiceRedirection {
+        return_if_fail: bool,
+        ndss: bool,
+        record: ExtendedRedirectionRecord,
+    },
+    PagingChannelAssignment(cdma_common::lac::paging_messages::EcamPagingChannelAssignment),
     Unparsed,
+}
+
+/// A message body is padded to an octet boundary after its last field
+/// (C.S0004-E §3.1.2.3.1.3), which a strict decoder reads as trailing bits.
+/// This drops up to seven trailing bits until the body decodes.
+pub fn decode_padded<T, E>(
+    bits: &[u8],
+    decode: impl Fn(&mut Bitstream) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut last = None;
+    for padding in 0..8.min(bits.len() + 1) {
+        let mut bs = Bitstream::new_init(&bits[..bits.len() - padding]);
+        match decode(&mut bs) {
+            Ok(value) => return Ok(value),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("at least one attempt"))
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DirectedPdu {
+    /// BC_ADDR when ADDR_TYPE is '101' (C.S0004-E §3.1.2.2.1.3.1). Such a PDU
+    /// is never acknowledged.
+    pub broadcast_address: Option<Vec<u8>>,
     pub message_id: MessageId,
     pub msg_type: u8,
     pub ack_seq: u8,
@@ -140,7 +169,13 @@ fn read(bs: &mut Bitstream, bits: usize, what: &str) -> Result<u32, String> {
         .map_err(|e| format!("{what}: {e}"))
 }
 
-fn read_address(bs: &mut Bitstream, me: &MsAddressing) -> Result<bool, String> {
+enum AddressMatch {
+    Mine,
+    Broadcast(Vec<u8>),
+    Other,
+}
+
+fn read_address(bs: &mut Bitstream, me: &MsAddressing) -> Result<AddressMatch, String> {
     let addr_type = read(bs, 3, "ADDR_TYPE")? as u8;
     let addr_len = read(bs, 4, "ADDR_LEN")? as usize;
     let addr_bits = addr_len * 8;
@@ -152,6 +187,13 @@ fn read_address(bs: &mut Bitstream, me: &MsAddressing) -> Result<bool, String> {
         addr.write_u8(bit, 1);
     }
     let mut a = addr;
+    if addr_type == ADDR_TYPE_BROADCAST {
+        let octets = bits
+            .chunks(8)
+            .map(|byte| byte.iter().fold(0u8, |acc, bit| (acc << 1) | bit))
+            .collect();
+        return Ok(AddressMatch::Broadcast(octets));
+    }
     let matched = match addr_type {
         ADDR_TYPE_IMSI_S => {
             let s1 = read(&mut a, 24, "IMSI_S1")?;
@@ -159,11 +201,7 @@ fn read_address(bs: &mut Bitstream, me: &MsAddressing) -> Result<bool, String> {
             s1 == me.imsi_s1 && s2 == me.imsi_s2
         }
         ADDR_TYPE_ESN => read(&mut a, 32, "ESN")? == me.esn,
-        ADDR_TYPE_IMSI_CLASS_0 => read_imsi_class0(&mut a, me)?,
-        ADDR_TYPE_IMSI_ESN => {
-            let esn = read(&mut a, 32, "ESN")?;
-            esn == me.esn && read_imsi_class0(&mut a, me)?
-        }
+        ADDR_TYPE_IMSI => read_imsi_class0(&mut a, me)?,
         ADDR_TYPE_TMSI => false,
         _ => false,
     };
@@ -179,7 +217,11 @@ fn read_address(bs: &mut Bitstream, me: &MsAddressing) -> Result<bool, String> {
             value
         );
     }
-    Ok(matched)
+    Ok(if matched {
+        AddressMatch::Mine
+    } else {
+        AddressMatch::Other
+    })
 }
 
 /// IMSI_CLASS(1) then the class 0 record (C.S0004-E §3.1.2.2.1.3.3).
@@ -224,13 +266,34 @@ pub fn decode_directed(bits: &[u8], me: &MsAddressing) -> Result<Option<Directed
     let msg_seq = read(&mut bs, 3, "MSG_SEQ")? as u8;
     let ack_req = read(&mut bs, 1, "ACK_REQ")? != 0;
     let valid_ack = read(&mut bs, 1, "VALID_ACK")? != 0;
-    if !read_address(&mut bs, me)? {
+    let broadcast_address = match read_address(&mut bs, me)? {
+        AddressMatch::Mine => None,
+        AddressMatch::Broadcast(octets) => Some(octets),
+        AddressMatch::Other => return Ok(None),
+    };
+    // C.S0004-E §2.1.2.2.2.3: a broadcast address matches only a Data Burst.
+    if broadcast_address.is_some() && message_id != MessageId::DataBurst {
         return Ok(None);
     }
     let body = match message_id {
         MessageId::Order => decode_order_body(&mut bs)?,
         MessageId::DataBurst => decode_data_burst_body(&mut bs)?,
         MessageId::StatusRequest => decode_status_request_body(&mut bs)?,
+        MessageId::FeatureNotification => DirectedBody::FeatureNotification(
+            FeatureNotificationMessage::from_sdu(&mut bs).map_err(|error| error.to_string())?,
+        ),
+        MessageId::ServiceRedirection => {
+            let rest: Vec<u8> = bs.bits().to_vec();
+            let srdm = decode_padded(&rest, ServiceRedirectionMessage::from_sdu)
+                .map_err(|error| error.to_string())?;
+            DirectedBody::ServiceRedirection {
+                return_if_fail: srdm.return_if_fail,
+                ndss: srdm.redirect_type,
+                record: srdm
+                    .redirection_record()
+                    .map_err(|error| error.to_string())?,
+            }
+        }
         MessageId::ChannelAssignment => {
             let cam = ChannelAssignmentMessage::from_sdu(&mut bs)?;
             // ASSIGN_MODE 000 and 100 are CDMA traffic assignments on the
@@ -254,6 +317,19 @@ pub fn decode_directed(bits: &[u8], me: &MsAddressing) -> Result<Option<Directed
             let ecam =
                 ExtendedChannelAssignmentMessage::from_sdu(&mut bs).map_err(|e| e.to_string())?;
             log::info!("ms_rx: ECAM {}", ecam.describe());
+            if let Some(assignment) = ecam.paging_channel_assignment() {
+                let assignment = assignment.map_err(|e| e.to_string())?;
+                return Ok(Some(DirectedPdu {
+                    broadcast_address,
+                    message_id,
+                    msg_type,
+                    ack_seq,
+                    msg_seq,
+                    ack_req,
+                    valid_ack,
+                    body: DirectedBody::PagingChannelAssignment(assignment),
+                }));
+            }
             let pilot = ecam
                 .pilots
                 .first()
@@ -272,6 +348,7 @@ pub fn decode_directed(bits: &[u8], me: &MsAddressing) -> Result<Option<Directed
         _ => DirectedBody::Unparsed,
     };
     Ok(Some(DirectedPdu {
+        broadcast_address,
         message_id,
         msg_type,
         ack_seq,
@@ -431,7 +508,7 @@ mod tests {
     fn data_burst_by_imsi_class0_with_implied_prefix() {
         let mut bs = header(0x09, 0, 3, true, false);
         // IMSI class 0 type 00: RESERVED(3) IMSI_S2(10) IMSI_S1(24) = 40 bits.
-        bs.write_u8(ADDR_TYPE_IMSI_CLASS_0, 3);
+        bs.write_u8(ADDR_TYPE_IMSI, 3);
         bs.write_u8(5, 4);
         bs.write_u8(0, 1);
         bs.write_u8(0b00, 2);
@@ -459,10 +536,93 @@ mod tests {
         );
     }
 
+    fn broadcast_header(msg_type: u8, bc_addr: &[u8]) -> Bitstream {
+        let mut bs = header(msg_type, 0, 4, false, false);
+        bs.write_u8(ADDR_TYPE_BROADCAST, 3);
+        bs.write_u8(bc_addr.len() as u8, 4);
+        for octet in bc_addr {
+            bs.write_u8(*octet, 8);
+        }
+        bs
+    }
+
+    #[test]
+    fn broadcast_data_burst_reports_its_address() {
+        let bc_addr = [0xC5, 0x00, 0x10, 0x01, 0x01];
+        let mut bs = broadcast_header(0x09, &bc_addr);
+        bs.write_u8(1, 8);
+        bs.write_u8(3, 6);
+        bs.write_u8(1, 8);
+        bs.write_u8(1, 8);
+        bs.write_u8(0x7E, 8);
+        let pdu = decode_directed(bs.bits(), &me())
+            .expect("decodes")
+            .expect("broadcast is delivered");
+        assert_eq!(pdu.broadcast_address, Some(bc_addr.to_vec()));
+        assert!(!pdu.ack_req);
+        assert!(matches!(
+            pdu.body,
+            DirectedBody::DataBurst { burst_type: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn padded_service_redirection_message_decodes() {
+        let record = ExtendedRedirectionRecord::Cdma {
+            band_class: 1,
+            expected_sid: 0,
+            expected_nid: 65535,
+            cdma_chans: vec![75],
+            redirect_subclasses: None,
+        };
+        let wire = MessageId::ServiceRedirection
+            .wire_type(WireChannel::ForwardCommon)
+            .unwrap();
+        let mut bs = header(wire, 0, 4, true, false);
+        esn_address(&mut bs, 0x1234_5678);
+        let srdm = ServiceRedirectionMessage::with_record(true, false, false, &record).unwrap();
+        for bit in srdm.to_sdu().bits() {
+            bs.write_u8(*bit, 1);
+        }
+        while bs.len() % 8 != 0 {
+            bs.write_u8(0, 1);
+        }
+        let pdu = decode_directed(bs.bits(), &me())
+            .expect("decodes")
+            .expect("addressed to us");
+        assert_eq!(
+            pdu.body,
+            DirectedBody::ServiceRedirection {
+                return_if_fail: true,
+                ndss: false,
+                record,
+            }
+        );
+    }
+
+    #[test]
+    fn broadcast_address_on_an_order_is_not_a_match() {
+        let mut bs = broadcast_header(0x07, &[0xC5, 0x00, 0x10, 0x01, 0x01]);
+        bs.write_u8(ORDER_BS_ACK, 6);
+        bs.write_u8(0, 3);
+        assert_eq!(decode_directed(bs.bits(), &me()).expect("decodes"), None);
+    }
+
+    #[test]
+    fn tmsi_address_is_not_read_as_imsi_and_esn() {
+        let mut bs = header(0x07, 0, 0, false, false);
+        bs.write_u8(ADDR_TYPE_TMSI, 3);
+        bs.write_u8(4, 4);
+        bs.write_u32(0x1234_5678, 32);
+        bs.write_u8(ORDER_BS_ACK, 6);
+        bs.write_u8(0, 3);
+        assert_eq!(decode_directed(bs.bits(), &me()).expect("decodes"), None);
+    }
+
     #[test]
     fn imsi_class0_with_wrong_mcc_is_not_ours() {
         let mut bs = header(0x07, 0, 0, false, false);
-        bs.write_u8(ADDR_TYPE_IMSI_CLASS_0, 3);
+        bs.write_u8(ADDR_TYPE_IMSI, 3);
         bs.write_u8(6, 4);
         bs.write_u8(0, 1);
         bs.write_u8(0b10, 2);
@@ -532,6 +692,32 @@ mod tests {
         assert_eq!(assigned_walsh(&cam_pdu(63)), Some(63));
         assert_eq!(assigned_walsh(&cam_pdu(64)), None);
         assert_eq!(assigned_walsh(&cam_pdu(200)), None);
+    }
+
+    #[test]
+    fn ecam_paging_channel_assignment_decodes() {
+        use cdma_common::lac::paging_messages::EcamPagingChannelAssignment;
+        let assignment = EcamPagingChannelAssignment {
+            respond: true,
+            band_class_and_freq: Some((1, 75)),
+            pilot_pns: vec![12, 40],
+        };
+        let sdu = ExtendedChannelAssignmentMessage::new_paging_channel_assignment(&assignment)
+            .unwrap()
+            .try_to_sdu()
+            .unwrap();
+        let msg_type = MessageId::ExtChannelAssignment
+            .wire_type(WireChannel::ForwardCommon)
+            .unwrap();
+        let mut bs = header(msg_type, 0, 1, false, false);
+        esn_address(&mut bs, 0x1234_5678);
+        bs.write_u8(0, 1);
+        bs.write_u8(sdu.len().div_ceil(8) as u8, 8);
+        bs.extend(&sdu);
+        let pdu = decode_directed(bs.bits(), &me())
+            .expect("decodes")
+            .expect("addressed to us");
+        assert_eq!(pdu.body, DirectedBody::PagingChannelAssignment(assignment));
     }
 
     #[test]

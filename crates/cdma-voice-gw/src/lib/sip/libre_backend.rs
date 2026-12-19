@@ -32,6 +32,8 @@ pub struct LibreSipBackend {
     sip_auth: Option<libre::SipCredentials>,
     gateway_voice_tx: broadcast::Sender<GatewayVoiceFrame>,
     _registration: Option<libre::SipRegistration>,
+    _message_summary_listener: Option<libre::MessageSummaryListener>,
+    mailbox_counts: super::message_summary::MailboxCounts,
     session_socket: Arc<libre::SipSessionSocket>,
     _sip_stack: Arc<libre::SipStack>,
     inbound_events: Arc<Mutex<Option<SipBackendEventSender>>>,
@@ -46,6 +48,7 @@ struct InboundSessionState {
     _rtp_task: RtpTask,
     _media_summary: InboundMediaSummary,
     sdp_answer: String,
+    local_sdp: Arc<Mutex<super::hold::LocalSdp>>,
     chosen_codec: G711Codec,
     /// CAS-claim ("finalized") — true once any final disposition has been
     /// sent (200, reject, 408 watchdog, or MSC-initiated release). Prevents
@@ -240,6 +243,27 @@ impl LibreSipBackend {
         let inbound_sessions = Arc::new(Mutex::new(HashMap::new()));
         let inbound_events: Arc<Mutex<Option<SipBackendEventSender>>> = Arc::new(Mutex::new(None));
         let sip_stack = Arc::new(sip_stack);
+        let mailbox_counts = super::message_summary::MailboxCounts::default();
+        let message_summary_listener = if config.sip.message_waiting.enabled {
+            log::info!(
+                "accepting message-summary NOTIFY from {}",
+                if config.sip.message_waiting.allowed_sources.is_empty() {
+                    "any source".to_string()
+                } else {
+                    format!("{:?}", config.sip.message_waiting.allowed_sources)
+                }
+            );
+            Some(libre::MessageSummaryListener::listen(
+                &sip_stack,
+                Arc::new(super::message_summary::MessageSummaryDispatcher {
+                    events: inbound_events.clone(),
+                    counts: mailbox_counts.clone(),
+                    allowed_sources: config.sip.message_waiting.allowed_sources.clone(),
+                }),
+            )?)
+        } else {
+            None
+        };
 
         let deferred_drops = Arc::new(Mutex::new(Vec::new()));
         let worker_deps = InboundWorkerDeps {
@@ -282,6 +306,8 @@ impl LibreSipBackend {
             inbound_sessions,
             gateway_voice_tx,
             _registration: registration,
+            _message_summary_listener: message_summary_listener,
+            mailbox_counts,
             session_socket,
             _sip_stack: sip_stack,
             _event_loop: event_loop,
@@ -536,7 +562,10 @@ impl SipBackend for LibreSipBackend {
             );
         }
         let control = Arc::new(SessionControl::new());
+        let local_sdp = Arc::new(Mutex::new(super::hold::LocalSdp::new(sdp_offer.clone())));
         let handler = Arc::new(LibreSessionEventHandler {
+            session_id: call.session_id.clone(),
+            local_sdp: local_sdp.clone(),
             events: events.clone(),
             media: media.clone(),
             control: control.clone(),
@@ -551,12 +580,26 @@ impl SipBackend for LibreSipBackend {
             libre::OutboundSipSessionConfig {
                 session_id: call.session_id.clone(),
                 to_uri: request_uri.clone(),
-                from_name: Some(caller_id.clone()),
-                from_uri,
+                from_name: Some(super::identity::from_display_name(
+                    call.caller_privacy,
+                    call.caller_name.as_deref(),
+                    &caller_id,
+                )),
+                from_uri: if call.caller_privacy {
+                    super::identity::ANONYMOUS_URI.to_string()
+                } else {
+                    from_uri
+                },
                 contact_user: caller_id.clone(),
                 call_id: Some(call.session_id.clone()),
                 sdp_offer,
                 auth: self.sip_auth.clone(),
+                extra_headers: Some(super::identity::outbound_headers(
+                    &caller_id,
+                    &self.config.sip.from_domain,
+                    call.caller_privacy,
+                    call.diversion.as_ref(),
+                )),
             },
             handler,
         )?);
@@ -592,6 +635,7 @@ impl SipBackend for LibreSipBackend {
                 rtp_task,
                 control,
                 timeout_tasks,
+                local_sdp,
                 _rtp_port: rtp_port,
             },
         );
@@ -710,9 +754,46 @@ impl SipBackend for LibreSipBackend {
         self.gateway_voice_tx.subscribe()
     }
 
+    async fn set_hold(&self, session_id: &str, hold: bool) -> Result<()> {
+        let outbound = self.sessions.lock().get(session_id).map(|session| {
+            (
+                session.local_sdp.lock().set_local_hold(hold),
+                session.session.clone(),
+            )
+        });
+        if let Some((offer, session)) = outbound {
+            if let Some(offer) = offer {
+                log::info!("SIP session {session_id} local hold={hold}");
+                session.modify(&offer)?;
+            }
+            return Ok(());
+        }
+        let sessions = self.inbound_sessions.lock();
+        let Some(state) = sessions.get(session_id) else {
+            log::debug!("ignoring hold for unknown SIP session {session_id}");
+            return Ok(());
+        };
+        if let Some(offer) = state.local_sdp.lock().set_local_hold(hold) {
+            log::info!("inbound SIP session {session_id} local hold={hold}");
+            state.session.modify(&offer)?;
+        }
+        Ok(())
+    }
+
     async fn register_inbound_handler(&self, events: SipBackendEventSender) -> Result<()> {
+        for event in super::message_summary::mailbox_events(&self.mailbox_counts) {
+            let _ = events.send(event);
+        }
         *self.inbound_events.lock() = Some(events);
         Ok(())
+    }
+
+    fn message_waiting_acknowledged(&self, mailbox: &str, new_messages: u32) {
+        super::message_summary::acknowledge(&self.mailbox_counts, mailbox, new_messages);
+    }
+
+    fn unacknowledged_message_waiting(&self) -> Vec<SipBackendEvent> {
+        super::message_summary::unacknowledged_events(&self.mailbox_counts)
     }
 
     async fn inbound_progress(&self, session_id: &str) -> Result<()> {
@@ -850,6 +931,7 @@ struct ActiveSession {
     rtp_task: JoinHandle<()>,
     control: Arc<SessionControl>,
     timeout_tasks: Vec<JoinHandle<()>>,
+    local_sdp: Arc<Mutex<super::hold::LocalSdp>>,
     _rtp_port: RtpPortLease,
 }
 
@@ -1095,6 +1177,8 @@ impl libre::SipRegistrationHandler for SipRegistrationLogger {
 }
 
 struct LibreSessionEventHandler {
+    session_id: String,
+    local_sdp: Arc<Mutex<super::hold::LocalSdp>>,
     events: SipBackendEventSender,
     media: Arc<RtpMediaSession>,
     control: Arc<SessionControl>,
@@ -1105,6 +1189,22 @@ struct LibreSessionEventHandler {
 }
 
 impl libre::OutboundSipSessionHandler for LibreSessionEventHandler {
+    fn on_remote_offer(&self, sdp: &[u8]) -> Option<String> {
+        let (change, answer) = self.local_sdp.lock().answer_remote_offer(sdp);
+        if let Some(held) = change {
+            log::info!("SIP session {} remote hold={held}", self.session_id);
+            send_backend_event(
+                &self.events,
+                SipBackendEvent::RemoteHold {
+                    session_id: self.session_id.clone(),
+                    held,
+                },
+                "remote_hold",
+            );
+        }
+        Some(answer)
+    }
+
     fn on_event(&self, event: libre::OutboundSipSessionEvent) {
         match event {
             libre::OutboundSipSessionEvent::Progress {
@@ -1637,6 +1737,109 @@ mod tests {
         assert!(response.contains("CSeq: 1 OPTIONS\r\n"));
     }
 
+    async fn send_message_summary(
+        peer: &tokio::net::UdpSocket,
+        listen: std::net::SocketAddr,
+        call_id: &str,
+        body: &str,
+    ) -> String {
+        let peer_addr = peer.local_addr().unwrap();
+        let request = format!(
+            "NOTIFY sip:gw@{listen} SIP/2.0\r\nVia: SIP/2.0/UDP {peer_addr};branch=z9hG4bK{call_id};rport\r\nFrom: <sip:asterisk@localhost>;tag=vm\r\nTo: <sip:gw@{listen}>\r\nCall-ID: {call_id}\r\nCSeq: 1 NOTIFY\r\nMax-Forwards: 70\r\nEvent: message-summary\r\nSubscription-State: active\r\nContent-Type: application/simple-message-summary\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        peer.send_to(request.as_bytes(), listen).await.unwrap();
+        let mut response = [0u8; 4096];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+        std::str::from_utf8(&response[..length])
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn message_summary_notify_reports_the_mailbox_count() {
+        use crate::config::VoiceGatewayConfig;
+        use crate::sip::{LibreSipBackend, SipBackend, SipBackendEvent};
+
+        if !libre::native_available() {
+            return;
+        }
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut config = VoiceGatewayConfig::default();
+        config.sip.listen_addr = listen.to_string();
+        config.sip.message_waiting.enabled = true;
+        config.sip.message_waiting.allowed_sources = vec!["127.0.0.1".parse().unwrap()];
+        let _native = crate::sip::NATIVE_SIP_TEST_LOCK.lock().await;
+        let backend = LibreSipBackend::new(config).unwrap();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        backend.register_inbound_handler(events_tx).await.unwrap();
+
+        let response = send_message_summary(
+            &peer,
+            listen,
+            "mwi-1",
+            "Messages-Waiting: yes\r\nMessage-Account: sip:1004@vm.example\r\nVoice-Message: 2/5 (0/0)\r\n",
+        )
+        .await;
+        assert!(response.starts_with("SIP/2.0 200 OK\r\n"), "{response}");
+        let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            SipBackendEvent::MessageWaiting {
+                mailbox: "1004".into(),
+                new_messages: 2,
+                old_messages: 5,
+            }
+        );
+
+        let (replay_tx, mut replay_rx) = tokio::sync::mpsc::unbounded_channel();
+        backend.register_inbound_handler(replay_tx).await.unwrap();
+        assert_eq!(
+            replay_rx.try_recv().unwrap(),
+            SipBackendEvent::MessageWaiting {
+                mailbox: "1004".into(),
+                new_messages: 2,
+                old_messages: 5,
+            }
+        );
+
+        let response = send_message_summary(&peer, listen, "mwi-2", "Voice-Message: 1/0\r\n").await;
+        assert!(response.starts_with("SIP/2.0 400 "), "{response}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn message_summary_notify_is_rejected_when_disabled() {
+        use crate::config::VoiceGatewayConfig;
+        use crate::sip::LibreSipBackend;
+
+        if !libre::native_available() {
+            return;
+        }
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listen = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut config = VoiceGatewayConfig::default();
+        config.sip.listen_addr = listen.to_string();
+        let _native = crate::sip::NATIVE_SIP_TEST_LOCK.lock().await;
+        let _backend = LibreSipBackend::new(config).unwrap();
+        let response =
+            send_message_summary(&peer, listen, "mwi-off", "Messages-Waiting: yes\r\n").await;
+        assert!(!response.starts_with("SIP/2.0 200 "), "{response}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn inbound_stun_advertises_mapped_endpoint_and_deduplicates_pending_invites() {
         use crate::config::VoiceGatewayConfig;
@@ -2024,7 +2227,14 @@ async fn run_inbound_worker(
 async fn handle_inbound_invite(deps: &InboundWorkerDeps, msg: libre::InboundSipMessage) {
     let session_id = Uuid::new_v4().to_string();
     let raw_ruri = msg.request_uri_user().unwrap_or_default();
-    let from_user = msg.from_user().unwrap_or_default();
+    let asserted = msg
+        .header("P-Asserted-Identity")
+        .and_then(|value| super::identity::asserted_user(&value));
+    let caller_privacy = super::identity::privacy_requested(msg.header("Privacy").as_deref());
+    let diversion = msg
+        .header("Diversion")
+        .and_then(|value| super::identity::parse_diversion(&value));
+    let from_user = asserted.or_else(|| msg.from_user()).unwrap_or_default();
     let from_display = msg.from_display().unwrap_or_default();
 
     let Some(called_number) = normalize_did(&raw_ruri) else {
@@ -2099,7 +2309,9 @@ async fn handle_inbound_invite(deps: &InboundWorkerDeps, msg: libre::InboundSipM
     // libre requires a provisional response above 100 to track CANCEL.
     let answered = Arc::new(AtomicBool::new(false));
     let answered_with_2xx = Arc::new(AtomicBool::new(false));
+    let local_sdp = Arc::new(Mutex::new(super::hold::LocalSdp::new(sdp_answer.clone())));
     let session_handler = Arc::new(InboundSessionHandler {
+        local_sdp: local_sdp.clone(),
         deferred_drops: deps.deferred_drops.clone(),
         notify_established: deps.codec_factory.is_some(),
         telephone_event_payload_type: media.external_telephone_event_payload_type(),
@@ -2143,6 +2355,7 @@ async fn handle_inbound_invite(deps: &InboundWorkerDeps, msg: libre::InboundSipM
             _rtp_task: RtpTask(tokio::spawn(media.clone().receive_loop())),
             _media_summary: InboundMediaSummary(media.clone()),
             sdp_answer,
+            local_sdp,
             chosen_codec,
             answered,
             answered_with_2xx,
@@ -2214,6 +2427,8 @@ async fn handle_inbound_invite(deps: &InboundWorkerDeps, msg: libre::InboundSipM
             called_number,
             caller_number: from_user,
             caller_display: from_display,
+            caller_privacy,
+            diversion,
             offered_codecs: offered_names,
             telephone_event_payload_type: media.external_telephone_event_payload_type(),
         },
@@ -2394,6 +2609,7 @@ fn sip_reason_phrase(code: u16) -> &'static str {
 }
 
 struct InboundSessionHandler {
+    local_sdp: Arc<Mutex<super::hold::LocalSdp>>,
     deferred_drops: Arc<Mutex<Vec<JoinHandle<()>>>>,
     notify_established: bool,
     telephone_event_payload_type: Option<u8>,
@@ -2409,6 +2625,24 @@ struct InboundSessionHandler {
 }
 
 impl libre::InboundSipSessionEventHandler for InboundSessionHandler {
+    fn on_remote_offer(&self, sdp: &[u8]) -> Option<String> {
+        let (change, answer) = self.local_sdp.lock().answer_remote_offer(sdp);
+        if let Some(held) = change {
+            log::info!("inbound SIP session {} remote hold={held}", self.session_id);
+            if let Some(events) = self.events.lock().clone() {
+                send_backend_event(
+                    &events,
+                    SipBackendEvent::RemoteHold {
+                        session_id: self.session_id.clone(),
+                        held,
+                    },
+                    "remote_hold",
+                );
+            }
+        }
+        Some(answer)
+    }
+
     fn on_established(&self, sip_status: u16) {
         if self.notify_established
             && let Some(events) = self.events.lock().clone()

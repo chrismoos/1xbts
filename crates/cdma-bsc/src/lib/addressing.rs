@@ -274,6 +274,10 @@ pub(crate) fn format_ms_address(addr: &MsAddress) -> String {
                 imsi_m_s1, imsi_m_s2, mcc, imsi_11_12
             )
         }
+        MsAddress::Broadcast { bc_addr } => {
+            let hex: String = bc_addr.iter().map(|b| format!("{b:02X}")).collect();
+            format!("BROADCAST:{hex}")
+        }
     }
 }
 

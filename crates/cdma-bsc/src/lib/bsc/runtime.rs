@@ -211,14 +211,14 @@ impl Bsc {
             })
             .collect();
         for (cell, walsh_code, session_id) in due {
-            let calling_party = session_id
+            let records = session_id
                 .and_then(|id| self.voice.session(id))
-                .and_then(|session| session.calling_party_record.clone());
+                .and_then(|session| session.alert_records.clone());
             match self.send_standard_alert(
                 cell,
                 walsh_code,
                 super::DEFAULT_TRAFFIC_ACK_SEQ,
-                calling_party,
+                records,
             ) {
                 Ok(()) => {
                     debug!(

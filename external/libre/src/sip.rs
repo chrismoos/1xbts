@@ -3,7 +3,8 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result, native_status};
 use crate::runtime::ThreadGuard;
@@ -324,6 +325,8 @@ pub struct OutboundSipSessionConfig {
     pub call_id: Option<String>,
     pub sdp_offer: String,
     pub auth: Option<SipCredentials>,
+    /// Header lines added to the INVITE, each ending in CRLF.
+    pub extra_headers: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -516,11 +519,19 @@ pub trait OutboundSipSessionHandler: Send + Sync + 'static {
     fn on_event(&self, event: OutboundSipSessionEvent);
 
     fn on_auth_challenge(&self, _realm: Option<&str>) {}
+
+    /// A re-INVITE offer from the peer. Returns the SDP answer, or `None` to
+    /// answer with the current local SDP.
+    fn on_remote_offer(&self, _sdp: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 struct OutboundSipSessionState {
     session_id: String,
-    sdp_offer: CString,
+    /// The current local SDP, sent in the INVITE and in answers to re-INVITEs.
+    sdp: Mutex<CString>,
+    answered: AtomicBool,
     auth: Option<SipCredentials>,
     handler: Arc<dyn OutboundSipSessionHandler>,
 }
@@ -532,6 +543,7 @@ struct OutboundSipSessionStrings {
     from_uri: CString,
     contact_user: CString,
     call_id: Option<CString>,
+    extra_headers: Option<CString>,
 }
 
 impl OutboundSipSessionStrings {
@@ -548,6 +560,12 @@ impl OutboundSipSessionStrings {
             call_id: config
                 .call_id
                 .as_ref()
+                .map(|value| CString::new(value.as_str()))
+                .transpose()?,
+            extra_headers: config
+                .extra_headers
+                .as_ref()
+                .filter(|value| !value.is_empty())
                 .map(|value| CString::new(value.as_str()))
                 .transpose()?,
         })
@@ -580,7 +598,8 @@ impl OutboundSipSession {
         let strings = OutboundSipSessionStrings::new(&config)?;
         let mut state = Box::new(OutboundSipSessionState {
             session_id: config.session_id,
-            sdp_offer: CString::new(config.sdp_offer)?,
+            sdp: Mutex::new(CString::new(config.sdp_offer)?),
+            answered: AtomicBool::new(false),
             auth: config.auth,
             handler,
         });
@@ -603,6 +622,10 @@ impl OutboundSipSession {
                 .map_or(std::ptr::null(), |value| value.as_ptr()),
             auth_enabled: u8::from(state.auth.is_some()),
             ctx: ctx.as_mut() as *mut libre_sys::cdma_libre_sipsess_ctx,
+            extra_headers: strings
+                .extra_headers
+                .as_ref()
+                .map_or(std::ptr::null(), |value| value.as_ptr()),
         };
 
         let _guard = ThreadGuard::enter();
@@ -625,6 +648,15 @@ impl OutboundSipSession {
             _state: state,
             _strings: strings,
         })
+    }
+
+    /// Sends a re-INVITE with `sdp` as the new offer. Later re-INVITEs from
+    /// the peer are answered with it too.
+    pub fn modify(&self, sdp: &str) -> Result<()> {
+        let sdp = CString::new(sdp)?;
+        *self._state.sdp.lock().unwrap_or_else(|e| e.into_inner()) = sdp.clone();
+        let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
+        modify_session(ptr, &sdp)
     }
 
     pub fn abort(&self) {
@@ -657,20 +689,79 @@ unsafe extern "C" fn outbound_desc_handler(
 
     // SAFETY: arg is the OutboundSipSessionState retained by OutboundSipSession.
     let state = unsafe { &*(arg as *const OutboundSipSessionState) };
+    let sdp = state.sdp.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // SAFETY: descp is a valid out pointer from libre.
+    unsafe { set_desc(descp, &sdp) }
+}
 
-    // SAFETY: sdp_offer is a valid C string. The mbuf ownership transfers to
-    // libre, which dereferences it after the INVITE body is built.
-    let mbuf = unsafe { libre_sys::cdma_libre_mbuf_from_str(state.sdp_offer.as_ptr()) };
+/// Builds an mbuf from `sdp` for libre. The mbuf ownership transfers to libre.
+///
+/// # Safety
+/// `descp` must be a valid out pointer.
+unsafe fn set_desc(descp: *mut *mut libre_sys::mbuf, sdp: &CStr) -> c_int {
+    // SAFETY: sdp is a valid C string.
+    let mbuf = unsafe { libre_sys::cdma_libre_mbuf_from_str(sdp.as_ptr()) };
     if mbuf.is_null() {
         return ENOMEM;
     }
-
-    // SAFETY: descp is a valid out pointer from libre.
+    // SAFETY: descp is valid per the caller.
     unsafe {
         *descp = mbuf;
     }
-
     0
+}
+
+fn modify_session(ptr: *mut libre_sys::sipsess, sdp: &CStr) -> Result<()> {
+    if !libre_sys::LIBRE_AVAILABLE {
+        return Err(Error::NativeUnavailable);
+    }
+    if ptr.is_null() {
+        return Err(Error::Native {
+            operation: "cdma_libre_sipsess_modify",
+            status: EINVAL,
+        });
+    }
+    let _guard = ThreadGuard::enter();
+    // SAFETY: sdp is a valid C string. The shim releases the mbuf.
+    let mbuf = unsafe { libre_sys::cdma_libre_mbuf_from_str(sdp.as_ptr()) };
+    if mbuf.is_null() {
+        return Err(Error::Native {
+            operation: "cdma_libre_mbuf_from_str",
+            status: ENOMEM,
+        });
+    }
+    // SAFETY: ptr is a live sipsess held by the caller's wrapper.
+    let status = unsafe { libre_sys::cdma_libre_sipsess_modify(ptr, mbuf) };
+    native_status("cdma_libre_sipsess_modify", status)
+}
+
+fn body_slice<'a>(body: *const u8, body_len: usize) -> &'a [u8] {
+    if body.is_null() || body_len == 0 {
+        &[]
+    } else {
+        // SAFETY: body/body_len describe libre's message buffer for the callback.
+        unsafe { std::slice::from_raw_parts(body, body_len) }
+    }
+}
+
+unsafe extern "C" fn outbound_offer_handler(
+    arg: *mut c_void,
+    body: *const u8,
+    body_len: usize,
+    descp: *mut *mut libre_sys::mbuf,
+) -> c_int {
+    if arg.is_null() || descp.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: arg is the OutboundSipSessionState retained by OutboundSipSession.
+    let state = unsafe { &*(arg as *const OutboundSipSessionState) };
+    let answer = state
+        .handler
+        .on_remote_offer(body_slice(body, body_len))
+        .and_then(|sdp| CString::new(sdp).ok())
+        .unwrap_or_else(|| state.sdp.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    // SAFETY: descp is a valid out pointer from libre.
+    unsafe { set_desc(descp, &answer) }
 }
 
 unsafe extern "C" fn outbound_auth_handler(
@@ -803,12 +894,11 @@ unsafe extern "C" fn outbound_answer_handler(
 
     // SAFETY: arg is the OutboundSipSessionState retained by OutboundSipSession.
     let state = unsafe { &*(arg as *const OutboundSipSessionState) };
-    let sdp = if body.is_null() || body_len == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: body/body_len are valid for the duration of this callback.
-        unsafe { std::slice::from_raw_parts(body, body_len) }.to_vec()
-    };
+    // The answer to a later re-INVITE of ours is not a second call answer.
+    if state.answered.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let sdp = body_slice(body, body_len).to_vec();
 
     state.handler.on_event(OutboundSipSessionEvent::Answer {
         session_id: state.session_id.clone(),
@@ -880,6 +970,7 @@ static OUTBOUND_SESSION_HANDLERS: libre_sys::cdma_libre_sipsess_handlers =
         progress: Some(outbound_progress_handler),
         established: Some(outbound_established_handler),
         close: Some(outbound_close_handler),
+        offer: Some(outbound_offer_handler),
     };
 
 static SIP_REGISTRATION_HANDLERS: libre_sys::cdma_libre_sipreg_handlers =
@@ -947,6 +1038,34 @@ impl InboundSipMessage {
 
     pub fn from_display(&self) -> Option<String> {
         self.copy_field(libre_sys::cdma_libre_sip_msg_from_display)
+    }
+
+    pub fn to_user(&self) -> Option<String> {
+        self.copy_field(libre_sys::cdma_libre_sip_msg_to_user)
+    }
+
+    pub fn source_ip(&self) -> Option<String> {
+        self.copy_field(libre_sys::cdma_libre_sip_msg_source_ip)
+    }
+
+    /// The value of the first header called `name`.
+    pub fn header(&self, name: &str) -> Option<String> {
+        let name = std::ffi::CString::new(name).ok()?;
+        let _guard = ThreadGuard::enter();
+        let mut buf = [0u8; INBOUND_MSG_FIELD_BUF];
+        // SAFETY: ptr is valid, name is NUL-terminated and buf is writable.
+        let n = unsafe {
+            libre_sys::cdma_libre_sip_msg_header(
+                self.ptr.as_ptr(),
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            )
+        };
+        if n <= 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
     }
 
     pub fn transaction_key(&self) -> Option<String> {
@@ -1068,6 +1187,88 @@ impl SipSessionSocket {
     }
 }
 
+/// RFC 3842 message-summary NOTIFY. Returns the final response status.
+pub trait MessageSummaryHandler: Send + Sync + 'static {
+    fn on_message_summary(&self, msg: &InboundSipMessage) -> u16;
+}
+
+struct MessageSummaryState {
+    handler: Arc<dyn MessageSummaryHandler>,
+}
+
+const SIP_STATUS_SERVER_ERROR: u16 = 500;
+
+unsafe extern "C" fn message_summary_handler(
+    arg: *mut c_void,
+    msg: *const libre_sys::sip_msg,
+) -> u16 {
+    if arg.is_null() {
+        return SIP_STATUS_SERVER_ERROR;
+    }
+    // SAFETY: arg is the MessageSummaryState retained by MessageSummaryListener.
+    let state = unsafe { &*(arg as *const MessageSummaryState) };
+    // SAFETY: msg is valid for the duration of the callback.
+    let Some(owned) = (unsafe { InboundSipMessage::from_borrowed(msg) }) else {
+        return SIP_STATUS_SERVER_ERROR;
+    };
+    state.handler.on_message_summary(&owned)
+}
+
+/// Must be dropped before the SIP stack.
+pub struct MessageSummaryListener {
+    ptr: NonNull<libre_sys::sip_lsnr>,
+    _ctx: Box<libre_sys::cdma_libre_message_summary_ctx>,
+    _state: Box<MessageSummaryState>,
+}
+
+// SAFETY: the listener is created and dropped under ThreadGuard, and its
+// context is only read by the libre thread.
+unsafe impl Send for MessageSummaryListener {}
+unsafe impl Sync for MessageSummaryListener {}
+
+impl MessageSummaryListener {
+    pub fn listen(stack: &SipStack, handler: Arc<dyn MessageSummaryHandler>) -> Result<Self> {
+        if !libre_sys::LIBRE_AVAILABLE {
+            return Err(Error::NativeUnavailable);
+        }
+        let mut state = Box::new(MessageSummaryState { handler });
+        let mut ctx = Box::new(libre_sys::cdma_libre_message_summary_ctx {
+            notify: Some(message_summary_handler),
+            arg: state.as_mut() as *mut MessageSummaryState as *mut c_void,
+            sip: std::ptr::null_mut(),
+        });
+        let _guard = ThreadGuard::enter();
+        let mut listener = std::ptr::null_mut();
+        // SAFETY: listener is an out pointer, stack is valid and ctx is
+        // retained by the returned listener.
+        let status = unsafe {
+            libre_sys::cdma_libre_sip_message_summary_listen(
+                &mut listener,
+                stack.as_ptr(),
+                ctx.as_mut() as *mut libre_sys::cdma_libre_message_summary_ctx,
+            )
+        };
+        native_status("cdma_libre_sip_message_summary_listen", status)?;
+        let ptr = NonNull::new(listener).ok_or(Error::Native {
+            operation: "cdma_libre_sip_message_summary_listen",
+            status: -1,
+        })?;
+        Ok(Self {
+            ptr,
+            _ctx: ctx,
+            _state: state,
+        })
+    }
+}
+
+impl Drop for MessageSummaryListener {
+    fn drop(&mut self) {
+        let _guard = ThreadGuard::enter();
+        // SAFETY: the listener is owned by this wrapper.
+        unsafe { libre_sys::cdma_libre_sip_message_summary_deref(self.ptr.as_ptr()) };
+    }
+}
+
 /// Sends a stateless SIP response to an inbound message without creating a
 /// session. Use for early rejections (404/488/503) and the unconditional 100
 /// Trying.
@@ -1094,11 +1295,42 @@ pub fn sip_treply(
 pub trait InboundSipSessionEventHandler: Send + Sync + 'static {
     fn on_established(&self, _sip_status: u16) {}
     fn on_closed(&self, _error: i32, _sip_status: u16) {}
+
+    /// A re-INVITE offer from the peer. Returns the SDP answer, or `None` to
+    /// answer with the current local SDP.
+    fn on_remote_offer(&self, _sdp: &[u8]) -> Option<String> {
+        None
+    }
 }
 
 struct InboundSipSessionState {
     handler: Arc<dyn InboundSipSessionEventHandler>,
     ctx: libre_sys::cdma_libre_sipsess_ctx,
+    /// The current local SDP, used to answer re-INVITEs.
+    sdp: Mutex<Option<CString>>,
+}
+
+unsafe extern "C" fn inbound_session_offer(
+    arg: *mut c_void,
+    body: *const u8,
+    body_len: usize,
+    descp: *mut *mut libre_sys::mbuf,
+) -> c_int {
+    if arg.is_null() || descp.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: InboundSipSession retains this boxed state through native session destruction.
+    let state = unsafe { &*(arg as *const InboundSipSessionState) };
+    let answer = state
+        .handler
+        .on_remote_offer(body_slice(body, body_len))
+        .and_then(|sdp| CString::new(sdp).ok())
+        .or_else(|| state.sdp.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    match answer {
+        // SAFETY: descp is a valid out pointer from libre.
+        Some(answer) => unsafe { set_desc(descp, &answer) },
+        None => EINVAL,
+    }
 }
 
 unsafe extern "C" fn inbound_session_established(arg: *mut c_void, scode: u16) {
@@ -1127,6 +1359,7 @@ static INBOUND_SESSION_HANDLERS: libre_sys::cdma_libre_sipsess_handlers =
         progress: None,
         established: Some(inbound_session_established),
         close: Some(inbound_session_close),
+        offer: Some(inbound_session_offer),
     };
 
 pub struct InboundSipSession {
@@ -1164,6 +1397,7 @@ impl InboundSipSession {
                 handlers: &INBOUND_SESSION_HANDLERS,
                 arg: std::ptr::null_mut(),
             },
+            sdp: Mutex::new(sdp_answer.and_then(|sdp| CString::new(sdp).ok())),
         });
         let state_ptr: *mut InboundSipSessionState = state.as_mut();
         state.ctx.arg = state_ptr as *mut c_void;
@@ -1217,6 +1451,7 @@ impl InboundSipSession {
         }
         let reason = CString::new(reason)?;
         let answer_cstr = CString::new(sdp_answer)?;
+        *self._state.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(answer_cstr.clone());
         let _guard = ThreadGuard::enter();
         // SAFETY: answer_cstr is NUL-terminated; mbuf ownership transfers to libre.
         let mbuf = unsafe { libre_sys::cdma_libre_mbuf_from_str(answer_cstr.as_ptr()) };
@@ -1236,6 +1471,14 @@ impl InboundSipSession {
             )
         };
         native_status("cdma_libre_sipsess_answer", status)
+    }
+
+    /// Sends a re-INVITE with `sdp` as the new offer. Later re-INVITEs from
+    /// the peer are answered with it too.
+    pub fn modify(&self, sdp: &str) -> Result<()> {
+        let sdp = CString::new(sdp)?;
+        *self._state.sdp.lock().unwrap_or_else(|e| e.into_inner()) = Some(sdp.clone());
+        modify_session(self.ptr.as_ptr(), &sdp)
     }
 
     /// Send a 1xx provisional from this session (typically 180 Ringing).

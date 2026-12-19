@@ -28,7 +28,7 @@ use super::{
     RadioBuildOptions, apply_derived_channel_overhead, build_bts_launch_parts,
     build_radio_from_config, hrpd_an, load_radio_from_path, resolve_reverse_rx_plan,
     spawn_bts_management_service, spawn_configured_local_abis_endpoint,
-    validate_page_chan_alignment,
+    validate_page_chan_alignment, validate_paging_rate,
 };
 
 /// Directory IQ captures are written to when `management.json` names none.
@@ -227,6 +227,10 @@ pub async fn start_bts_node(
     validate_page_chan_alignment(
         bts_config.overhead.page_chan,
         bts_config.runtime.downlink.paging.paging_channel_number,
+    )?;
+    validate_paging_rate(
+        bts_config.overhead.prat,
+        bts_config.runtime.downlink.paging.data_rate_bps,
     )?;
 
     let reverse_rx_plan = resolve_reverse_rx_plan(&bts_config)?;

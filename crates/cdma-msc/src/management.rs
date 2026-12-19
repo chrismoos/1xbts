@@ -13,6 +13,24 @@ use uuid::Uuid;
 
 use crate::call_control::{CallId, CallSessionSnapshot};
 
+/// One active call and its supplementary service state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallListEntry {
+    pub snapshot: CallSessionSnapshot,
+    pub subscriber_id: Option<Uuid>,
+    pub supplementary: Option<SupplementaryView>,
+}
+
+/// Party state of a call that uses call waiting. Each party is the far end's
+/// number when known, else a description of the far end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplementaryView {
+    pub state: crate::grpc::events_proto::v1::SupplementaryCallState,
+    pub selected_party: Option<String>,
+    pub held_party: Option<String>,
+    pub waiting_party: Option<String>,
+}
+
 /// Management-plane request to initiate a mobile-terminated voice call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitiateCallRequest {
@@ -144,8 +162,7 @@ pub struct MtCallPlan {
     pub imsi: String,
     /// Optional local test-media file while the voice path is still migrating.
     pub audio_file: Option<String>,
-    /// Optional caller-ID digits presented to the called mobile.
-    pub caller_number: Option<String>,
+    pub caller: Option<crate::caller_identity::CallerIdentity>,
     pub service_option: u16,
 }
 
@@ -176,7 +193,25 @@ pub enum PendingControlRequest {
     /// Pending request to list all active call sessions.
     ListCalls {
         /// Reply path to the waiting client.
-        response_tx: oneshot::Sender<Result<Vec<CallSessionSnapshot>, ManagementError>>,
+        response_tx: oneshot::Sender<Result<Vec<CallListEntry>, ManagementError>>,
+    },
+    SendBroadcast {
+        request: crate::broadcast::BroadcastRequest,
+        response_tx: oneshot::Sender<Result<crate::broadcast::BroadcastAccepted, ManagementError>>,
+    },
+    CancelBroadcast {
+        id: Uuid,
+        response_tx: oneshot::Sender<Result<(), ManagementError>>,
+    },
+    ListBroadcasts {
+        response_tx: oneshot::Sender<
+            Result<Vec<crate::grpc::events_proto::v1::BroadcastSummary>, ManagementError>,
+        >,
+    },
+    SetMessageWaiting {
+        subscriber_id: Uuid,
+        count: u32,
+        response_tx: oneshot::Sender<Result<bool, ManagementError>>,
     },
     /// Pending request to send a mobile-terminated SMS.
     SendSms {
@@ -250,11 +285,17 @@ mod tests {
             mobile_identity_esn: None,
             media_gateway_handle: None,
         };
-        reply_tx.send(Ok(vec![snapshot.clone()])).unwrap();
+        reply_tx
+            .send(Ok(vec![CallListEntry {
+                snapshot,
+                subscriber_id: None,
+                supplementary: None,
+            }]))
+            .unwrap();
 
         let result = response_rx.await.unwrap().unwrap();
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].id, CallId(1));
+        assert_eq!(result[0].snapshot.id, CallId(1));
     }
 
     #[test]

@@ -193,7 +193,8 @@ async fn claims_and_outcomes_are_atomic_across_database_connections() {
             "retransmission",
             None,
             None,
-            &fingerprint
+            &fingerprint,
+            Default::default(),
         ),
         repository.create_or_get_recent_mo_submission(
             "1000",
@@ -201,7 +202,8 @@ async fn claims_and_outcomes_are_atomic_across_database_connections() {
             "retransmission",
             None,
             None,
-            &fingerprint
+            &fingerprint,
+            Default::default(),
         ),
     );
     let (first_mo, created) = first_mo.unwrap();

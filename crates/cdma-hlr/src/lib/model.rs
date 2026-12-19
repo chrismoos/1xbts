@@ -655,3 +655,168 @@ mod tests {
         assert!(validate_auth_key(&[]).is_err());
     }
 }
+
+/// Supplementary service settings of one subscriber. A subscriber without a
+/// stored profile has every service authorized and active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceProfile {
+    pub call_waiting_authorized: bool,
+    pub call_waiting_active: bool,
+    pub three_way_calling_authorized: bool,
+    /// Calling Number Identification Presentation (S.R0006-509).
+    pub cnip_authorized: bool,
+    /// Calling Name Presentation (S.R0006-526).
+    pub cnap_authorized: bool,
+    pub cnir_mode: CnirMode,
+    pub do_not_disturb: bool,
+    pub termination_denied: bool,
+    pub origination_restriction: OriginationRestriction,
+    pub voicemail_enabled: bool,
+    pub caller_id_name: Option<String>,
+    pub message_waiting_count: u8,
+    /// The count last delivered to the mobile.
+    pub message_waiting_notified: Option<u8>,
+    /// One entry per condition with a stored row. A missing condition is
+    /// authorized and inactive.
+    pub forwarding: Vec<CallForwarding>,
+}
+
+pub const CALLER_ID_NAME_MAX_CHARS: usize = 32;
+
+impl Default for ServiceProfile {
+    fn default() -> Self {
+        Self {
+            call_waiting_authorized: true,
+            call_waiting_active: true,
+            three_way_calling_authorized: true,
+            cnip_authorized: true,
+            cnap_authorized: true,
+            cnir_mode: CnirMode::AllowedDefault,
+            do_not_disturb: false,
+            termination_denied: false,
+            origination_restriction: OriginationRestriction::Unrestricted,
+            voicemail_enabled: true,
+            caller_id_name: None,
+            message_waiting_count: 0,
+            message_waiting_notified: None,
+            forwarding: Vec::new(),
+        }
+    }
+}
+
+/// Calling Number Identification Restriction mode (S.R0006-509 1.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, sqlx::Type)]
+#[sqlx(type_name = "cnir_mode", rename_all = "snake_case")]
+pub enum CnirMode {
+    NotAuthorized,
+    #[default]
+    AllowedDefault,
+    RestrictedDefault,
+    PermanentlyRestricted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
+#[sqlx(type_name = "forwarding_condition", rename_all = "snake_case")]
+pub enum ForwardingCondition {
+    Unconditional,
+    Busy,
+    NoAnswer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "origination_restriction", rename_all = "snake_case")]
+pub enum OriginationRestrictionKind {
+    Unrestricted,
+    Denied,
+    SingleNumber,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OriginationRestriction {
+    #[default]
+    Unrestricted,
+    Denied,
+    SingleNumber(String),
+}
+
+impl OriginationRestriction {
+    pub fn kind(&self) -> OriginationRestrictionKind {
+        match self {
+            Self::Unrestricted => OriginationRestrictionKind::Unrestricted,
+            Self::Denied => OriginationRestrictionKind::Denied,
+            Self::SingleNumber(_) => OriginationRestrictionKind::SingleNumber,
+        }
+    }
+
+    pub fn single_number(&self) -> Option<&str> {
+        match self {
+            Self::SingleNumber(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    pub fn from_parts(kind: OriginationRestrictionKind, number: Option<String>) -> Self {
+        match (kind, number) {
+            (OriginationRestrictionKind::Unrestricted, _) => Self::Unrestricted,
+            (OriginationRestrictionKind::Denied, _) => Self::Denied,
+            (OriginationRestrictionKind::SingleNumber, Some(number)) => Self::SingleNumber(number),
+            (OriginationRestrictionKind::SingleNumber, None) => Self::Denied,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallForwarding {
+    pub condition: ForwardingCondition,
+    pub authorized: bool,
+    pub active: bool,
+    pub forward_to: Option<String>,
+    pub to_voicemail: bool,
+    pub no_answer_seconds: Option<u16>,
+}
+
+impl CallForwarding {
+    /// Busy and no-answer default to voicemail.
+    pub fn default_for(condition: ForwardingCondition) -> Self {
+        let to_voicemail = matches!(
+            condition,
+            ForwardingCondition::Busy | ForwardingCondition::NoAnswer
+        );
+        Self {
+            condition,
+            authorized: true,
+            active: to_voicemail,
+            forward_to: None,
+            to_voicemail,
+            no_answer_seconds: None,
+        }
+    }
+}
+
+impl ServiceProfile {
+    pub fn call_waiting_enabled(&self) -> bool {
+        self.call_waiting_authorized && self.call_waiting_active
+    }
+
+    /// The forwarding entry for `condition`, with the default when no row exists.
+    pub fn forwarding_for(&self, condition: ForwardingCondition) -> CallForwarding {
+        self.forwarding
+            .iter()
+            .find(|entry| entry.condition == condition)
+            .cloned()
+            .unwrap_or_else(|| CallForwarding::default_for(condition))
+    }
+
+    pub fn with_all_forwarding(mut self) -> Self {
+        for condition in [
+            ForwardingCondition::Unconditional,
+            ForwardingCondition::Busy,
+            ForwardingCondition::NoAnswer,
+        ] {
+            if !self.forwarding.iter().any(|row| row.condition == condition) {
+                self.forwarding.push(CallForwarding::default_for(condition));
+            }
+        }
+        self
+    }
+}

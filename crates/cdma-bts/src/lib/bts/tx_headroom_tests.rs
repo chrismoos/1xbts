@@ -166,6 +166,12 @@ fn shaped_composite(
     let pilot_block = pilot.next_block(total_chips, system_time);
     let sync_block = sync.next_block(total_chips, system_time);
     let paging_block = paging.next_block(total_chips, system_time);
+    // No plans are queued, so every paging indicator is on.
+    let qpch_block = super::downlink::build_quick_paging_channel(
+        runtime,
+        std::sync::Arc::new(crossbeam_queue::ArrayQueue::new(1)),
+    )
+    .map(|qpch| qpch.next_block(total_chips, system_time));
     let traffic_blocks: Vec<(f32, bool, Vec<Complex32>)> = traffic
         .iter()
         .map(|ch| (1.0, true, ch.next_block(total_chips, system_time)))
@@ -176,7 +182,7 @@ fn shaped_composite(
     let paging_amp = runtime.downlink.paging.power_fraction.sqrt();
     let mut traffic_amps = Vec::new();
     traffic_amplitudes(
-        runtime.downlink.traffic.power_fraction,
+        runtime.downlink.traffic_power_fraction(),
         runtime.downlink.traffic.max_channel_power_fraction,
         &traffic_blocks,
         &mut traffic_amps,
@@ -189,6 +195,9 @@ fn shaped_composite(
                 + paging_block[x] * paging_amp;
             for ((_, _, block), amp) in traffic_blocks.iter().zip(&traffic_amps) {
                 s += block[x] * *amp;
+            }
+            if let Some(qpch) = qpch_block.as_ref() {
+                s += qpch[x] * pilot_amp;
             }
             s
         })
@@ -204,6 +213,21 @@ fn shape(chips: &[Complex32], oversample: usize) -> Vec<Complex32> {
     let mut shaper =
         TxPulseShaper::new(cdma_common::consts::SR1_CHIP_RATE_HZ as usize * oversample).unwrap();
     shaper.shape(chips)
+}
+
+#[test]
+fn quick_paging_all_on_stays_inside_the_dac_range_at_full_load() {
+    let mut runtime = BtsRuntimeSettings::default();
+    runtime.downlink.quick_paging.enabled = true;
+    runtime.validate().unwrap();
+    let shaped = shaped_composite(&runtime, 6, 0x5EED_0006, TX_OVERSAMPLES[0]);
+    let clip = clip_fraction(&shaped, SHIPPED_BACKOFF);
+    // Every indicator is on only during the start-up slot cycle, for an ESN
+    // page and after a missed plan, so the transient bound applies.
+    assert!(
+        clip < MAX_CLIP_FRACTION_OVERLOAD,
+        "QPCH all on clips {clip:.2e} of samples"
+    );
 }
 
 #[test]
@@ -224,7 +248,7 @@ fn one_x_headroom_audit(oversample: usize) {
         runtime.downlink.pilot.power_fraction,
         runtime.downlink.sync.power_fraction,
         runtime.downlink.paging.power_fraction,
-        runtime.downlink.traffic.power_fraction,
+        runtime.downlink.traffic_power_fraction(),
         runtime.downlink.traffic.max_channel_power_fraction,
     );
     println!(

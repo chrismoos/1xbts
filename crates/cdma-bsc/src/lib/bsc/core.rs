@@ -156,10 +156,21 @@ pub struct Bsc {
     /// traffic channel, so a single-slot tracker is sufficient.
     pub(crate) pending_otasp_dbm:
         std::collections::HashMap<(AccessCellId, u8), super::traffic_signaling::PendingOtaspDbm>,
+    pub(crate) forward_dtmf:
+        std::collections::HashMap<u16, super::forward_dtmf::ForwardDtmfAssembler>,
+    /// Feature Notifications waiting for the mobile's ack, by PCH correlation id.
+    pub(crate) pending_feature_notifications:
+        std::collections::HashMap<u32, super::feature_notification::PendingFeatureNotification>,
+    /// Service Redirection Messages waiting for the mobile's ack, by PCH correlation id.
+    pub(crate) pending_service_redirections:
+        std::collections::HashMap<u32, super::service_redirection::PendingServiceRedirection>,
+    pub(crate) pending_forward_flash:
+        std::collections::HashMap<(AccessCellId, u8), Vec<super::flash::PendingForwardFlash>>,
     /// Optional A21 coordination handle into the HRPD AN. When `Some`, the
     /// paging path queries the identity cache before sending a 1x F-PCH page
     /// and emits an A21 CrossPageRequest instead for HRPD-attached ATs.
     pub(crate) hrpd_coord: Option<super::hrpd_coord::HrpdCoord>,
+    pub(crate) broadcast: super::broadcast::BroadcastService,
 }
 
 impl Bsc {
@@ -236,7 +247,12 @@ impl Bsc {
             pending_sms_escalations: std::collections::HashMap::new(),
             pending_sms_queue: std::collections::HashMap::new(),
             pending_otasp_dbm: std::collections::HashMap::new(),
+            pending_forward_flash: std::collections::HashMap::new(),
+            forward_dtmf: std::collections::HashMap::new(),
+            pending_feature_notifications: std::collections::HashMap::new(),
+            pending_service_redirections: std::collections::HashMap::new(),
             hrpd_coord: None,
+            broadcast: super::broadcast::BroadcastService::default(),
         }
     }
 

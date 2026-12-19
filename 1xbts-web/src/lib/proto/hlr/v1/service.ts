@@ -333,6 +333,136 @@ export function mobileSeenFilterToJSON(object: MobileSeenFilter): string {
   }
 }
 
+/** Calling Number Identification Restriction mode (S.R0006-509). */
+export enum CnirMode {
+  CNIR_MODE_ALLOWED_DEFAULT = 0,
+  CNIR_MODE_NOT_AUTHORIZED = 1,
+  CNIR_MODE_RESTRICTED_DEFAULT = 2,
+  CNIR_MODE_PERMANENTLY_RESTRICTED = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function cnirModeFromJSON(object: any): CnirMode {
+  switch (object) {
+    case 0:
+    case "CNIR_MODE_ALLOWED_DEFAULT":
+      return CnirMode.CNIR_MODE_ALLOWED_DEFAULT;
+    case 1:
+    case "CNIR_MODE_NOT_AUTHORIZED":
+      return CnirMode.CNIR_MODE_NOT_AUTHORIZED;
+    case 2:
+    case "CNIR_MODE_RESTRICTED_DEFAULT":
+      return CnirMode.CNIR_MODE_RESTRICTED_DEFAULT;
+    case 3:
+    case "CNIR_MODE_PERMANENTLY_RESTRICTED":
+      return CnirMode.CNIR_MODE_PERMANENTLY_RESTRICTED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return CnirMode.UNRECOGNIZED;
+  }
+}
+
+export function cnirModeToJSON(object: CnirMode): string {
+  switch (object) {
+    case CnirMode.CNIR_MODE_ALLOWED_DEFAULT:
+      return "CNIR_MODE_ALLOWED_DEFAULT";
+    case CnirMode.CNIR_MODE_NOT_AUTHORIZED:
+      return "CNIR_MODE_NOT_AUTHORIZED";
+    case CnirMode.CNIR_MODE_RESTRICTED_DEFAULT:
+      return "CNIR_MODE_RESTRICTED_DEFAULT";
+    case CnirMode.CNIR_MODE_PERMANENTLY_RESTRICTED:
+      return "CNIR_MODE_PERMANENTLY_RESTRICTED";
+    case CnirMode.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum OriginationRestriction {
+  ORIGINATION_RESTRICTION_UNRESTRICTED = 0,
+  ORIGINATION_RESTRICTION_DENIED = 1,
+  ORIGINATION_RESTRICTION_SINGLE_NUMBER = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function originationRestrictionFromJSON(object: any): OriginationRestriction {
+  switch (object) {
+    case 0:
+    case "ORIGINATION_RESTRICTION_UNRESTRICTED":
+      return OriginationRestriction.ORIGINATION_RESTRICTION_UNRESTRICTED;
+    case 1:
+    case "ORIGINATION_RESTRICTION_DENIED":
+      return OriginationRestriction.ORIGINATION_RESTRICTION_DENIED;
+    case 2:
+    case "ORIGINATION_RESTRICTION_SINGLE_NUMBER":
+      return OriginationRestriction.ORIGINATION_RESTRICTION_SINGLE_NUMBER;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return OriginationRestriction.UNRECOGNIZED;
+  }
+}
+
+export function originationRestrictionToJSON(object: OriginationRestriction): string {
+  switch (object) {
+    case OriginationRestriction.ORIGINATION_RESTRICTION_UNRESTRICTED:
+      return "ORIGINATION_RESTRICTION_UNRESTRICTED";
+    case OriginationRestriction.ORIGINATION_RESTRICTION_DENIED:
+      return "ORIGINATION_RESTRICTION_DENIED";
+    case OriginationRestriction.ORIGINATION_RESTRICTION_SINGLE_NUMBER:
+      return "ORIGINATION_RESTRICTION_SINGLE_NUMBER";
+    case OriginationRestriction.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+export enum ForwardingCondition {
+  FORWARDING_CONDITION_UNSPECIFIED = 0,
+  FORWARDING_CONDITION_UNCONDITIONAL = 1,
+  FORWARDING_CONDITION_BUSY = 2,
+  FORWARDING_CONDITION_NO_ANSWER = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function forwardingConditionFromJSON(object: any): ForwardingCondition {
+  switch (object) {
+    case 0:
+    case "FORWARDING_CONDITION_UNSPECIFIED":
+      return ForwardingCondition.FORWARDING_CONDITION_UNSPECIFIED;
+    case 1:
+    case "FORWARDING_CONDITION_UNCONDITIONAL":
+      return ForwardingCondition.FORWARDING_CONDITION_UNCONDITIONAL;
+    case 2:
+    case "FORWARDING_CONDITION_BUSY":
+      return ForwardingCondition.FORWARDING_CONDITION_BUSY;
+    case 3:
+    case "FORWARDING_CONDITION_NO_ANSWER":
+      return ForwardingCondition.FORWARDING_CONDITION_NO_ANSWER;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return ForwardingCondition.UNRECOGNIZED;
+  }
+}
+
+export function forwardingConditionToJSON(object: ForwardingCondition): string {
+  switch (object) {
+    case ForwardingCondition.FORWARDING_CONDITION_UNSPECIFIED:
+      return "FORWARDING_CONDITION_UNSPECIFIED";
+    case ForwardingCondition.FORWARDING_CONDITION_UNCONDITIONAL:
+      return "FORWARDING_CONDITION_UNCONDITIONAL";
+    case ForwardingCondition.FORWARDING_CONDITION_BUSY:
+      return "FORWARDING_CONDITION_BUSY";
+    case ForwardingCondition.FORWARDING_CONDITION_NO_ANSWER:
+      return "FORWARDING_CONDITION_NO_ANSWER";
+    case ForwardingCondition.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 export enum CaveAuthOutcome {
   CAVE_AUTH_OUTCOME_UNSPECIFIED = 0,
   CAVE_AUTH_OUTCOME_SUCCESS = 1,
@@ -1317,6 +1447,60 @@ export interface SetSubscriberPrlOverrideRequest {
   subscriberId: string;
   /** Omit (or empty string) to clear the override. */
   prlId?: string | undefined;
+}
+
+/**
+ * Supplementary service settings of one subscriber. A subscriber without
+ * stored settings has every service authorized and active.
+ */
+export interface ServiceProfile {
+  callWaitingAuthorized: boolean;
+  callWaitingActive: boolean;
+  threeWayCallingAuthorized: boolean;
+  /** Calling Number Identification Presentation (S.R0006-509). */
+  cnipAuthorized: boolean;
+  /** Calling Name Presentation (S.R0006-526). */
+  cnapAuthorized: boolean;
+  cnirMode: CnirMode;
+  doNotDisturb: boolean;
+  terminationDenied: boolean;
+  originationRestriction: OriginationRestriction;
+  /** Only dialable number when origination_restriction is SINGLE_NUMBER. */
+  originationSingleNumber: string;
+  voicemailEnabled: boolean;
+  messageWaitingCount: number;
+  /** Count last delivered to the mobile. */
+  messageWaitingNotified?: number | undefined;
+  forwarding: CallForwarding[];
+  /**
+   * Calling party name sent in place of the subscriber's display name. Empty
+   * uses the display name. At most 32 characters.
+   */
+  callerIdName: string;
+}
+
+export interface CallForwarding {
+  condition: ForwardingCondition;
+  authorized: boolean;
+  active: boolean;
+  /** Forward-to digits. Empty when unset. */
+  forwardTo: string;
+  toVoicemail: boolean;
+  /** No-answer timer in seconds. Zero uses the MSC default. */
+  noAnswerSeconds: number;
+}
+
+export interface GetServiceProfileRequest {
+  subscriberId: string;
+}
+
+export interface GetServiceProfileResponse {
+  profile: ServiceProfile | undefined;
+}
+
+export interface SetServiceProfileRequest {
+  subscriberId: string;
+  profile: ServiceProfile | undefined;
 }
 
 export interface SetSubscriberSpcRequest {
@@ -7590,6 +7774,722 @@ export const SetSubscriberPrlOverrideRequest: MessageFns<SetSubscriberPrlOverrid
     const message = createBaseSetSubscriberPrlOverrideRequest();
     message.subscriberId = object.subscriberId ?? "";
     message.prlId = object.prlId ?? undefined;
+    return message;
+  },
+};
+
+function createBaseServiceProfile(): ServiceProfile {
+  return {
+    callWaitingAuthorized: false,
+    callWaitingActive: false,
+    threeWayCallingAuthorized: false,
+    cnipAuthorized: false,
+    cnapAuthorized: false,
+    cnirMode: 0,
+    doNotDisturb: false,
+    terminationDenied: false,
+    originationRestriction: 0,
+    originationSingleNumber: "",
+    voicemailEnabled: false,
+    messageWaitingCount: 0,
+    messageWaitingNotified: undefined,
+    forwarding: [],
+    callerIdName: "",
+  };
+}
+
+export const ServiceProfile: MessageFns<ServiceProfile> = {
+  encode(message: ServiceProfile, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.callWaitingAuthorized !== false) {
+      writer.uint32(8).bool(message.callWaitingAuthorized);
+    }
+    if (message.callWaitingActive !== false) {
+      writer.uint32(16).bool(message.callWaitingActive);
+    }
+    if (message.threeWayCallingAuthorized !== false) {
+      writer.uint32(24).bool(message.threeWayCallingAuthorized);
+    }
+    if (message.cnipAuthorized !== false) {
+      writer.uint32(32).bool(message.cnipAuthorized);
+    }
+    if (message.cnapAuthorized !== false) {
+      writer.uint32(40).bool(message.cnapAuthorized);
+    }
+    if (message.cnirMode !== 0) {
+      writer.uint32(48).int32(message.cnirMode);
+    }
+    if (message.doNotDisturb !== false) {
+      writer.uint32(56).bool(message.doNotDisturb);
+    }
+    if (message.terminationDenied !== false) {
+      writer.uint32(64).bool(message.terminationDenied);
+    }
+    if (message.originationRestriction !== 0) {
+      writer.uint32(72).int32(message.originationRestriction);
+    }
+    if (message.originationSingleNumber !== "") {
+      writer.uint32(82).string(message.originationSingleNumber);
+    }
+    if (message.voicemailEnabled !== false) {
+      writer.uint32(88).bool(message.voicemailEnabled);
+    }
+    if (message.messageWaitingCount !== 0) {
+      writer.uint32(96).uint32(message.messageWaitingCount);
+    }
+    if (message.messageWaitingNotified !== undefined) {
+      writer.uint32(104).uint32(message.messageWaitingNotified);
+    }
+    for (const v of message.forwarding) {
+      CallForwarding.encode(v!, writer.uint32(114).fork()).join();
+    }
+    if (message.callerIdName !== "") {
+      writer.uint32(122).string(message.callerIdName);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): ServiceProfile {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseServiceProfile();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.callWaitingAuthorized = reader.bool();
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.callWaitingActive = reader.bool();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.threeWayCallingAuthorized = reader.bool();
+          continue;
+        }
+        case 4: {
+          if (tag !== 32) {
+            break;
+          }
+
+          message.cnipAuthorized = reader.bool();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.cnapAuthorized = reader.bool();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.cnirMode = reader.int32() as any;
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.doNotDisturb = reader.bool();
+          continue;
+        }
+        case 8: {
+          if (tag !== 64) {
+            break;
+          }
+
+          message.terminationDenied = reader.bool();
+          continue;
+        }
+        case 9: {
+          if (tag !== 72) {
+            break;
+          }
+
+          message.originationRestriction = reader.int32() as any;
+          continue;
+        }
+        case 10: {
+          if (tag !== 82) {
+            break;
+          }
+
+          message.originationSingleNumber = reader.string();
+          continue;
+        }
+        case 11: {
+          if (tag !== 88) {
+            break;
+          }
+
+          message.voicemailEnabled = reader.bool();
+          continue;
+        }
+        case 12: {
+          if (tag !== 96) {
+            break;
+          }
+
+          message.messageWaitingCount = reader.uint32();
+          continue;
+        }
+        case 13: {
+          if (tag !== 104) {
+            break;
+          }
+
+          message.messageWaitingNotified = reader.uint32();
+          continue;
+        }
+        case 14: {
+          if (tag !== 114) {
+            break;
+          }
+
+          message.forwarding.push(CallForwarding.decode(reader, reader.uint32()));
+          continue;
+        }
+        case 15: {
+          if (tag !== 122) {
+            break;
+          }
+
+          message.callerIdName = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): ServiceProfile {
+    return {
+      callWaitingAuthorized: isSet(object.callWaitingAuthorized)
+        ? globalThis.Boolean(object.callWaitingAuthorized)
+        : isSet(object.call_waiting_authorized)
+        ? globalThis.Boolean(object.call_waiting_authorized)
+        : false,
+      callWaitingActive: isSet(object.callWaitingActive)
+        ? globalThis.Boolean(object.callWaitingActive)
+        : isSet(object.call_waiting_active)
+        ? globalThis.Boolean(object.call_waiting_active)
+        : false,
+      threeWayCallingAuthorized: isSet(object.threeWayCallingAuthorized)
+        ? globalThis.Boolean(object.threeWayCallingAuthorized)
+        : isSet(object.three_way_calling_authorized)
+        ? globalThis.Boolean(object.three_way_calling_authorized)
+        : false,
+      cnipAuthorized: isSet(object.cnipAuthorized)
+        ? globalThis.Boolean(object.cnipAuthorized)
+        : isSet(object.cnip_authorized)
+        ? globalThis.Boolean(object.cnip_authorized)
+        : false,
+      cnapAuthorized: isSet(object.cnapAuthorized)
+        ? globalThis.Boolean(object.cnapAuthorized)
+        : isSet(object.cnap_authorized)
+        ? globalThis.Boolean(object.cnap_authorized)
+        : false,
+      cnirMode: isSet(object.cnirMode)
+        ? cnirModeFromJSON(object.cnirMode)
+        : isSet(object.cnir_mode)
+        ? cnirModeFromJSON(object.cnir_mode)
+        : 0,
+      doNotDisturb: isSet(object.doNotDisturb)
+        ? globalThis.Boolean(object.doNotDisturb)
+        : isSet(object.do_not_disturb)
+        ? globalThis.Boolean(object.do_not_disturb)
+        : false,
+      terminationDenied: isSet(object.terminationDenied)
+        ? globalThis.Boolean(object.terminationDenied)
+        : isSet(object.termination_denied)
+        ? globalThis.Boolean(object.termination_denied)
+        : false,
+      originationRestriction: isSet(object.originationRestriction)
+        ? originationRestrictionFromJSON(object.originationRestriction)
+        : isSet(object.origination_restriction)
+        ? originationRestrictionFromJSON(object.origination_restriction)
+        : 0,
+      originationSingleNumber: isSet(object.originationSingleNumber)
+        ? globalThis.String(object.originationSingleNumber)
+        : isSet(object.origination_single_number)
+        ? globalThis.String(object.origination_single_number)
+        : "",
+      voicemailEnabled: isSet(object.voicemailEnabled)
+        ? globalThis.Boolean(object.voicemailEnabled)
+        : isSet(object.voicemail_enabled)
+        ? globalThis.Boolean(object.voicemail_enabled)
+        : false,
+      messageWaitingCount: isSet(object.messageWaitingCount)
+        ? globalThis.Number(object.messageWaitingCount)
+        : isSet(object.message_waiting_count)
+        ? globalThis.Number(object.message_waiting_count)
+        : 0,
+      messageWaitingNotified: isSet(object.messageWaitingNotified)
+        ? globalThis.Number(object.messageWaitingNotified)
+        : isSet(object.message_waiting_notified)
+        ? globalThis.Number(object.message_waiting_notified)
+        : undefined,
+      forwarding: globalThis.Array.isArray(object?.forwarding)
+        ? object.forwarding.map((e: any) => CallForwarding.fromJSON(e))
+        : [],
+      callerIdName: isSet(object.callerIdName)
+        ? globalThis.String(object.callerIdName)
+        : isSet(object.caller_id_name)
+        ? globalThis.String(object.caller_id_name)
+        : "",
+    };
+  },
+
+  toJSON(message: ServiceProfile): unknown {
+    const obj: any = {};
+    if (message.callWaitingAuthorized !== false) {
+      obj.callWaitingAuthorized = message.callWaitingAuthorized;
+    }
+    if (message.callWaitingActive !== false) {
+      obj.callWaitingActive = message.callWaitingActive;
+    }
+    if (message.threeWayCallingAuthorized !== false) {
+      obj.threeWayCallingAuthorized = message.threeWayCallingAuthorized;
+    }
+    if (message.cnipAuthorized !== false) {
+      obj.cnipAuthorized = message.cnipAuthorized;
+    }
+    if (message.cnapAuthorized !== false) {
+      obj.cnapAuthorized = message.cnapAuthorized;
+    }
+    if (message.cnirMode !== 0) {
+      obj.cnirMode = cnirModeToJSON(message.cnirMode);
+    }
+    if (message.doNotDisturb !== false) {
+      obj.doNotDisturb = message.doNotDisturb;
+    }
+    if (message.terminationDenied !== false) {
+      obj.terminationDenied = message.terminationDenied;
+    }
+    if (message.originationRestriction !== 0) {
+      obj.originationRestriction = originationRestrictionToJSON(message.originationRestriction);
+    }
+    if (message.originationSingleNumber !== "") {
+      obj.originationSingleNumber = message.originationSingleNumber;
+    }
+    if (message.voicemailEnabled !== false) {
+      obj.voicemailEnabled = message.voicemailEnabled;
+    }
+    if (message.messageWaitingCount !== 0) {
+      obj.messageWaitingCount = Math.round(message.messageWaitingCount);
+    }
+    if (message.messageWaitingNotified !== undefined) {
+      obj.messageWaitingNotified = Math.round(message.messageWaitingNotified);
+    }
+    if (message.forwarding?.length) {
+      obj.forwarding = message.forwarding.map((e) => CallForwarding.toJSON(e));
+    }
+    if (message.callerIdName !== "") {
+      obj.callerIdName = message.callerIdName;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<ServiceProfile>): ServiceProfile {
+    return ServiceProfile.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<ServiceProfile>): ServiceProfile {
+    const message = createBaseServiceProfile();
+    message.callWaitingAuthorized = object.callWaitingAuthorized ?? false;
+    message.callWaitingActive = object.callWaitingActive ?? false;
+    message.threeWayCallingAuthorized = object.threeWayCallingAuthorized ?? false;
+    message.cnipAuthorized = object.cnipAuthorized ?? false;
+    message.cnapAuthorized = object.cnapAuthorized ?? false;
+    message.cnirMode = object.cnirMode ?? 0;
+    message.doNotDisturb = object.doNotDisturb ?? false;
+    message.terminationDenied = object.terminationDenied ?? false;
+    message.originationRestriction = object.originationRestriction ?? 0;
+    message.originationSingleNumber = object.originationSingleNumber ?? "";
+    message.voicemailEnabled = object.voicemailEnabled ?? false;
+    message.messageWaitingCount = object.messageWaitingCount ?? 0;
+    message.messageWaitingNotified = object.messageWaitingNotified ?? undefined;
+    message.forwarding = object.forwarding?.map((e) => CallForwarding.fromPartial(e)) || [];
+    message.callerIdName = object.callerIdName ?? "";
+    return message;
+  },
+};
+
+function createBaseCallForwarding(): CallForwarding {
+  return { condition: 0, authorized: false, active: false, forwardTo: "", toVoicemail: false, noAnswerSeconds: 0 };
+}
+
+export const CallForwarding: MessageFns<CallForwarding> = {
+  encode(message: CallForwarding, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.condition !== 0) {
+      writer.uint32(8).int32(message.condition);
+    }
+    if (message.authorized !== false) {
+      writer.uint32(16).bool(message.authorized);
+    }
+    if (message.active !== false) {
+      writer.uint32(24).bool(message.active);
+    }
+    if (message.forwardTo !== "") {
+      writer.uint32(34).string(message.forwardTo);
+    }
+    if (message.toVoicemail !== false) {
+      writer.uint32(40).bool(message.toVoicemail);
+    }
+    if (message.noAnswerSeconds !== 0) {
+      writer.uint32(48).uint32(message.noAnswerSeconds);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): CallForwarding {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseCallForwarding();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 8) {
+            break;
+          }
+
+          message.condition = reader.int32() as any;
+          continue;
+        }
+        case 2: {
+          if (tag !== 16) {
+            break;
+          }
+
+          message.authorized = reader.bool();
+          continue;
+        }
+        case 3: {
+          if (tag !== 24) {
+            break;
+          }
+
+          message.active = reader.bool();
+          continue;
+        }
+        case 4: {
+          if (tag !== 34) {
+            break;
+          }
+
+          message.forwardTo = reader.string();
+          continue;
+        }
+        case 5: {
+          if (tag !== 40) {
+            break;
+          }
+
+          message.toVoicemail = reader.bool();
+          continue;
+        }
+        case 6: {
+          if (tag !== 48) {
+            break;
+          }
+
+          message.noAnswerSeconds = reader.uint32();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): CallForwarding {
+    return {
+      condition: isSet(object.condition) ? forwardingConditionFromJSON(object.condition) : 0,
+      authorized: isSet(object.authorized) ? globalThis.Boolean(object.authorized) : false,
+      active: isSet(object.active) ? globalThis.Boolean(object.active) : false,
+      forwardTo: isSet(object.forwardTo)
+        ? globalThis.String(object.forwardTo)
+        : isSet(object.forward_to)
+        ? globalThis.String(object.forward_to)
+        : "",
+      toVoicemail: isSet(object.toVoicemail)
+        ? globalThis.Boolean(object.toVoicemail)
+        : isSet(object.to_voicemail)
+        ? globalThis.Boolean(object.to_voicemail)
+        : false,
+      noAnswerSeconds: isSet(object.noAnswerSeconds)
+        ? globalThis.Number(object.noAnswerSeconds)
+        : isSet(object.no_answer_seconds)
+        ? globalThis.Number(object.no_answer_seconds)
+        : 0,
+    };
+  },
+
+  toJSON(message: CallForwarding): unknown {
+    const obj: any = {};
+    if (message.condition !== 0) {
+      obj.condition = forwardingConditionToJSON(message.condition);
+    }
+    if (message.authorized !== false) {
+      obj.authorized = message.authorized;
+    }
+    if (message.active !== false) {
+      obj.active = message.active;
+    }
+    if (message.forwardTo !== "") {
+      obj.forwardTo = message.forwardTo;
+    }
+    if (message.toVoicemail !== false) {
+      obj.toVoicemail = message.toVoicemail;
+    }
+    if (message.noAnswerSeconds !== 0) {
+      obj.noAnswerSeconds = Math.round(message.noAnswerSeconds);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<CallForwarding>): CallForwarding {
+    return CallForwarding.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<CallForwarding>): CallForwarding {
+    const message = createBaseCallForwarding();
+    message.condition = object.condition ?? 0;
+    message.authorized = object.authorized ?? false;
+    message.active = object.active ?? false;
+    message.forwardTo = object.forwardTo ?? "";
+    message.toVoicemail = object.toVoicemail ?? false;
+    message.noAnswerSeconds = object.noAnswerSeconds ?? 0;
+    return message;
+  },
+};
+
+function createBaseGetServiceProfileRequest(): GetServiceProfileRequest {
+  return { subscriberId: "" };
+}
+
+export const GetServiceProfileRequest: MessageFns<GetServiceProfileRequest> = {
+  encode(message: GetServiceProfileRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.subscriberId !== "") {
+      writer.uint32(10).string(message.subscriberId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GetServiceProfileRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGetServiceProfileRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.subscriberId = reader.string();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): GetServiceProfileRequest {
+    return {
+      subscriberId: isSet(object.subscriberId)
+        ? globalThis.String(object.subscriberId)
+        : isSet(object.subscriber_id)
+        ? globalThis.String(object.subscriber_id)
+        : "",
+    };
+  },
+
+  toJSON(message: GetServiceProfileRequest): unknown {
+    const obj: any = {};
+    if (message.subscriberId !== "") {
+      obj.subscriberId = message.subscriberId;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<GetServiceProfileRequest>): GetServiceProfileRequest {
+    return GetServiceProfileRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<GetServiceProfileRequest>): GetServiceProfileRequest {
+    const message = createBaseGetServiceProfileRequest();
+    message.subscriberId = object.subscriberId ?? "";
+    return message;
+  },
+};
+
+function createBaseGetServiceProfileResponse(): GetServiceProfileResponse {
+  return { profile: undefined };
+}
+
+export const GetServiceProfileResponse: MessageFns<GetServiceProfileResponse> = {
+  encode(message: GetServiceProfileResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.profile !== undefined) {
+      ServiceProfile.encode(message.profile, writer.uint32(10).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): GetServiceProfileResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseGetServiceProfileResponse();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.profile = ServiceProfile.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): GetServiceProfileResponse {
+    return { profile: isSet(object.profile) ? ServiceProfile.fromJSON(object.profile) : undefined };
+  },
+
+  toJSON(message: GetServiceProfileResponse): unknown {
+    const obj: any = {};
+    if (message.profile !== undefined) {
+      obj.profile = ServiceProfile.toJSON(message.profile);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<GetServiceProfileResponse>): GetServiceProfileResponse {
+    return GetServiceProfileResponse.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<GetServiceProfileResponse>): GetServiceProfileResponse {
+    const message = createBaseGetServiceProfileResponse();
+    message.profile = (object.profile !== undefined && object.profile !== null)
+      ? ServiceProfile.fromPartial(object.profile)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseSetServiceProfileRequest(): SetServiceProfileRequest {
+  return { subscriberId: "", profile: undefined };
+}
+
+export const SetServiceProfileRequest: MessageFns<SetServiceProfileRequest> = {
+  encode(message: SetServiceProfileRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.subscriberId !== "") {
+      writer.uint32(10).string(message.subscriberId);
+    }
+    if (message.profile !== undefined) {
+      ServiceProfile.encode(message.profile, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): SetServiceProfileRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseSetServiceProfileRequest();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 10) {
+            break;
+          }
+
+          message.subscriberId = reader.string();
+          continue;
+        }
+        case 2: {
+          if (tag !== 18) {
+            break;
+          }
+
+          message.profile = ServiceProfile.decode(reader, reader.uint32());
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): SetServiceProfileRequest {
+    return {
+      subscriberId: isSet(object.subscriberId)
+        ? globalThis.String(object.subscriberId)
+        : isSet(object.subscriber_id)
+        ? globalThis.String(object.subscriber_id)
+        : "",
+      profile: isSet(object.profile) ? ServiceProfile.fromJSON(object.profile) : undefined,
+    };
+  },
+
+  toJSON(message: SetServiceProfileRequest): unknown {
+    const obj: any = {};
+    if (message.subscriberId !== "") {
+      obj.subscriberId = message.subscriberId;
+    }
+    if (message.profile !== undefined) {
+      obj.profile = ServiceProfile.toJSON(message.profile);
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<SetServiceProfileRequest>): SetServiceProfileRequest {
+    return SetServiceProfileRequest.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<SetServiceProfileRequest>): SetServiceProfileRequest {
+    const message = createBaseSetServiceProfileRequest();
+    message.subscriberId = object.subscriberId ?? "";
+    message.profile = (object.profile !== undefined && object.profile !== null)
+      ? ServiceProfile.fromPartial(object.profile)
+      : undefined;
     return message;
   },
 };
@@ -16828,6 +17728,24 @@ export const HlrServiceDefinition = {
       responseStream: false,
       options: {},
     },
+    /** Returns the supplementary service settings of a subscriber. */
+    getServiceProfile: {
+      name: "GetServiceProfile",
+      requestType: GetServiceProfileRequest as typeof GetServiceProfileRequest,
+      requestStream: false,
+      responseType: GetServiceProfileResponse as typeof GetServiceProfileResponse,
+      responseStream: false,
+      options: {},
+    },
+    /** Replaces the supplementary service settings of a subscriber. */
+    setServiceProfile: {
+      name: "SetServiceProfile",
+      requestType: SetServiceProfileRequest as typeof SetServiceProfileRequest,
+      requestStream: false,
+      responseType: Empty as typeof Empty,
+      responseStream: false,
+      options: {},
+    },
     /** Computes the SPASM signature without returning stored key material. */
     computeOtapaSignature: {
       name: "ComputeOtapaSignature",
@@ -17147,6 +18065,16 @@ export interface HlrServiceImplementation<CallContextExt = {}> {
     request: SetSubscriberFirstchpOverrideRequest,
     context: CallContext & CallContextExt,
   ): Promise<DeepPartial<Empty>>;
+  /** Returns the supplementary service settings of a subscriber. */
+  getServiceProfile(
+    request: GetServiceProfileRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<GetServiceProfileResponse>>;
+  /** Replaces the supplementary service settings of a subscriber. */
+  setServiceProfile(
+    request: SetServiceProfileRequest,
+    context: CallContext & CallContextExt,
+  ): Promise<DeepPartial<Empty>>;
   /** Computes the SPASM signature without returning stored key material. */
   computeOtapaSignature(
     request: ComputeOtapaSignatureRequest,
@@ -17388,6 +18316,16 @@ export interface HlrServiceClient<CallOptionsExt = {}> {
   /** Sets (or clears) a subscriber's FIRSTCHP override. */
   setSubscriberFirstchpOverride(
     request: DeepPartial<SetSubscriberFirstchpOverrideRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<Empty>;
+  /** Returns the supplementary service settings of a subscriber. */
+  getServiceProfile(
+    request: DeepPartial<GetServiceProfileRequest>,
+    options?: CallOptions & CallOptionsExt,
+  ): Promise<GetServiceProfileResponse>;
+  /** Replaces the supplementary service settings of a subscriber. */
+  setServiceProfile(
+    request: DeepPartial<SetServiceProfileRequest>,
     options?: CallOptions & CallOptionsExt,
   ): Promise<Empty>;
   /** Computes the SPASM signature without returning stored key material. */

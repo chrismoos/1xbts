@@ -3,7 +3,11 @@ pub mod paging_messages;
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -34,8 +38,36 @@ const SYNC_FRAMES_PER_SUPERFRAME: usize = 3;
 const PAGING_CHANNEL_NUMBER_SR1: u8 = 1;
 const FPCH_HALF_FRAME_BITS_9600: usize = 96;
 const FPCH_HALF_FRAME_CHIPS: u64 = SR1_CHIP_RATE_HZ / 100;
-const FPCH_HALF_FRAME_PAYLOAD_BITS_9600: usize = FPCH_HALF_FRAME_BITS_9600 - 1;
 const FPCH_SLOT_CHIPS: u64 = FPCH_HALF_FRAME_CHIPS * 8;
+const FPCH_HALF_FRAMES_PER_SECOND: usize = 100;
+
+/// Paging Channel payload bits that carried messages, against the payload
+/// bits offered, since the last read. SCI bits are not payload.
+#[derive(Debug, Default)]
+pub struct PagingOccupancy {
+    used_bits: AtomicU64,
+    capacity_bits: AtomicU64,
+}
+
+impl PagingOccupancy {
+    fn record(&self, used_bits: usize, capacity_bits: usize) {
+        self.used_bits
+            .fetch_add(used_bits as u64, AtomicOrdering::Relaxed);
+        self.capacity_bits
+            .fetch_add(capacity_bits as u64, AtomicOrdering::Relaxed);
+    }
+
+    /// The occupied fraction since the last call, which resets the counts.
+    pub fn take_fraction(&self) -> f32 {
+        let capacity = self.capacity_bits.swap(0, AtomicOrdering::Relaxed);
+        let used = self.used_bits.swap(0, AtomicOrdering::Relaxed);
+        if capacity == 0 {
+            0.0
+        } else {
+            used as f32 / capacity as f32
+        }
+    }
+}
 
 pub struct LinkAccessControl {}
 
@@ -274,6 +306,8 @@ struct State {
 /// (absolute chips since CDMA epoch) so the supplier can implement slot-aware
 /// scheduling.
 pub type PagingSupplierFn = Box<dyn FnMut(u64) -> Option<DataRequest> + Send>;
+/// Called with the chip of every Paging Channel availability indication.
+pub type FpchFrameTickFn = Box<dyn FnMut(u64) + Send>;
 
 pub type Layer2LacRef = Arc<Layer2Lac>;
 
@@ -282,6 +316,10 @@ pub struct Layer2Lac {
     lac_to_mac_tx: mpsc::Sender<MacMessage>,
     mac_to_lac_rx: Mutex<mpsc::Receiver<MacMessage>>,
     paging_supplier: Mutex<Option<PagingSupplierFn>>,
+    fpch_frame_tick: Mutex<Option<FpchFrameTickFn>>,
+    /// Bits in one Paging Channel half-frame, including its SCI bit.
+    fpch_half_frame_bits: AtomicUsize,
+    paging_occupancy: std::sync::OnceLock<Arc<PagingOccupancy>>,
 }
 
 impl Layer2Lac {
@@ -303,6 +341,9 @@ impl Layer2Lac {
             lac_to_mac_tx,
             mac_to_lac_rx: Mutex::new(mac_to_lac_rx),
             paging_supplier: Mutex::new(None),
+            fpch_frame_tick: Mutex::new(None),
+            fpch_half_frame_bits: AtomicUsize::new(FPCH_HALF_FRAME_BITS_9600),
+            paging_occupancy: std::sync::OnceLock::new(),
         })
     }
 
@@ -402,24 +443,45 @@ impl Layer2Lac {
             && pdu.message.mcsb.message_id != MessageId::GeneralPage
     }
 
+    /// Sets the Paging Channel data rate, 9600 or 4800 bps.
+    pub fn set_paging_rate(&self, data_rate_bps: usize) {
+        self.fpch_half_frame_bits.store(
+            data_rate_bps / FPCH_HALF_FRAMES_PER_SECOND,
+            AtomicOrdering::Relaxed,
+        );
+    }
+
+    pub fn set_paging_occupancy(&self, occupancy: Arc<PagingOccupancy>) {
+        let _ = self.paging_occupancy.set(occupancy);
+    }
+
+    fn fpch_half_frame_bits(&self) -> usize {
+        self.fpch_half_frame_bits.load(AtomicOrdering::Relaxed)
+    }
+
     fn fpch_payload_bits_until_slot_end(
         chip_cursor: u64,
         current_half_frame_payload_bits: usize,
+        half_frame_payload_bits: usize,
     ) -> usize {
         let slot_offset_chips = chip_cursor % FPCH_SLOT_CHIPS;
         let half_frame_idx = (slot_offset_chips / FPCH_HALF_FRAME_CHIPS).min(7) as usize;
         let later_half_frames = 7usize.saturating_sub(half_frame_idx);
-        current_half_frame_payload_bits
-            + later_half_frames.saturating_mul(FPCH_HALF_FRAME_PAYLOAD_BITS_9600)
+        current_half_frame_payload_bits + later_half_frames.saturating_mul(half_frame_payload_bits)
     }
 
     fn unstarted_pdu_fits_before_fpch_slot_end(
         pdu: &EncapsulatedPdu,
         chip_cursor: u64,
         current_half_frame_payload_bits: usize,
+        half_frame_payload_bits: usize,
     ) -> bool {
         pdu.e_pdu.len()
-            <= Self::fpch_payload_bits_until_slot_end(chip_cursor, current_half_frame_payload_bits)
+            <= Self::fpch_payload_bits_until_slot_end(
+                chip_cursor,
+                current_half_frame_payload_bits,
+                half_frame_payload_bits,
+            )
     }
 
     fn inject_slot_first_gpm(
@@ -454,6 +516,7 @@ impl Layer2Lac {
         let tag = pdu.message.mcsb.message_id.tag();
         if Self::is_fpch_general_page_pdu(&pdu) {
             queue.push_front(pdu);
+            self.pull_addressed_ahead_of_deferred_overhead(queue, chip_cursor)?;
         } else {
             warn!(
                 "lac_fpch_slot_first_gpm_missing: chip={} slot_num={} supplier_tag={}",
@@ -462,6 +525,36 @@ impl Layer2Lac {
                 tag,
             );
             queue.push_front(pdu);
+        }
+        Ok(())
+    }
+
+    /// Overhead deferred from the previous slot would otherwise go out right
+    /// after the slot's General Page Message and push a broadcast that the
+    /// supplier planned for this slot past the slot end, where the next General
+    /// Page Message cuts in. A PDU the supplier would send next is pulled now
+    /// and put behind the General Page Message when it is addressed.
+    fn pull_addressed_ahead_of_deferred_overhead(
+        &self,
+        queue: &mut VecDeque<EncapsulatedPdu>,
+        chip_cursor: u64,
+    ) -> Result<(), Error> {
+        let only_deferred_overhead = queue.len() > 1
+            && queue
+                .iter()
+                .skip(1)
+                .all(|pdu| !pdu.frame_start_sent && Self::is_unaddressed_fpch_overhead_pdu(pdu));
+        if !only_deferred_overhead {
+            return Ok(());
+        }
+        let Some(data_request) = self.next_paging_data_request(chip_cursor) else {
+            return Ok(());
+        };
+        let pdu = Self::assemble_pdu(data_request)?;
+        if pdu.message.mcsb.address.is_some() {
+            queue.insert(1, pdu);
+        } else {
+            queue.push_back(pdu);
         }
         Ok(())
     }
@@ -574,6 +667,7 @@ impl Layer2Lac {
                     front,
                     chip_cursor,
                     remaining_payload_bits,
+                    self.fpch_half_frame_bits() - 1,
                 )
             {
                 trace!(
@@ -582,7 +676,11 @@ impl Layer2Lac {
                     cdma_common::paging::slot_num_from_chips(chip_cursor, 1_228_800),
                     front.message.mcsb.message_id.tag(),
                     front.e_pdu.len(),
-                    Self::fpch_payload_bits_until_slot_end(chip_cursor, remaining_payload_bits),
+                    Self::fpch_payload_bits_until_slot_end(
+                        chip_cursor,
+                        remaining_payload_bits,
+                        self.fpch_half_frame_bits() - 1,
+                    ),
                 );
                 break;
             }
@@ -683,6 +781,9 @@ impl Layer2Lac {
             }
         }
 
+        if let Some(occupancy) = self.paging_occupancy.get() {
+            occupancy.record(max_size - 1 - remaining_payload_bits, max_size - 1);
+        }
         let Some(mcsb) = first_mcsb else {
             return Ok(None);
         };
@@ -726,7 +827,8 @@ impl Layer2Lac {
         current_system_time: CdmaSystemTime,
         chip_cursor: u64,
     ) -> Result<Option<mac::types::DataRequest>, Error> {
-        if max_size <= FPCH_HALF_FRAME_BITS_9600 {
+        let half_frame_bits = self.fpch_half_frame_bits();
+        if max_size <= half_frame_bits {
             return self.build_paging_fragment_request(
                 queue,
                 max_size,
@@ -736,7 +838,7 @@ impl Layer2Lac {
         }
 
         assert_eq!(
-            max_size % FPCH_HALF_FRAME_BITS_9600,
+            max_size % half_frame_bits,
             0,
             "F-PCH frame availability must be whole half-frames"
         );
@@ -745,7 +847,7 @@ impl Layer2Lac {
         let mut first_mcsb = None;
         let mut first_addressed_mcsb = None;
 
-        for half_idx in 0..(max_size / FPCH_HALF_FRAME_BITS_9600) {
+        for half_idx in 0..(max_size / half_frame_bits) {
             let half_chip =
                 chip_cursor.saturating_add(FPCH_HALF_FRAME_CHIPS.saturating_mul(half_idx as u64));
             let half_system_time = if half_idx == 0 {
@@ -756,7 +858,7 @@ impl Layer2Lac {
 
             match self.build_paging_fragment_request(
                 queue,
-                FPCH_HALF_FRAME_BITS_9600,
+                half_frame_bits,
                 half_system_time,
                 half_chip,
             )? {
@@ -769,7 +871,7 @@ impl Layer2Lac {
                     }
                     frame.extend(&data_request.data);
                 }
-                None => frame.write_u8(0, FPCH_HALF_FRAME_BITS_9600),
+                None => frame.write_u8(0, half_frame_bits),
             }
         }
 
@@ -900,6 +1002,9 @@ impl Layer2Lac {
                 self.lac_to_mac_tx.send(msg).unwrap();
             }
             ChannelType::FPch => {
+                if let Some(tick) = self.fpch_frame_tick.lock().as_mut() {
+                    tick(indication.chip_cursor);
+                }
                 let mut queue = {
                     let mut state = self.state.lock();
                     state.fpch_queue_checked_out = true;
@@ -1105,6 +1210,10 @@ impl Layer2Lac {
     /// the BTS requests a fragment.
     pub fn set_paging_supplier(&self, supplier: PagingSupplierFn) {
         *self.paging_supplier.lock() = Some(supplier);
+    }
+
+    pub fn set_fpch_frame_tick(&self, tick: FpchFrameTickFn) {
+        *self.fpch_frame_tick.lock() = Some(tick);
     }
 
     pub fn send_message(&self, message: LacMessage) -> Result<(), Error> {
@@ -2002,11 +2111,14 @@ mod tests {
     };
 
     use super::{
-        DirectedSduRequest, FPCH_HALF_FRAME_CHIPS, FPCH_HALF_FRAME_PAYLOAD_BITS_9600,
-        FPCH_SLOT_CHIPS, Layer2Lac, MsgSeqTracker, T4M_DURATION, crc16_fdsch, crc30,
-        sar_encapsulate_ftch_pdu_dsch, sar_encapsulate_pdu, sar_fragment_ftch_pdu_dsch,
-        sar_fragment_ftch_pdu_dsch_rc2, utility_assemble_f_csch, utility_assemble_f_dsch,
+        DirectedSduRequest, FPCH_HALF_FRAME_BITS_9600, FPCH_HALF_FRAME_CHIPS,
+        FPCH_HALF_FRAMES_PER_SECOND, FPCH_SLOT_CHIPS, Layer2Lac, MsgSeqTracker, PagingOccupancy,
+        T4M_DURATION, crc16_fdsch, crc30, sar_encapsulate_ftch_pdu_dsch, sar_encapsulate_pdu,
+        sar_fragment_ftch_pdu_dsch, sar_fragment_ftch_pdu_dsch_rc2, utility_assemble_f_csch,
+        utility_assemble_f_dsch,
     };
+
+    const FPCH_HALF_FRAME_PAYLOAD_BITS_9600: usize = FPCH_HALF_FRAME_BITS_9600 - 1;
 
     #[test]
     fn test_crc16_fdsch_matches_real_trace() {
@@ -2371,6 +2483,59 @@ mod tests {
     }
 
     #[test]
+    fn broadcast_after_the_slot_gpm_goes_ahead_of_deferred_overhead() {
+        let (lac_to_mac_tx, _lac_to_mac_rx) = mpsc::channel();
+        let (_mac_to_lac_tx, mac_to_lac_rx) = mpsc::channel();
+        let lac = Layer2Lac::new(lac_to_mac_tx, mac_to_lac_rx);
+        let gpm = cdma_common::lac::paging_messages::PagingChannelMessage::GeneralPage(
+            Default::default(),
+        )
+        .to_data_request();
+        let command = crate::bts::broadcast::BroadcastCommand {
+            burst_type: cdma_common::consts::BURST_TYPE_SMS,
+            bc_addr: vec![0xC2, 0, 0x10, 0, 1],
+            data_burst_sdu: cdma_common::lac::paging_messages::ForwardDataBurstMessage {
+                msg_number: 1,
+                burst_type: cdma_common::consts::BURST_TYPE_SMS,
+                num_msgs: 1,
+                fields: vec![0x55; 64],
+            }
+            .to_sdu()
+            .to_packed_bytes(),
+            correlation_id: None,
+        };
+        let dbm = crate::bts::broadcast::broadcast_data_request(&command, 0, 0, 0);
+        let deferred = make_paging_request(&vec![1; 200], MessageId::GlobalServiceRedirection);
+        let mut queue = VecDeque::from([Layer2Lac::assemble_pdu(deferred).unwrap()]);
+        let mut scheduled = VecDeque::from([gpm, dbm]);
+        lac.set_paging_supplier(Box::new(move |_chip| scheduled.pop_front()));
+
+        const FRAMES_PER_SLOT: u64 = 4;
+        for frame in 0..FRAMES_PER_SLOT {
+            let chip = FPCH_SLOT_CHIPS + frame * 2 * FPCH_HALF_FRAME_CHIPS;
+            lac.build_paging_frame_request(
+                &mut queue,
+                2 * FPCH_HALF_FRAME_BITS_9600,
+                Utc::now(),
+                chip,
+            )
+            .unwrap();
+        }
+        assert!(
+            queue
+                .iter()
+                .all(|pdu| pdu.message.mcsb.message_id != MessageId::DataBurst),
+            "the broadcast ends inside its slot"
+        );
+        assert!(
+            queue.front().is_some_and(
+                |pdu| pdu.message.mcsb.message_id == MessageId::GlobalServiceRedirection
+            ),
+            "the deferred overhead follows the broadcast"
+        );
+    }
+
+    #[test]
     fn common_channel_sar_rejects_unsupported_channel() {
         let mut request = make_paging_request(&[1, 0, 1, 1], MessageId::Order);
         request.mcsb.channel = ChannelType::FCcch;
@@ -2633,12 +2798,29 @@ mod tests {
 
     #[test]
     fn stock_paging_supplier_gpm_starts_each_slot() {
+        assert_gpm_starts_each_slot(PagingChannelRate::Rate9600, 9600);
+    }
+
+    #[test]
+    fn stock_paging_supplier_gpm_starts_each_slot_at_4800_bps() {
+        assert_gpm_starts_each_slot(PagingChannelRate::Rate4800, 4800);
+    }
+
+    fn assert_gpm_starts_each_slot(rate: PagingChannelRate, data_rate_bps: usize) {
+        let half_frame_bits = data_rate_bps / FPCH_HALF_FRAMES_PER_SECOND;
         let (lac_to_mac_tx, _lac_to_mac_rx) = mpsc::channel();
         let (_mac_to_lac_tx, mac_to_lac_rx) = mpsc::channel();
         let lac = Layer2Lac::new(lac_to_mac_tx, mac_to_lac_rx);
+        lac.set_paging_rate(data_rate_bps);
+        let occupancy = Arc::new(PagingOccupancy::default());
+        lac.set_paging_occupancy(occupancy.clone());
 
         let overhead = OverheadParameters::default();
-        let paging = PagingChannelSettings::default();
+        let paging = PagingChannelSettings {
+            data_rate_bps,
+            availability_max_size_bits: Some(half_frame_bits),
+            ..PagingChannelSettings::default()
+        };
         let paging_state = Arc::new(Mutex::new(PagingSupplierState::new(0x03ff, 0x7f)));
         lac.set_paging_supplier(build_bts_paging_supplier(
             overhead,
@@ -2652,20 +2834,25 @@ mod tests {
             .wire_type(WireChannel::ForwardCommon)
             .unwrap();
         let mut queue = VecDeque::new();
-        let mut reader = PagingFrameReader::new_with_rate(PagingChannelRate::Rate9600);
+        let mut reader = PagingFrameReader::new_with_rate(rate);
         let mut message_start_chip = None::<u64>;
         let mut gpm_starts = Vec::new();
 
         for frame_idx in 0..220u64 {
             let chip = frame_idx * FPCH_HALF_FRAME_CHIPS * 2;
             let Some(request) = lac
-                .build_paging_frame_request(&mut queue, 192, Utc::now(), chip)
+                .build_paging_frame_request(&mut queue, 2 * half_frame_bits, Utc::now(), chip)
                 .unwrap()
             else {
                 continue;
             };
 
-            for (half_idx, chunk) in request.data.bits().chunks_exact(96).enumerate() {
+            for (half_idx, chunk) in request
+                .data
+                .bits()
+                .chunks_exact(half_frame_bits)
+                .enumerate()
+            {
                 let half_chip = chip + (half_idx as u64 * FPCH_HALF_FRAME_CHIPS);
                 if chunk.first() == Some(&1) {
                     message_start_chip = Some(half_chip);
@@ -2707,6 +2894,8 @@ mod tests {
             "GPM starts must align to 80 ms slots: {:?}",
             gpm_starts,
         );
+        let fraction = occupancy.take_fraction();
+        assert!(fraction > 0.0 && fraction <= 1.0, "occupancy {fraction}");
     }
 
     #[test]

@@ -473,6 +473,7 @@ impl Bsc {
             // it now on F-DSCH.
             self.dispatch_pending_sms_escalation(cell, walsh_code, addr);
         }
+        self.move_sms_page_to_traffic(addr);
     }
 
     /// Take any SMS parked on this traffic channel by the 0x71-escalation
@@ -598,6 +599,21 @@ impl Bsc {
                 walsh_code,
                 format_ms_address(&addr)
             );
+
+            let cleared = self
+                .mobiles
+                .get_traffic_channel(cell, walsh_code)
+                .is_some_and(|tc| tc.a1_clear_state == A1ClearState::ClearCommandReceived);
+            if cleared {
+                self.mobiles.set_state(&addr, MsState::TrafficActive);
+                self.begin_voice_release(
+                    &addr,
+                    super::DEFAULT_TRAFFIC_ACK_SEQ,
+                    "A1 Clear Command before traffic acquisition",
+                );
+                self.publish_mobiles();
+                return;
+            }
 
             // Send BS Ack Order on the forward traffic channel (IS-2000 3.6.4.2).
             // The MS has T4m (10s) to receive this; we send it promptly on preamble detect.
@@ -734,6 +750,11 @@ impl Bsc {
         {
             self.a1.send_adds_deliver_ack(pending.a1_tag, None);
         }
+        if event.valid_ack
+            && let Some(ack_seq) = event.ack_seq
+        {
+            self.complete_forward_flash(cell, walsh_code, ack_seq);
+        }
 
         if !reverse_pdu_duplicate
             && (self.relay_traffic_authentication_reply(cell, walsh_code, event)
@@ -841,12 +862,29 @@ impl Bsc {
                         format_ms_address(&addr),
                     );
                     let ack_seq = event.msg_seq.unwrap_or(0);
-                    let (session_id, leg_role, a1_call_id) = self
+                    let (session_id, leg_role, a1_call_id, realerted) = self
                         .mobiles
                         .get_traffic_channel(cell, walsh_code)
-                        .map(|tc| (tc.voice_session_id, tc.voice_leg_role, tc.a1_call_id))
-                        .unwrap_or((None, None, None));
+                        .map(|tc| {
+                            (
+                                tc.voice_session_id,
+                                tc.voice_leg_role,
+                                tc.a1_call_id,
+                                tc.voice_leg_role != Some(VoiceLegRole::Callee)
+                                    && tc.is_waiting_for_mt_connect_order(),
+                            )
+                        })
+                        .unwrap_or((None, None, None, false));
                     match (session_id, leg_role) {
+                        (_, _) if realerted && a1_call_id.is_some() => {
+                            if let Some(call_id) = a1_call_id {
+                                self.a1.send_connect(call_id);
+                            }
+                            if let Some(tc) = self.mobiles.get_traffic_channel_mut(cell, walsh_code)
+                            {
+                                tc.mark_voice_connected(true);
+                            }
+                        }
                         (Some(session_id), Some(VoiceLegRole::Callee)) => {
                             // MSC drives the tones-off AWIM in response to A1
                             // Connect via `Progress{Signal=0x3F}`. BSC only
@@ -958,6 +996,13 @@ impl Bsc {
                     });
                     let dbm_wire_type =
                         MessageId::DataBurst.wire_type(WireChannel::ForwardDedicated);
+                    let fwim_wire_type =
+                        MessageId::FlashWithInfo.wire_type(WireChannel::ForwardDedicated);
+                    if let Some(ref detail) = detail
+                        && fwim_wire_type == Some(detail.rejected_type)
+                    {
+                        self.reject_forward_flash(cell, walsh_code, detail.ordq);
+                    }
                     let mut handled_otasp_reject = false;
                     if let Some(ref detail) = detail
                         && let Some(dbm_wire_type) = dbm_wire_type
@@ -1020,6 +1065,13 @@ impl Bsc {
                         walsh_code
                     );
                 }
+            }
+        } else if matches!(
+            event.message_id,
+            MessageId::FlashWithInfo | MessageId::ExtFlashWithInfo
+        ) {
+            if !reverse_pdu_duplicate {
+                self.relay_reverse_flash(cell, walsh_code, event);
             }
         } else if event.message_id == MessageId::SendBurstDtmf {
             if let Some(AccessMessage::SendBurstDtmf(ref msg)) = event.decoded_l3 {

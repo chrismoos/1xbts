@@ -105,6 +105,20 @@ pub struct TrafficAssignmentConfig {
     #[serde(default = "default_mt_alert_refresh_s")]
     pub mt_alert_refresh_s: u64,
     pub soft_handoff: SoftHandoffConfig,
+    /// The carrier an origination or page response is sent to, with an
+    /// Extended Channel Assignment Message, when the serving cell has no free
+    /// traffic channel. When unset the attempt fails.
+    #[serde(default)]
+    pub overflow_carrier: Option<OverflowCarrierConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverflowCarrierConfig {
+    pub band_class: u8,
+    pub channel: u16,
+    /// Pilots on that carrier the mobile may acquire, 1 to 64.
+    pub pilot_pns: Vec<u16>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -167,6 +181,7 @@ impl Default for TrafficAssignmentConfig {
             bypass_alert_answer: false,
             mt_alert_refresh_s: default_mt_alert_refresh_s(),
             soft_handoff: SoftHandoffConfig::default(),
+            overflow_carrier: None,
         }
     }
 }
@@ -699,6 +714,15 @@ impl ManagementConfig {
 }
 
 fn validate_traffic_assignment(cfg: &TrafficAssignmentConfig) -> Result<(), Error> {
+    if let Some(carrier) = &cfg.overflow_carrier {
+        let assignment = cdma_common::lac::paging_messages::EcamPagingChannelAssignment {
+            respond: true,
+            band_class_and_freq: Some((carrier.band_class, carrier.channel)),
+            pilot_pns: carrier.pilot_pns.clone(),
+        };
+        cdma_common::lac::paging_messages::ExtendedChannelAssignmentMessage::new_paging_channel_assignment(&assignment)
+            .map_err(|error| format!("bsc.traffic_assignment.overflow_carrier: {error}"))?;
+    }
     const MAX_ACTIVE_SET: u8 = 6;
     const MAX_FORWARD_LEAD_FRAMES: u8 = 6;
     let handoff = &cfg.soft_handoff;

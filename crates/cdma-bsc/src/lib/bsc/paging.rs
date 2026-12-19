@@ -30,12 +30,35 @@ use super::{
     SmsAckKey, SmsRequest, VoiceLegRole, next_bsc_event_id, next_pch_correlation_id,
 };
 
+/// The Abis Broadcast Address holds the five-octet SMS broadcast address
+/// (C.S0015-B §3.3.1). A shorter BC_ADDR is zero-filled and a longer one cut.
+pub(crate) fn abis_broadcast_address(
+    bc_addr: &[u8],
+) -> cdma_abis::control::typed::BroadcastAddress {
+    let mut octets = [0u8; cdma_common::sms_broadcast::SmsBroadcastAddress::OCTETS];
+    for (dst, src) in octets.iter_mut().zip(bc_addr) {
+        *dst = *src;
+    }
+    let a = cdma_common::sms_broadcast::SmsBroadcastAddress::from_octets(&octets)
+        .expect("octets has exactly SmsBroadcastAddress::OCTETS entries");
+    cdma_abis::control::typed::BroadcastAddress {
+        priority: a.priority,
+        message_id: a.message_id,
+        zone_id: a.zone_id,
+        service: a.service,
+        language: a.language,
+    }
+}
+
 pub(crate) fn mobile_identity_for_ms_address(
     addr: &MsAddress,
 ) -> cdma_abis::control::typed::MobileIdentity {
     use cdma_abis::control::typed::MobileIdentity;
 
     match addr {
+        MsAddress::Broadcast { bc_addr } => {
+            MobileIdentity::BroadcastAddress(abis_broadcast_address(bc_addr))
+        }
         MsAddress::Esn(esn) => MobileIdentity::Esn(*esn),
         MsAddress::ImsiS {
             imsi_m_s1,
@@ -839,6 +862,22 @@ impl Bsc {
     }
 
     pub(crate) async fn handle_pch_transfer_ack(&mut self, ack: PchTransferAckEvent) {
+        if let Some(cell) = ack
+            .correlation_id
+            .and_then(|id| self.broadcast.take_correlation(id))
+        {
+            match ack.cause {
+                Some(cause) => warn!(
+                    "BSC: cell {cell} refused broadcast correlation_id={:?} cause=0x{cause:02X}",
+                    ack.correlation_id
+                ),
+                None => info!(
+                    "BSC: cell {cell} queued broadcast correlation_id={:?}",
+                    ack.correlation_id
+                ),
+            }
+            return;
+        }
         let Some(correlation_id) = ack.correlation_id else {
             debug!(
                 "BSC: ignoring PchMsgTransferAck without correlation_id cause={:?} bts_l2_termination={:?}",
@@ -847,6 +886,11 @@ impl Bsc {
             return;
         };
 
+        if self.complete_feature_notification(correlation_id, ack.bts_l2_termination, ack.cause)
+            || self.complete_service_redirection(correlation_id, ack.bts_l2_termination, ack.cause)
+        {
+            return;
+        }
         let key = SmsAckKey::PchCorrelation(correlation_id);
         if ack.bts_l2_termination == Some(true) {
             if self
@@ -913,6 +957,10 @@ impl Bsc {
                 return;
             }
             if let Some(pending) = self.paging.take_sms_page_by_correlation(correlation_id) {
+                let Some(pending) = self.deliver_paged_sms_on_traffic(pending) else {
+                    self.publish_mobiles();
+                    return;
+                };
                 self.clear_pending_page_records_for(&pending.page_address);
                 warn!(
                     "BSC: page record delivery failed correlation_id={} cause=0x{:02X}; giving up on SMS to {}",
@@ -928,8 +976,7 @@ impl Bsc {
                         "page failure",
                     );
                 }
-                self.mobiles
-                    .set_state(&pending.fwd_address, MsState::Registered);
+                self.mobiles.end_sms_page(&pending.fwd_address);
                 self.publish_mobiles();
                 let addr = pending.fwd_address.clone();
                 self.dispatch_next_queued_sms_for(&addr);
@@ -1051,6 +1098,8 @@ impl Bsc {
     /// owned by the BTS pending page-record queue, so the BSC only handles
     /// timeout/cancel state here.
     pub(crate) fn handle_page_retry(&mut self) {
+        self.expire_feature_notifications(std::time::Instant::now());
+        self.expire_service_redirections(std::time::Instant::now());
         if self.paging.has_pending_voice_page() {
             if let Some(pending) = self.paging.take_timed_out_voice_page() {
                 self.clear_pending_page_records_for(&pending.page_address);
@@ -1086,6 +1135,10 @@ impl Bsc {
         }
 
         if let Some(pending) = self.paging.take_timed_out_sms_page() {
+            let Some(pending) = self.deliver_paged_sms_on_traffic(pending) else {
+                self.publish_mobiles();
+                return;
+            };
             self.clear_pending_page_records_for(&pending.page_address);
             warn!(
                 "BSC: page timeout after {} retries ({:.0}ms) — giving up on SMS to {}",
@@ -1093,9 +1146,7 @@ impl Bsc {
                 pending.started_at.elapsed().as_millis(),
                 format_ms_address(&pending.fwd_address),
             );
-            // Reset MS state back to Registered if it still exists
-            self.mobiles
-                .set_state(&pending.fwd_address, MsState::Registered);
+            self.mobiles.end_sms_page(&pending.fwd_address);
             if let Some(a1_tag) = pending.sms.a1_tag {
                 self.send_adds_page_ack_to_msc(
                     &pending.fwd_address,

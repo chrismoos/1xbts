@@ -33,6 +33,7 @@ pub fn served_cells(config: &crate::config::FemtoConfig) -> Vec<proto::ServedCel
             mcc_digits: site.mcc.clone(),
             imsi_11_12_digits: site.imsi_11_12.clone(),
             in_service: true,
+            reg_prd: None,
         })
         .collect()
 }

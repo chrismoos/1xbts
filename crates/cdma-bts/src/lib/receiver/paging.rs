@@ -25,7 +25,7 @@ pub struct PagingFrameReader {
 
 impl PagingFrameReader {
     const MIN_MSG_LENGTH_OCTETS: usize = 5;
-    const MAX_MSG_LENGTH_BITS: usize = 576;
+    const MAX_MSG_LENGTH_BITS: usize = cdma_common::consts::MAX_PCH_MESSAGE_BITS;
 
     pub fn new() -> PagingFrameReader {
         Self::new_with_rate(PagingChannelRate::Rate9600)
@@ -254,5 +254,36 @@ mod tests {
         assert!(second_frame.crc_valid);
         assert_eq!(second_frame.data.bits(), expected_second.bits());
         assert!(!reader.in_message());
+    }
+    #[test]
+    fn paging_reader_decodes_long_messages_at_both_channel_rates() {
+        for rate in [PagingChannelRate::Rate4800, PagingChannelRate::Rate9600] {
+            let encapsulated = make_test_pdu(
+                &vec![1; 1_600],
+                crate::lac::message_types::MessageId::GeneralPage,
+            );
+            let expected = &encapsulated.bits()[8..encapsulated.len() - 30];
+            let mut reader = PagingFrameReader::new_with_rate(rate);
+            let mut decoded = Vec::new();
+            for (index, chunk) in encapsulated
+                .bits()
+                .chunks(reader.half_frame_bits() - 1)
+                .enumerate()
+            {
+                let mut half_frame = Bitstream::new();
+                half_frame.write_u8(u8::from(index == 0), 1);
+                half_frame.extend(&Bitstream::new_init(chunk));
+                while half_frame.len() < reader.half_frame_bits() {
+                    half_frame.write_u8(0, 1);
+                }
+                if let Some(frame) = reader.process(&mut half_frame).unwrap() {
+                    decoded.push(frame);
+                }
+            }
+            assert_eq!(decoded.len(), 1);
+            assert!(decoded[0].crc_valid);
+            assert_eq!(decoded[0].data.bits(), expected);
+            assert!(!reader.in_message());
+        }
     }
 }

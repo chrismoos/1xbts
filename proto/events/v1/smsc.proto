@@ -1,5 +1,77 @@
 syntax = "proto3";
 package events.v1;
 
-// SMSC-originated events. Empty placeholder.
-message SmscNetworkEvent {}
+enum SmsEventKind {
+  SMS_EVENT_KIND_UNSPECIFIED = 0;
+  SMS_EVENT_KIND_ACCEPTED = 1;
+  SMS_EVENT_KIND_SEGMENT_DELIVERED = 2;
+  SMS_EVENT_KIND_DELIVERED = 3;
+  SMS_EVENT_KIND_FORWARDED = 4;
+  SMS_EVENT_KIND_FAILED = 5;
+  SMS_EVENT_KIND_EXPIRED = 6;
+  SMS_EVENT_KIND_REASSEMBLED = 7;
+  SMS_EVENT_KIND_DELIVERY_ACK_SENT = 8;
+}
+enum SmsDirection {
+  SMS_DIRECTION_UNSPECIFIED = 0;
+  SMS_DIRECTION_MOBILE_ORIGINATED = 1;
+  SMS_DIRECTION_MOBILE_TERMINATED = 2;
+  SMS_DIRECTION_INTERCONNECT_IN = 3;
+}
+// C.R1001-G Table 9.1-1 MSG_ENCODING values.
+enum SmsEncoding {
+  SMS_ENCODING_OCTET = 0;
+  SMS_ENCODING_IS91 = 1;
+  SMS_ENCODING_ASCII_7BIT = 2;
+  SMS_ENCODING_IA5 = 3;
+  SMS_ENCODING_UNICODE = 4;
+  SMS_ENCODING_SHIFT_JIS = 5;
+  SMS_ENCODING_KOREAN = 6;
+  SMS_ENCODING_LATIN_HEBREW = 7;
+  SMS_ENCODING_LATIN = 8;
+  SMS_ENCODING_GSM_7BIT = 9;
+  SMS_ENCODING_GSM_DCS = 10;
+}
+// X.S0004-550-E SMS Teleservice Identifier values.
+enum SmsTeleservice {
+  SMS_TELESERVICE_UNSPECIFIED = 0;
+  SMS_TELESERVICE_CMT91 = 4096;
+  SMS_TELESERVICE_WPT = 4097;
+  SMS_TELESERVICE_WMT = 4098;
+  SMS_TELESERVICE_VMN = 4099;
+  SMS_TELESERVICE_WAP = 4100;
+  SMS_TELESERVICE_WEMT = 4101;
+  SMS_TELESERVICE_SCPT = 4102;
+  SMS_TELESERVICE_CATPT = 4103;
+}
+message SmscNetworkEvent {
+  SmsEventKind kind = 1;
+  string sms_id = 2;
+  SmsDirection direction = 3;
+  string originating_number = 4;
+  string destination_number = 5;
+  SmsTeleservice teleservice = 6;
+  optional SmsEncoding encoding = 7;
+  uint32 segment = 8;
+  uint32 segments_total = 9;
+  bool degraded = 10;
+  string detail = 11;
+  repeated SmsCategoryProgrammingResult category_results = 12;
+}
+
+// C.S0015-B Table 4.5.20-1 Programming Result values.
+enum SmsCategoryProgrammingStatus {
+  SMS_CATEGORY_PROGRAMMING_STATUS_SUCCESS = 0;
+  SMS_CATEGORY_PROGRAMMING_STATUS_MEMORY_LIMIT_EXCEEDED = 1;
+  SMS_CATEGORY_PROGRAMMING_STATUS_CATEGORY_LIMIT_EXCEEDED = 2;
+  SMS_CATEGORY_PROGRAMMING_STATUS_CATEGORY_ALREADY_ADDED = 3;
+  SMS_CATEGORY_PROGRAMMING_STATUS_CATEGORY_ALREADY_DELETED = 4;
+  SMS_CATEGORY_PROGRAMMING_STATUS_INVALID_MAX_MESSAGES = 5;
+  SMS_CATEGORY_PROGRAMMING_STATUS_INVALID_ALERT_OPTION = 6;
+  SMS_CATEGORY_PROGRAMMING_STATUS_INVALID_CATEGORY_NAME = 7;
+  SMS_CATEGORY_PROGRAMMING_STATUS_UNSPECIFIED_FAILURE = 8;
+}
+message SmsCategoryProgrammingResult {
+  uint32 category = 1;
+  SmsCategoryProgrammingStatus result = 2;
+}
