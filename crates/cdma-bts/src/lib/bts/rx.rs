@@ -2755,6 +2755,27 @@ fn process_rx_message(
                     None => String::new(),
                 },
             );
+            if req.join.is_some()
+                && let Some(slot) = runtime
+                    .config
+                    .traffic_channels
+                    .as_ref()
+                    .and_then(|pool| pool.lookup(req.walsh_code))
+            {
+                use crate::bts::handle::TrafficChannelWrapper;
+                match &slot.channel {
+                    TrafficChannelWrapper::Rc1(ch) => {
+                        ch.channel.send_up_until_power_control_scheduled()
+                    }
+                    TrafficChannelWrapper::Rc2(ch) => {
+                        ch.channel.send_up_until_power_control_scheduled()
+                    }
+                    TrafficChannelWrapper::Rc3(ch) => {
+                        ch.channel.send_up_until_power_control_scheduled()
+                    }
+                    TrafficChannelWrapper::SchRc3(_) => {}
+                }
+            }
             traffic_threads.push(spawn_traffic_rx_thread(
                 runtime.pipeline_oversample,
                 req.walsh_code,

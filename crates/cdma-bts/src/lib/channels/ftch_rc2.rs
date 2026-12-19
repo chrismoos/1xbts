@@ -439,6 +439,10 @@ impl ForwardTrafficChannelRc2 {
         self.pcb_scheduler.lock().schedule(abs_pcg, bit)
     }
 
+    pub fn send_up_until_power_control_scheduled(&self) {
+        self.pcb_scheduler.lock().send_up_until_scheduled();
+    }
+
     pub fn schedule_power_control_burst(&self, start_abs_pcg: u64, pcgs: u64, bit: u8) {
         self.pcb_scheduler
             .lock()

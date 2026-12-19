@@ -50,6 +50,9 @@ pub trait Channel {
 
 pub type PcgPcbSchedulerHandle = Arc<Mutex<PcgPcbScheduler>>;
 
+/// C.S0002 power control bit '0' commands the mobile to increase power.
+pub(crate) const PCB_UP: u8 = 0;
+
 #[derive(Debug)]
 pub struct PcgPcbScheduler {
     scheduled: BTreeMap<u64, u8>,
@@ -59,6 +62,7 @@ pub struct PcgPcbScheduler {
     label: Option<String>,
     fallback_mode: PcgPcbFallbackMode,
     verbose_counters: Option<PcgPcbVerboseCounters>,
+    up_until_scheduled: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -227,6 +231,7 @@ impl PcgPcbScheduler {
             label: None,
             fallback_mode: PcgPcbFallbackMode::Up,
             verbose_counters: None,
+            up_until_scheduled: false,
         }))
     }
 
@@ -253,10 +258,17 @@ impl PcgPcbScheduler {
             fallback_mode,
             verbose_counters: power_control_verbose_enabled_for_walsh(walsh_code)
                 .then(PcgPcbVerboseCounters::new),
+            up_until_scheduled: false,
         }))
     }
 
+    /// Sends "up" until the first bit is scheduled.
+    pub fn send_up_until_scheduled(&mut self) {
+        self.up_until_scheduled = true;
+    }
+
     pub fn schedule(&mut self, abs_pcg: u64, bit: u8) -> bool {
+        self.up_until_scheduled = false;
         let last_read_abs_pcg = self.last_read_abs_pcg;
         self.scheduled.insert(abs_pcg, bit & 1);
         self.trim_before(abs_pcg.saturating_sub(64));
@@ -276,6 +288,7 @@ impl PcgPcbScheduler {
     }
 
     pub fn schedule_burst(&mut self, start_abs_pcg: u64, pcgs: u64, bit: u8) {
+        self.up_until_scheduled = false;
         let last_read_abs_pcg = self.last_read_abs_pcg;
         let bit = bit & 1;
         for offset in 0..pcgs {
@@ -330,6 +343,9 @@ impl PcgPcbScheduler {
     }
 
     fn fallback_for(&self, abs_pcg: u64, cause: PcgFallbackCause) -> u8 {
+        if self.up_until_scheduled {
+            return PCB_UP;
+        }
         match self.fallback_mode {
             // Always command "up" (0) on unscheduled PCGs so the MS doesn't
             // drop power during scheduling gaps. A slight upward creep is

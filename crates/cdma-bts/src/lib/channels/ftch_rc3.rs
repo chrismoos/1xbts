@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-use super::Channel;
+use super::{Channel, PCB_UP};
 use cdma_common::consts::{RC3_GATED_REV_PWR_CNTL_DELAY, SR1_PCGS_PER_FRAME};
 
 /// Forward traffic channel frame for RC3.
@@ -95,6 +95,7 @@ pub struct Rc3PcgPcbScheduler {
     scheduled_emits: AtomicU64,
     fallback_emits: AtomicU64,
     late_schedules: AtomicU64,
+    up_until_scheduled: AtomicBool,
 }
 
 impl Rc3PcgPcbScheduler {
@@ -107,7 +108,13 @@ impl Rc3PcgPcbScheduler {
             scheduled_emits: AtomicU64::new(0),
             fallback_emits: AtomicU64::new(0),
             late_schedules: AtomicU64::new(0),
+            up_until_scheduled: AtomicBool::new(false),
         })
+    }
+
+    /// Sends "up" until the first bit is scheduled.
+    pub fn send_up_until_scheduled(&self) {
+        self.up_until_scheduled.store(true, Ordering::Release);
     }
 
     pub fn schedule(&self, abs_pcg: u64, bit: u8) -> bool {
@@ -135,6 +142,11 @@ impl Rc3PcgPcbScheduler {
             slot.bit.load(Ordering::Relaxed) & 1
         } else {
             self.fallback_emits.fetch_add(1, Ordering::Relaxed);
+            if self.up_until_scheduled.load(Ordering::Acquire)
+                && self.published.load(Ordering::Relaxed) == 0
+            {
+                return PCB_UP;
+            }
             gated_power_control_slot_ordinal(abs_pcg, self.rev_pwr_cntl_delay)
                 .map(|ordinal| ordinal as u8 & 1)
                 .unwrap_or(abs_pcg as u8 & 1)
@@ -532,6 +544,10 @@ impl ForwardTrafficChannelRc3 {
             self.pcb_scheduler
                 .schedule(start_abs_pcg.saturating_add(offset), bit);
         }
+    }
+
+    pub fn send_up_until_power_control_scheduled(&self) {
+        self.pcb_scheduler.send_up_until_scheduled();
     }
 
     pub fn power_control_scheduler_snapshot(&self) -> Rc3PcgPcbSchedulerSnapshot {

@@ -1,4 +1,5 @@
 # HEAD
+- Fixed calls dropping when a soft handoff leg fails to acquire the mobile.
 - Added call waiting, three-way calling, call hold and caller name and ID controls (`voice` in `config/msc.json`).
 - Added call forwarding, voicemail through the SIP trunk and a voicemail indicator, set on the subscriber page or with feature codes.
 - Added do not disturb, incoming call blocking and outgoing call limits on the subscriber page.
