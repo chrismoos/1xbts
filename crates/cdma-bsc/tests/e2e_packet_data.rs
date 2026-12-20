@@ -70,6 +70,55 @@ const TEST_CELL: cdma_common::events::AccessCellId =
 
 /// Registry holding the single cell these tests drive, standing in for the
 /// parameters a BTS supplies at enrollment.
+/// Feeds reverse IQ to the BTS receiver, then closes RX. Closing RX stops the
+/// BTS, so the BTS runs until the receiver has every sample. The lock is
+/// released between attempts so the TX drain thread is not stalled.
+fn spawn_reverse_injection(
+    pipe_handle: Arc<std::sync::Mutex<cdma_bts::sdr::pipe::RadioPipeHandle>>,
+    samples: Vec<Complex32>,
+    chip_start: u64,
+    oversample: usize,
+) -> thread::JoinHandle<Result<usize, String>> {
+    const BLOCK_SAMPLES: usize = 32_768;
+    const RETRY_INTERVAL: Duration = Duration::from_millis(1);
+    thread::spawn(move || {
+        let mut sample_idx = 0usize;
+        while sample_idx < samples.len() {
+            let end = (sample_idx + BLOCK_SAMPLES).min(samples.len());
+            let mut block = InjectedRxBlock {
+                samples: samples[sample_idx..end].to_vec(),
+                time_ns: 0,
+                absolute_chip_start: Some(chip_start + (sample_idx / oversample) as u64),
+            };
+            loop {
+                let result = pipe_handle
+                    .lock()
+                    .map_err(|_| "RadioPipe handle lock poisoned".to_string())?
+                    .try_inject_rx(block);
+                match result {
+                    Ok(None) => break,
+                    Ok(Some(returned)) => {
+                        block = returned;
+                        thread::sleep(RETRY_INTERVAL);
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "BTS receiver stopped after {sample_idx} of {} samples: {error}",
+                            samples.len()
+                        ));
+                    }
+                }
+            }
+            sample_idx = end;
+        }
+        pipe_handle
+            .lock()
+            .map_err(|_| "RadioPipe handle lock poisoned".to_string())?
+            .close_rx();
+        Ok(sample_idx)
+    })
+}
+
 fn test_bts_registry(
     overhead: OverheadParameters,
     pilot_offset: usize,
@@ -2380,9 +2429,7 @@ async fn test_e2e_so7_packet_data_phy_bidirectional() {
     });
 
     let bts_task = tokio::spawn(async move {
-        // Need enough blocks for paging enable (320ms) + traffic frames.
-        // block_size=64 chips → 19200 blocks/sec → 128000 ≈ 6.7 seconds.
-        if let Err(e) = bts.run_for_blocks(128_000).await {
+        if let Err(e) = bts.start_unpaced().await {
             eprintln!("BTS error: {}", e);
         }
     });
@@ -2390,35 +2437,16 @@ async fn test_e2e_so7_packet_data_phy_bidirectional() {
     // Brief pause for BTS to spawn its RX thread (which consumes injected_rx).
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Inject all reverse traffic IQ into RadioPipe from a blocking thread.
-    // The channel has limited capacity, so send() blocks until BTS RX drains.
-    let inject_handle = pipe_handle.clone();
-    let inject_thread = thread::spawn(move || {
-        // Inject in 32768-sample blocks
-        let block_len = 32768usize;
-        let mut sample_idx = 0usize;
-        while sample_idx < all_rx_samples.len() {
-            let end = (sample_idx + block_len).min(all_rx_samples.len());
-            let block = all_rx_samples[sample_idx..end].to_vec();
-            let chip_start = preamble_chip_start + (sample_idx / oversample) as u64;
-            let ph = inject_handle.lock().unwrap();
-            ph.inject_rx(InjectedRxBlock {
-                samples: block,
-                time_ns: 0,
-                absolute_chip_start: Some(chip_start),
-            })
-            .expect("inject_rx failed");
-            drop(ph);
-            sample_idx = end;
-        }
-        // Close RX to signal end-of-stream
-        let mut ph = inject_handle.lock().unwrap();
-        ph.close_rx();
-        eprintln!("  RX injection complete ({} samples)", sample_idx);
-    });
-
-    // Wait for injection to finish
-    let _ = inject_thread.join();
+    let injected = spawn_reverse_injection(
+        pipe_handle.clone(),
+        all_rx_samples,
+        preamble_chip_start,
+        oversample,
+    )
+    .join()
+    .expect("RX injection thread panicked")
+    .expect("RX injection failed");
+    eprintln!("  RX injection complete ({} samples)", injected);
 
     // Wait for BTS RX thread to process all injected data.
     // The frame aligner needs several search attempts (~500ms each).
@@ -2954,7 +2982,7 @@ async fn test_e2e_so7_rc3_reverse_preamble_queues_bs_ack() {
             .build()
             .expect("BTS test runtime should build");
         rt.block_on(async move {
-            if let Err(e) = bts.run_for_blocks(64_000).await {
+            if let Err(e) = bts.start_unpaced().await {
                 eprintln!("BTS error: {}", e);
             }
         });
@@ -2962,28 +2990,15 @@ async fn test_e2e_so7_rc3_reverse_preamble_queues_bs_ack() {
 
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let inject_handle = pipe_handle.clone();
-    let inject_thread = thread::spawn(move || {
-        let block_len = 32_768usize;
-        let mut sample_idx = 0usize;
-        while sample_idx < preamble_samples.len() {
-            let end = (sample_idx + block_len).min(preamble_samples.len());
-            let block = preamble_samples[sample_idx..end].to_vec();
-            let chip_start = bts_chip_start + (sample_idx / oversample) as u64;
-            let ph = inject_handle.lock().unwrap();
-            ph.inject_rx(InjectedRxBlock {
-                samples: block,
-                time_ns: 0,
-                absolute_chip_start: Some(chip_start),
-            })
-            .expect("inject_rx failed");
-            drop(ph);
-            sample_idx = end;
-        }
-        let mut ph = inject_handle.lock().unwrap();
-        ph.close_rx();
-    });
-    let _ = inject_thread.join();
+    spawn_reverse_injection(
+        pipe_handle.clone(),
+        preamble_samples,
+        bts_chip_start,
+        oversample,
+    )
+    .join()
+    .expect("RX injection thread panicked")
+    .expect("RX injection failed");
 
     let mut mobiles_rx = mobiles_rx;
     let mobile = tokio::time::timeout(Duration::from_secs(6), async {
@@ -4271,7 +4286,7 @@ async fn test_e2e_so6_sms_data_burst_phy_bidirectional() {
     });
 
     let bts_task = tokio::spawn(async move {
-        if let Err(e) = bts.run_for_blocks(128_000).await {
+        if let Err(e) = bts.start_unpaced().await {
             eprintln!("BTS error: {}", e);
         }
     });
@@ -4279,33 +4294,16 @@ async fn test_e2e_so6_sms_data_burst_phy_bidirectional() {
     // Brief pause for BTS to spawn its RX thread
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    // Inject all reverse traffic IQ into RadioPipe
-    let inject_handle = pipe_handle.clone();
-    let inject_thread = thread::spawn(move || {
-        let block_len = 32768usize;
-        let mut sample_idx = 0usize;
-        while sample_idx < all_rx_samples.len() {
-            let end = (sample_idx + block_len).min(all_rx_samples.len());
-            let block = all_rx_samples[sample_idx..end].to_vec();
-            let chip_start = preamble_chip_start + (sample_idx / oversample) as u64;
-            let ph = inject_handle.lock().unwrap();
-            ph.inject_rx(InjectedRxBlock {
-                samples: block,
-                time_ns: 0,
-                absolute_chip_start: Some(chip_start),
-            })
-            .expect("inject_rx failed");
-            drop(ph);
-            sample_idx = end;
-        }
-        // Close RX to signal end-of-stream
-        let mut ph = inject_handle.lock().unwrap();
-        ph.close_rx();
-        eprintln!("  RX injection complete ({} samples)", sample_idx);
-    });
-
-    // Wait for injection to finish
-    let _ = inject_thread.join();
+    let injected = spawn_reverse_injection(
+        pipe_handle.clone(),
+        all_rx_samples,
+        preamble_chip_start,
+        oversample,
+    )
+    .join()
+    .expect("RX injection thread panicked")
+    .expect("RX injection failed");
+    eprintln!("  RX injection complete ({} samples)", injected);
 
     // Wait for BTS RX to process all injected data
     tokio::time::sleep(Duration::from_millis(2000)).await;

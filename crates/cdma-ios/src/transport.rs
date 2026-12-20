@@ -15,7 +15,7 @@
 //! `call_id` never appears on the wire. A Paging Response takes the id of the
 //! Paging Request whose Tag it echoes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -411,6 +411,8 @@ struct Connections {
     by_call: HashMap<u64, Connection>,
     call_by_local_ref: HashMap<u32, u64>,
     paged_calls: HashMap<u32, u64>,
+    /// Reserved until their release completes, or a late release would hit a new connection.
+    detached_refs: HashSet<u32>,
     next_local_ref: u32,
     next_inbound_call_id: u64,
 }
@@ -420,7 +422,10 @@ impl Connections {
         loop {
             self.next_local_ref = self.next_local_ref.wrapping_add(1);
             let candidate = self.next_local_ref;
-            if candidate != 0 && !self.call_by_local_ref.contains_key(&candidate) {
+            if candidate != 0
+                && !self.call_by_local_ref.contains_key(&candidate)
+                && !self.detached_refs.contains(&candidate)
+            {
                 return candidate;
             }
         }
@@ -447,7 +452,22 @@ impl Connections {
         self.by_call.get_mut(&call_id)
     }
 
+    fn detach_releasing(&mut self, call_id: u64) {
+        if !self
+            .by_call
+            .get(&call_id)
+            .is_some_and(|connection| matches!(connection.state, ConnectionState::Releasing))
+        {
+            return;
+        }
+        if let Some(connection) = self.by_call.remove(&call_id) {
+            self.call_by_local_ref.remove(&connection.local_ref);
+            self.detached_refs.insert(connection.local_ref);
+        }
+    }
+
     fn remove_by_local_ref(&mut self, local_ref: u32) -> Option<Connection> {
+        self.detached_refs.remove(&local_ref);
         let call_id = self.call_by_local_ref.remove(&local_ref)?;
         self.by_call.remove(&call_id)
     }
@@ -639,6 +659,9 @@ impl Link {
             .await;
         }
         let call_id = call_id.expect("connectionless messages returned above");
+        if route == Carrier::OpensConnection {
+            self.connections.detach_releasing(call_id);
+        }
 
         let Some(connection) = self.connections.by_call.get_mut(&call_id) else {
             if route != Carrier::OpensConnection {
@@ -666,6 +689,11 @@ impl Link {
         };
 
         let local_ref = connection.local_ref;
+        if message.message_type() == MessageType::ClearComplete
+            && matches!(connection.state, ConnectionState::Established)
+        {
+            connection.state = ConnectionState::Releasing;
+        }
         match (&mut connection.state, connection.remote_ref) {
             (ConnectionState::AwaitingAck(queue), _) => {
                 queue.push(message);

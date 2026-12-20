@@ -237,9 +237,6 @@ async fn mobile_originated_call_rides_one_sua_connection() {
     assert_eq!(complete.message_type(), MessageType::ClearComplete);
     assert_eq!(complete.call_id(), Some(msc_call));
 
-    // The MSC released the connection, so the base station's next
-    // origination opens a new one under a fresh MSC call id.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     p.bs.send(&encoded(
         MessageType::CompleteLayer3Information,
         cm_service_request(),
@@ -248,7 +245,26 @@ async fn mobile_originated_call_rides_one_sua_connection() {
     .await
     .unwrap();
     let again = next(&mut p.msc_rx).await;
-    assert_ne!(again.call_id(), Some(msc_call));
+    let again_call = again.call_id().expect("CORE carries a connection");
+    assert_ne!(again_call, msc_call);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    p.msc
+        .send(&encoded(
+            MessageType::ClearCommand,
+            ClearCommandMessage {
+                cause: cdma_ios::Cause(0x09),
+                cause_layer3: None,
+            }
+            .encode()
+            .unwrap(),
+            Some(again_call),
+        ))
+        .await
+        .unwrap();
+    let clear = next(&mut p.bs_rx).await;
+    assert_eq!(clear.message_type(), MessageType::ClearCommand);
+    assert_eq!(clear.call_id(), Some(bs_call));
 }
 
 #[tokio::test]

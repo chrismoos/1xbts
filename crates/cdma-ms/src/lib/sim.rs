@@ -433,7 +433,7 @@ pub async fn collect_forward_iq(node: BootedNode, blocks: usize) -> Vec<Complex3
             .enable_all()
             .build()
             .expect("bts test runtime");
-        rt.block_on(async move { bts.run_for_blocks(blocks).await })
+        rt.block_on(async move { bts.run_for_blocks_paced(blocks).await })
     });
     let _ = bts_task.await.expect("bts task panicked");
 
