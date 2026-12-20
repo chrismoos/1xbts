@@ -19,6 +19,9 @@ use cdma_ms::tx::MsAccessIdentity;
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
 const ZONE_ID: u8 = 0;
 
+// Real-time simulations starve each other in parallel.
+static FAKE_SDR_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn calibration() -> TxCalibration {
     TxCalibration {
         tx_reference_dbm: 0.0,
@@ -61,6 +64,7 @@ fn command(address_octets: &[u8], fields: Vec<u8>) -> BroadcastCommand {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_mobile_receives_a_paging_channel_broadcast() {
     let _ = env_logger::builder().is_test(true).try_init();
+    let _serial = FAKE_SDR_SERIAL.lock().await;
     let (radio, mut node) = support::boot_fake_sdr(4_000_000, 0, calibration());
     let esn: u32 = 0x4CDC_1D09;
     let ms = MobileStation::start(
@@ -122,6 +126,7 @@ async fn idle_mobile_receives_a_paging_channel_broadcast() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adds_page_broadcast_reaches_an_idle_mobile_through_the_bsc() {
     let _ = env_logger::builder().is_test(true).try_init();
+    let _serial = FAKE_SDR_SERIAL.lock().await;
     let (radio, mut node) = support::boot_fake_sdr(4_000_000, 0, calibration());
     let esn: u32 = 0x4CDC_1D0A;
     let ms = MobileStation::start(
@@ -203,6 +208,7 @@ async fn idle_mobile_decodes_a_cmas_alert_once() {
         certainty, response_type, severity, urgency,
     };
     let _ = env_logger::builder().is_test(true).try_init();
+    let _serial = FAKE_SDR_SERIAL.lock().await;
     let (radio, mut node) = support::boot_fake_sdr(4_000_000, 0, calibration());
     let esn: u32 = 0x4CDC_1D0B;
     let ms = MobileStation::start(
@@ -294,6 +300,7 @@ async fn idle_mobile_decodes_a_cmas_alert_once() {
 async fn idle_mobile_receives_a_periodic_broadcast() {
     const BCAST_INDEX: u8 = 1;
     let _ = env_logger::builder().is_test(true).try_init();
+    let _serial = FAKE_SDR_SERIAL.lock().await;
     let mut settings = cdma_bts::bts::BtsRuntimeSettings::default();
     settings
         .downlink
