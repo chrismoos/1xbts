@@ -2595,10 +2595,13 @@ impl HlrRepository for PostgresHlrRepository {
                 s.number_type, s.number_plan, s.prl_override_id, s.service_programming_code, s.firstchp_override,
                 EXISTS (SELECT 1 FROM subscriber_ringtones r WHERE r.subscriber_id = s.subscriber_id) AS has_ringtone,
                 (SELECT MIN(duration_ms) FROM subscriber_ringtones r WHERE r.subscriber_id = s.subscriber_id) AS ringtone_duration_ms
-            FROM subscribers s WHERE s.phone_number = $1
+            FROM subscribers s WHERE s.phone_number = $1 OR s.phone_number = $2
+            ORDER BY s.phone_number = $1 DESC
+            LIMIT 1
             "#,
         )
         .bind(phone_number)
+        .bind(nanp_national_number(phone_number).unwrap_or(phone_number))
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| format!("get_subscriber_by_phone_number: {e}"))?;

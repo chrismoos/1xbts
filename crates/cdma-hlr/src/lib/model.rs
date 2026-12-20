@@ -518,6 +518,22 @@ pub fn validate_phone_number(phone_number: &str) -> Result<(), String> {
     Ok(())
 }
 
+const NANP_COUNTRY_CODE: &str = "1";
+const NANP_INTERNATIONAL_PREFIX: &str = "011";
+const NANP_NATIONAL_LEN: usize = 10;
+
+/// The 10-digit NANP national number for a `+1`, `1` or `011 1` prefixed
+/// number, or `None` when the number has no such prefix.
+pub fn nanp_national_number(phone_number: &str) -> Option<&str> {
+    let international = phone_number
+        .strip_prefix('+')
+        .or_else(|| phone_number.strip_prefix(NANP_INTERNATIONAL_PREFIX))
+        .unwrap_or(phone_number);
+    let national = international.strip_prefix(NANP_COUNTRY_CODE)?;
+    (national.len() == NANP_NATIONAL_LEN && national.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(national)
+}
+
 /// Current radio registration state of a subscriber at a BSC node.
 #[derive(Debug, Clone)]
 pub struct RegistrationBinding {
@@ -584,8 +600,32 @@ mod tests {
     }
 
     use super::{
-        MobileIdentityKey, normalize_imei, normalize_meid, validate_imsi, validate_phone_number,
+        MobileIdentityKey, nanp_national_number, normalize_imei, normalize_meid, validate_imsi,
+        validate_phone_number,
     };
+
+    #[test]
+    fn nanp_prefixed_numbers_map_to_the_national_number() {
+        for number in ["+17025550123", "17025550123", "01117025550123"] {
+            assert_eq!(nanp_national_number(number), Some("7025550123"), "{number}");
+        }
+    }
+
+    #[test]
+    fn other_numbers_have_no_nanp_national_number() {
+        for number in [
+            "7025550123",
+            "+442079460123",
+            "011442079460123",
+            "+1702555012",
+            "+170255501235",
+            "1001",
+            "+1702555012a",
+            "",
+        ] {
+            assert_eq!(nanp_national_number(number), None, "{number}");
+        }
+    }
 
     #[test]
     fn accepts_exact_15_digit_imsi() {
