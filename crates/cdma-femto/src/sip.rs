@@ -1817,6 +1817,12 @@ impl ImsCore {
         if matches.len() == 1 {
             return Ok(Some(matches[0]));
         }
+        log::warn!(
+            "FCS: ADDS correlation failed: aliases={}, recognized={}, matching_calls={:?}",
+            aliases.len(),
+            imsis.len(),
+            matches
+        );
         Err(crate::fcs::FcsError::InvalidMobileIdentity(
             "traffic-channel ADDS message has no unique active handset".to_string(),
         ))
@@ -2208,8 +2214,10 @@ impl ImsCore {
                 );
             }
         }
-        if let (Some(identity), Some(call_id)) =
-            (downlink.mobile_identity.as_ref(), encoded.call_id())
+        // Registration transactions are not active traffic-channel calls.
+        if encoded.message_type() != MessageType::LocationUpdatingAccept
+            && let (Some(identity), Some(call_id)) =
+                (downlink.mobile_identity.as_ref(), encoded.call_id())
         {
             self.paging_sessions
                 .lock()
