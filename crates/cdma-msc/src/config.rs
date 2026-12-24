@@ -474,7 +474,8 @@ pub struct OtaspConfig {
     pub enabled: bool,
     /// Dialed-digit prefixes that trigger an OTASP session.
     pub feature_codes: Vec<String>,
-    /// SPC policy. Only `"leave_default"` is supported today.
+    /// SPC policy: `"leave_default"` preserves the current SPC;
+    /// `"reset_to_default"` resets a verified nonzero SPC during user OTASP.
     pub spc_policy: String,
     /// Home System Tag (operator banner) settings.
     pub system_tag: SystemTagConfig,
@@ -708,9 +709,12 @@ fn warn_on_removed_keys(merged: &serde_json::Value) {
 
 impl OtaspConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.spc_policy != "leave_default" {
+        if !matches!(
+            self.spc_policy.as_str(),
+            "leave_default" | "reset_to_default"
+        ) {
             return Err(format!(
-                "msc.otasp.spc_policy must be \"leave_default\" (got {:?})",
+                "msc.otasp.spc_policy must be \"leave_default\" or \"reset_to_default\" (got {:?})",
                 self.spc_policy
             ));
         }
@@ -931,7 +935,14 @@ mod tests {
     }
 
     #[test]
-    fn otasp_rejects_non_default_spc_policy() {
+    fn otasp_accepts_reset_to_default_spc_policy() {
+        let mut cfg = test_config();
+        cfg.otasp.spc_policy = "reset_to_default".to_string();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn otasp_rejects_unknown_spc_policy() {
         let mut cfg = test_config();
         cfg.otasp.spc_policy = "rotate".to_string();
         let err = cfg.validate().expect_err("expected spc_policy error");
