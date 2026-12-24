@@ -34,6 +34,9 @@ struct SessionEntry {
     /// History-buffer identifier assigned at session start; used to append
     /// subsequent events to the same record.
     record_id: Uuid,
+    /// The exact subscriber resolved when this session began, not a later
+    /// lookup by ESN/MEID or an IMSI that may have changed during OTASP.
+    subscriber_id: Option<Uuid>,
     /// Wall-clock time of the most recent inbound or outbound message. Used by
     /// `tick_timeouts` to release calls where the MS has gone silent.
     last_activity: std::time::Instant,
@@ -62,6 +65,9 @@ pub const DEFAULT_INBOUND_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Response. C.S0016-D §3.3.1 gives it 30 seconds after receiving the request, and the
 /// extra seconds cover the request's delivery and the response's return.
 pub const KEY_EXCHANGE_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+
+/// A handset may take up to 10 seconds to complete the Commit operation.
+const SPC_COMMIT_RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 struct Recorder<'a> {
     out: &'a mut Vec<OutboundOtasp>,
@@ -521,6 +527,7 @@ impl OtaspCoordinator {
                 events: Vec::new(),
                 call_id,
                 record_id,
+                subscriber_id: subscriber_id_for_record,
                 last_activity: std::time::Instant::now(),
                 last_phase: if initiation == crate::otasp::session::SessionInitiation::Network {
                     "OTAPA Start"
@@ -994,16 +1001,71 @@ impl OtaspCoordinator {
             "OTASP: session {:?} ended: kind={:?} blocks={}",
             key, outcome.kind, outcome.completed_blocks
         );
-        if let Some(entry) = self.sessions.remove(key)
-            && entry.session.key_exchange_started()
-            && outcome.kind != crate::otasp::event::SessionOutcomeKind::Committed
-            && let Some(identity) = entry.identity.as_ref()
-            && let Err(error) = self.hlr.abort_cave_key_exchange(identity).await
-        {
-            warn!("OTASP: failed to abandon key exchange: {error}");
+        if let Some(entry) = self.sessions.remove(key) {
+            if outcome.kind == crate::otasp::event::SessionOutcomeKind::Committed
+                && let Some(verified_spc) = entry.session.committed_spc_reset_from()
+            {
+                if let Some(subscriber_id) = entry.subscriber_id {
+                    self.sync_committed_spc_reset(key, subscriber_id, verified_spc)
+                        .await;
+                } else {
+                    warn!("OTASP: handset committed SPC reset for {key:?} but subscriber UUID is missing; reconcile HLR manually");
+                }
+            } else if entry.session.spc_reset_commit_uncertain() {
+                warn!("OTASP: SPC reset Commit result uncertain for {key:?}; HLR unchanged, verify handset SPC before retrying");
+            }
+            if entry.session.key_exchange_started()
+                && outcome.kind != crate::otasp::event::SessionOutcomeKind::Committed
+                && let Some(identity) = entry.identity.as_ref()
+                && let Err(error) = self.hlr.abort_cave_key_exchange(identity).await
+            {
+                warn!("OTASP: failed to abandon key exchange: {error}");
+            }
         }
         if let Some(rec) = self.history.take_finished(record_id) {
             self.persist_session_record(rec).await;
+        }
+    }
+
+    /// Use the existing HLR API only after a confirmed handset Commit.
+    /// Re-read the same subscriber to avoid overwriting a known intervening
+    /// administrator edit. The existing HLR RPC is not an atomic CAS.
+    async fn sync_committed_spc_reset(
+        &self,
+        key: &SessionKey,
+        subscriber_id: Uuid,
+        verified_spc: &str,
+    ) {
+        match self.hlr.get_subscriber_by_id(subscriber_id).await {
+            Ok(Some(resolved)) => {
+                match resolved.subscriber.service_programming_code.as_deref() {
+                    None | Some("000000") => {
+                        info!("OTASP: handset committed SPC reset for {key:?}; HLR already uses default SPC (subscriber={subscriber_id})");
+                        return;
+                    }
+                    Some(current) if current == verified_spc => {}
+                    Some(_) => {
+                        warn!("OTASP: handset committed SPC reset for {key:?}, but HLR SPC was edited during the session (subscriber={subscriber_id}); HLR unchanged, reconcile manually");
+                        return;
+                    }
+                }
+            }
+            Ok(None) => {
+                warn!("OTASP: handset committed SPC reset for {key:?}, but subscriber {subscriber_id} no longer exists; reconcile HLR manually");
+                return;
+            }
+            Err(_) => {
+                warn!("OTASP: handset committed SPC reset for {key:?}, but HLR lookup failed (subscriber={subscriber_id}); reconcile HLR manually");
+                return;
+            }
+        }
+        match self
+            .hlr
+            .set_subscriber_spc(subscriber_id, Some("000000".to_string()))
+            .await
+        {
+            Ok(()) => info!("OTASP: SPC reset committed; HLR updated to 000000 for {key:?} (subscriber={subscriber_id})"),
+            Err(_) => warn!("OTASP: handset committed SPC reset for {key:?}, but HLR update failed (subscriber={subscriber_id}); check HLR SPC and reconcile manually"),
         }
     }
 
@@ -1058,8 +1120,12 @@ impl OtaspCoordinator {
                 let phase = entry
                     .session
                     .awaited_key_exchange_response()
+                    .or_else(|| entry.session.awaited_spc_reset_response())
                     .map(str::to_string)
                     .unwrap_or_else(|| entry.last_phase.clone());
+                if entry.session.spc_reset_commit_uncertain() {
+                    warn!("OTASP: SPC reset Commit result uncertain for {key:?}; HLR unchanged, verify handset SPC before retrying");
+                }
                 warn!(
                     "OTASP: session call_id={} timed out after {:?} waiting on '{}' — releasing",
                     entry.call_id,
@@ -1249,6 +1315,8 @@ fn stamp_mobile_compute_time(events: &mut [OtaspEvent], waited: std::time::Durat
 fn session_timeout(entry: &SessionEntry, threshold: std::time::Duration) -> std::time::Duration {
     if entry.session.awaited_key_exchange_response().is_some() {
         threshold.max(KEY_EXCHANGE_RESPONSE_TIMEOUT)
+    } else if entry.session.spc_reset_commit_uncertain() {
+        threshold.max(SPC_COMMIT_RESPONSE_TIMEOUT)
     } else {
         threshold
     }
