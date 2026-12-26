@@ -1,4 +1,5 @@
 # HEAD
+- Fixed `cdma-voice-gw` dropping RTP after an SSRC change.
 - Fixed SMS, MMS and calls to a local number dialed with a `+1`, `1` or `011 1` prefix.
 - Fixed calls dropping when a soft handoff leg fails to acquire the mobile.
 - Added call waiting, three-way calling, call hold and caller name and ID controls (`voice` in `config/msc.json`).

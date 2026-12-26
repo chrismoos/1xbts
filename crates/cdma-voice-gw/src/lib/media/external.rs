@@ -129,9 +129,6 @@ impl Playout {
                 "RTP source differs from negotiated peer".into(),
             ));
         }
-        if self.ssrc.is_some_and(|ssrc| ssrc != packet.ssrc) {
-            return Err(CodecError::Frame("RTP SSRC changed".into()));
-        }
         let codec = G711Codec::from_payload_type(packet.payload_type);
         let event_payload = Some(packet.payload_type) == session.telephone_event_payload_type();
         if codec.is_none() && !event_payload {
@@ -144,7 +141,18 @@ impl Playout {
         }
         *remote = Some(source);
         drop(remote);
-        self.ssrc = Some(packet.ssrc);
+        // A new SSRC starts its own sequence and timestamp, so restart playout (RFC 3550 §5.1).
+        if self.ssrc != Some(packet.ssrc) {
+            if let Some(previous) = self.ssrc {
+                log::info!(
+                    "VoiceGW external RTP stream changed session={} ssrc={previous:#010x}->{:#010x}",
+                    session.session_id,
+                    packet.ssrc
+                );
+            }
+            self.ssrc = Some(packet.ssrc);
+            self.expected = None;
+        }
         let now = Instant::now();
         if self.expected.is_none()
             || packet
@@ -466,6 +474,47 @@ mod tests {
             (360, AirCodec::IdenVselp8k as i32, 8000, 0)
         );
         assert!(received.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn new_ssrc_from_the_same_peer_restarts_playout() {
+        let capture = Arc::new(Mutex::new(Vec::new()));
+        let (frames, _received) = broadcast::channel(8);
+        let session = RtpMediaSession::bind_with_codec(
+            "ssrc-change".into(),
+            "127.0.0.1",
+            0,
+            G711Codec::Pcmu,
+            &Factory::<RTP_FRAME_SAMPLES>(capture.clone()),
+            0,
+            false,
+            false,
+            frames,
+            Some(101),
+        )
+        .await
+        .unwrap();
+        let Speech::External(speech) = &session.speech else {
+            panic!("expected external codec");
+        };
+        let source: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:1235".parse().unwrap();
+        let mut playout = Playout::new();
+        let streams = [(17160, 92960, 1, 1000), (583, 160, 2, 2000)];
+        for (sequence, timestamp, ssrc, value) in streams {
+            let payload = [linear_to_ulaw(value); RTP_FRAME_SAMPLES];
+            let packet = build_rtp_packet(0, sequence, timestamp, ssrc, &payload);
+            playout.packet(&session, &packet, source).unwrap();
+            assert!(playout.packet(&session, &packet, other).is_err());
+            playout
+                .publish(&session, speech, Instant::now(), 0)
+                .unwrap();
+        }
+        let expected: Vec<_> = streams
+            .into_iter()
+            .map(|(_, _, _, value)| vec![ulaw_to_linear(linear_to_ulaw(value)); RTP_FRAME_SAMPLES])
+            .collect();
+        assert_eq!(capture.lock().as_slice(), expected.as_slice());
     }
 
     #[tokio::test]
