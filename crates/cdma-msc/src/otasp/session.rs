@@ -19,6 +19,7 @@ use cdma_otasp::message::system_tag::{
 use cdma_otasp::message::validation::{
     ValidationParamBlock, ValidationRequest, ValidationResponse,
 };
+use cdma_otasp::param::change_spc::ChangeSpc;
 use cdma_otasp::param::nam_cdma::NamCdma;
 use cdma_otasp::param::nam_cdma_analog::NamCdmaAnalog;
 use cdma_otasp::param::verify_spc::VerifySpc;
@@ -85,6 +86,19 @@ enum AKeyProgress {
     Skipped,
 }
 
+/// Tracks a verified, optional SPC reset through the same final Commit
+/// used by normal OTASP. Acceptance of Change SPC alone is not durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpcResetProgress {
+    NotPlanned,
+    Planned,
+    ChangeSent,
+    Accepted,
+    CommitSent,
+    Committed,
+    Skipped,
+}
+
 /// Terminal outcome of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionOutcome {
@@ -101,6 +115,9 @@ const BLOCK_MMS_URI: u8 = cdma_otasp::message::mms::BLOCK_MMS_URI;
 
 /// Validation block IDs.
 const VBLOCK_VERIFY_SPC: u8 = 0x00;
+/// C.S0016-D §4.5.4.2, Change SPC parameter block.
+const VBLOCK_CHANGE_SPC: u8 = 0x01;
+const DEFAULT_SPC: &str = "000000";
 /// C.S0016-D §4.5.4.3, Validate SPASM parameter block.
 const VBLOCK_VALIDATE_SPASM: u8 = 0x02;
 const SPASM_SIGNATURE_BITS: usize = 18;
@@ -170,6 +187,7 @@ enum Phase {
     AwaitingSpasmValidation,
     AwaitingProtocolCapability,
     AwaitingValidation,
+    AwaitingSpcChange,
     AwaitingPrlDimensions,
     AwaitingPrlExtendedDimensions,
     AwaitingPrlSegment,
@@ -281,6 +299,8 @@ pub struct OtaspSession {
     /// `send_nam_download` and the matching `handle_nam_download`.
     pending_download_fields: Option<Vec<(String, String)>>,
     a_key: AKeyProgress,
+    initiation: SessionInitiation,
+    spc_reset: SpcResetProgress,
 }
 
 impl OtaspSession {
@@ -352,6 +372,8 @@ impl OtaspSession {
             prl_fetch: None,
             prl_push: None,
             pending_download_fields: None,
+            initiation: SessionInitiation::User,
+            spc_reset: SpcResetProgress::NotPlanned,
             a_key: if cfg_a_key {
                 AKeyProgress::Planned {
                     a_key_p_rev: cdma_otasp::message::key_exchange::A_KEY_P_REV_2G,
@@ -371,6 +393,7 @@ impl OtaspSession {
         initiation: SessionInitiation,
         t: &mut T,
     ) {
+        self.initiation = initiation;
         t.emit(OtaspEvent::SessionStart {
             device: self.device.clone(),
             feature_code: self.feature_code.clone(),
@@ -415,6 +438,7 @@ impl OtaspSession {
             Phase::AwaitingSpasmValidation => self.handle_spasm_validation(bytes, t),
             Phase::AwaitingProtocolCapability => self.handle_protocol_capability(bytes, t),
             Phase::AwaitingValidation => self.handle_validation(bytes, t),
+            Phase::AwaitingSpcChange => self.handle_spc_change(bytes, t),
             Phase::AwaitingPrlDimensions => self.handle_prl_dimensions(bytes, t),
             Phase::AwaitingPrlExtendedDimensions => self.handle_prl_extended_dimensions(bytes, t),
             Phase::AwaitingPrlSegment => self.handle_prl_segment(bytes, t),
@@ -632,6 +656,7 @@ impl OtaspSession {
             | Phase::AwaitingSpasmValidation
             | Phase::AwaitingProtocolCapability
             | Phase::AwaitingValidation
+            | Phase::AwaitingSpcChange
             | Phase::AwaitingPrlDimensions
             | Phase::AwaitingPrlExtendedDimensions
             | Phase::AwaitingPrlSegment
@@ -727,7 +752,7 @@ impl OtaspSession {
             .hlr
             .as_ref()
             .and_then(|h| h.service_programming_code.clone())
-            .unwrap_or_else(|| "000000".to_string());
+            .unwrap_or_else(|| DEFAULT_SPC.to_string());
         let verify = VerifySpc::new(spc);
         let param_data = match verify.encode() {
             Ok(b) => b,
@@ -783,6 +808,20 @@ impl OtaspSession {
             });
             self.terminate(t, SessionOutcomeKind::HlrUnknown);
             return StepResult::Terminal(SessionOutcomeKind::HlrUnknown);
+        }
+
+        // Plan only after the handset has verified the actual non-default
+        // SPC from the HLR. Do not affect network-initiated OTAPA.
+        if self.initiation == SessionInitiation::User
+            && self.cfg.spc_policy == "reset_to_default"
+            && resp.results.len() == 1
+            && self
+                .hlr
+                .as_ref()
+                .and_then(|h| h.service_programming_code.as_deref())
+                .is_some_and(|spc| spc != DEFAULT_SPC)
+        {
+            self.spc_reset = SpcResetProgress::Planned;
         }
 
         self.start_prl_phase_or_advance(t)
@@ -1864,12 +1903,108 @@ impl OtaspSession {
     /// Always send Commit, even with zero blocks downloaded. Vintage MSes display
     /// "activation unsuccessful" if the session ends without an explicit Commit, and a
     /// zero-blocks Commit is a no-op on the MS.
+    ///
+    /// The opt-in SPC reset is the last write, after all normal NAM/PRL/MMS/
+    /// tag/A-key work. Do not send a Commit if the Change SPC result is unknown.
     fn send_commit<T: OtaspTransport>(&mut self, t: &mut T) -> StepResult {
+        if self.spc_reset == SpcResetProgress::Planned {
+            return self.send_spc_change(t);
+        }
+        if self.spc_reset == SpcResetProgress::ChangeSent {
+            self.terminate(t, SessionOutcomeKind::ProtocolError);
+            return StepResult::Terminal(SessionOutcomeKind::ProtocolError);
+        }
+        if self.spc_reset == SpcResetProgress::Accepted {
+            self.spc_reset = SpcResetProgress::CommitSent;
+        }
         t.send(OutboundOtasp {
             bytes: CommitRequest.encode(),
         });
         self.phase = Phase::AwaitingCommit;
         StepResult::Continue
+    }
+
+    fn send_spc_change<T: OtaspTransport>(&mut self, t: &mut T) -> StepResult {
+        let bytes = ChangeSpc::new(DEFAULT_SPC).encode().and_then(|param_data| {
+            ValidationRequest {
+                blocks: vec![ValidationParamBlock {
+                    block_id: VBLOCK_CHANGE_SPC,
+                    param_data,
+                }],
+            }
+            .encode()
+        });
+        match bytes {
+            Ok(bytes) => {
+                self.spc_reset = SpcResetProgress::ChangeSent;
+                self.phase = Phase::AwaitingSpcChange;
+                log::info!("OTASP: requesting SPC reset to default for {:?}", self.device);
+                t.send(OutboundOtasp { bytes });
+                StepResult::Continue
+            }
+            Err(_) => {
+                // No Change SPC was transmitted. The normal Commit is safe.
+                self.spc_reset = SpcResetProgress::Skipped;
+                log::warn!("OTASP: could not encode Change SPC; continuing normal provisioning");
+                self.send_commit(t)
+            }
+        }
+    }
+
+    fn handle_spc_change<T: OtaspTransport>(&mut self, bytes: &[u8], t: &mut T) -> StepResult {
+        // This is a separate Validation exchange. Only an unambiguous
+        // result for Change SPC (not another Verify SPC response) can permit
+        // the final Commit. If the response is missing/invalid, committing
+        // could save an unconfirmed SPC and desynchronize the HLR.
+        let response = ValidationResponse::decode(bytes);
+        let result = match response.as_ref().map(|r| r.results.as_slice()) {
+            Ok([(block_id, code)]) if *block_id == VBLOCK_CHANGE_SPC => *code,
+            _ => {
+                log::warn!(
+                    "OTASP: invalid Change SPC response for {:?}; not sending Commit",
+                    self.device
+                );
+                self.terminate(t, SessionOutcomeKind::ProtocolError);
+                return StepResult::Terminal(SessionOutcomeKind::ProtocolError);
+            }
+        };
+        if result.is_accepted() {
+            self.spc_reset = SpcResetProgress::Accepted;
+            log::info!("OTASP: handset accepted Change SPC; awaiting Commit for {:?}", self.device);
+        } else {
+            self.spc_reset = SpcResetProgress::Skipped;
+            log::warn!(
+                "OTASP: handset rejected SPC reset (result=0x{:02x}) for {:?}; continuing normal Commit",
+                result.to_u8(),
+                self.device
+            );
+        }
+        self.send_commit(t)
+    }
+
+    /// Only return the original SPC once the handset has confirmed Commit.
+    /// The coordinator uses it with the subscriber UUID resolved at session start.
+    pub(crate) fn committed_spc_reset_from(&self) -> Option<&str> {
+        if self.spc_reset == SpcResetProgress::Committed {
+            self.hlr
+                .as_ref()
+                .and_then(|h| h.service_programming_code.as_deref())
+        } else {
+            None
+        }
+    }
+
+    /// A lost Commit Response leaves the actual handset SPC uncertain.
+    pub(crate) fn spc_reset_commit_uncertain(&self) -> bool {
+        self.spc_reset == SpcResetProgress::CommitSent
+    }
+
+    pub(crate) fn awaited_spc_reset_response(&self) -> Option<&'static str> {
+        match self.spc_reset {
+            SpcResetProgress::ChangeSent => Some("Change SPC Response"),
+            SpcResetProgress::CommitSent => Some("Commit Response (SPC reset)"),
+            _ => None,
+        }
     }
 
     fn abandon_key_exchange<T: OtaspTransport>(&mut self, t: &mut T) -> StepResult {
@@ -2129,6 +2264,15 @@ impl OtaspSession {
         } else {
             SessionOutcomeKind::Rejected
         };
+        if self.spc_reset == SpcResetProgress::CommitSent {
+            if resp.result.is_accepted() {
+                self.spc_reset = SpcResetProgress::Committed;
+                self.completed_blocks += 1;
+            } else {
+                self.spc_reset = SpcResetProgress::Skipped;
+                log::warn!("OTASP: Commit rejected; HLR SPC remains unchanged for {:?}", self.device);
+            }
+        }
         if self.a_key == AKeyProgress::Ready {
             self.emit_a_key(
                 t,
@@ -2947,6 +3091,209 @@ mod tests {
             .expect("commit response terminates");
         assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
         assert_eq!(outcome.completed_blocks, 0);
+    }
+
+    const CHANGE_SPC_TO_ZERO: [u8; 7] = [0x09, 0x01, 0x01, 0x03, 0, 0, 0];
+
+    fn spc_reset_session(
+        policy: &str,
+        spc: Option<&str>,
+        writes: OtaspWritesConfig,
+    ) -> (OtaspSession, Recorder) {
+        let mut config = cfg(writes);
+        config.spc_policy = policy.to_string();
+        let mut subscriber = hlr();
+        subscriber.service_programming_code = spc.map(str::to_string);
+        let sess = OtaspSession::new(
+            config, overhead(), device(), "*228".to_string(), 18, Some(subscriber),
+        );
+        (sess, Recorder::default())
+    }
+
+    fn change_spc_response(result: ResultCode) -> Vec<u8> {
+        ValidationResponse {
+            results: vec![(VBLOCK_CHANGE_SPC, result)],
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn spc_session_awaiting_change() -> (OtaspSession, Recorder) {
+        let (mut sess, mut rec) = spc_reset_session(
+            "reset_to_default", Some("123456"), OtaspWritesConfig::default(),
+        );
+        sess.start(&mut rec);
+        assert!(sess.on_inbound(&pcap_resp_bytes(), &mut rec).is_none());
+        assert_eq!(last_outbound(&rec), [0x09, 1, 0, 3, 0x12, 0x34, 0x56]);
+        assert!(sess.on_inbound(&validation_resp_accept_bytes(), &mut rec).is_none());
+        assert_eq!(sess.spc_reset, SpcResetProgress::Planned);
+        step_through_nam_readbacks(&mut sess, &mut rec);
+        assert_eq!(last_outbound(&rec), CHANGE_SPC_TO_ZERO);
+        assert_eq!(sess.awaited_spc_reset_response(), Some("Change SPC Response"));
+        assert_eq!(sess.committed_spc_reset_from(), None);
+        (sess, rec)
+    }
+
+    #[test]
+    fn spc_reset_requires_accepted_change_and_commit() {
+        let (mut sess, mut rec) = spc_session_awaiting_change();
+        assert!(sess.on_inbound(&change_spc_response(ResultCode::Accepted), &mut rec).is_none());
+        assert_eq!(last_outbound(&rec), CommitRequest.encode());
+        assert_eq!(sess.committed_spc_reset_from(), None);
+        assert!(sess.spc_reset_commit_uncertain());
+        let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+        assert_eq!(outcome.completed_blocks, 1);
+        assert_eq!(sess.committed_spc_reset_from(), Some("123456"));
+        assert!(!sess.spc_reset_commit_uncertain());
+    }
+
+    #[test]
+    fn spc_reset_disabled_or_already_default_preserves_existing_flow() {
+        for (policy, spc) in [
+            ("leave_default", Some("123456")),
+            ("reset_to_default", Some("000000")),
+            ("reset_to_default", None),
+        ] {
+            let (mut sess, mut rec) = spc_reset_session(policy, spc, OtaspWritesConfig::default());
+            sess.start(&mut rec);
+            sess.on_inbound(&pcap_resp_bytes(), &mut rec);
+            sess.on_inbound(&validation_resp_accept_bytes(), &mut rec);
+            step_through_nam_readbacks(&mut sess, &mut rec);
+            assert_eq!(last_outbound(&rec), CommitRequest.encode());
+            assert!(!rec.outbound.iter().any(|m| m.bytes == CHANGE_SPC_TO_ZERO));
+            let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+            assert_eq!(outcome.completed_blocks, 0);
+            assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+            assert_eq!(sess.committed_spc_reset_from(), None);
+        }
+    }
+
+    #[test]
+    fn spc_reset_never_changes_spc_after_failed_verification() {
+        let (mut sess, mut rec) = spc_reset_session(
+            "reset_to_default", Some("123456"), OtaspWritesConfig::default(),
+        );
+        sess.start(&mut rec);
+        sess.on_inbound(&pcap_resp_bytes(), &mut rec);
+        let bad = ValidationResponse {
+            results: vec![(VBLOCK_VERIFY_SPC, ResultCode::RejectedInvalidSpc)],
+        }.encode().unwrap();
+        let outcome = sess.on_inbound(&bad, &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::SpcRejected);
+        assert!(!rec.outbound.iter().any(|m| m.bytes == CHANGE_SPC_TO_ZERO));
+        assert!(!rec.outbound.iter().any(|m| m.bytes == CommitRequest.encode()));
+        assert_eq!(sess.committed_spc_reset_from(), None);
+    }
+
+    #[test]
+    fn spc_reset_explicit_rejection_preserves_normal_commit() {
+        let (mut sess, mut rec) = spc_session_awaiting_change();
+        assert!(sess.on_inbound(
+            &change_spc_response(ResultCode::RejectedBlockIdNotSupported), &mut rec,
+        ).is_none());
+        assert_eq!(last_outbound(&rec), CommitRequest.encode());
+        assert!(!sess.spc_reset_commit_uncertain());
+        let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+        assert_eq!(outcome.completed_blocks, 0);
+        assert_eq!(sess.committed_spc_reset_from(), None);
+    }
+
+    #[test]
+    fn spc_reset_ambiguous_change_response_does_not_commit() {
+        for bad in [
+            validation_resp_accept_bytes(),
+            vec![0x09, 1, 1],
+            vec![0x09, 2, 1, 0, 1, 0],
+        ] {
+            let (mut sess, mut rec) = spc_session_awaiting_change();
+            let outcome = sess.on_inbound(&bad, &mut rec).unwrap();
+            assert_eq!(outcome.kind, SessionOutcomeKind::ProtocolError);
+            assert!(!rec.outbound.iter().any(|m| m.bytes == CommitRequest.encode()));
+            assert_eq!(sess.committed_spc_reset_from(), None);
+        }
+    }
+
+    #[test]
+    fn spc_reset_failed_or_malformed_commit_never_updates_hlr() {
+        for (response, kind, uncertain) in [
+            (CommitResponse { result: ResultCode::RejectedMobileStationLocked }.encode(),
+             SessionOutcomeKind::Rejected, false),
+            (vec![0x05], SessionOutcomeKind::ProtocolError, true),
+        ] {
+            let (mut sess, mut rec) = spc_session_awaiting_change();
+            sess.on_inbound(&change_spc_response(ResultCode::Accepted), &mut rec);
+            let outcome = sess.on_inbound(&response, &mut rec).unwrap();
+            assert_eq!(outcome.kind, kind);
+            assert_eq!(sess.committed_spc_reset_from(), None);
+            assert_eq!(sess.spc_reset_commit_uncertain(), uncertain);
+        }
+    }
+
+    #[test]
+    fn spc_reset_does_not_change_network_initiated_otapa() {
+        let (mut sess, mut rec) = spc_reset_session(
+            "reset_to_default", Some("123456"), OtaspWritesConfig::default(),
+        );
+        sess.start_with_initiation(SessionInitiation::Network, &mut rec);
+        sess.on_inbound(&[0x0a, 0, 0], &mut rec);
+        sess.on_inbound(&pcap_resp_bytes(), &mut rec);
+        sess.on_inbound(&validation_resp_accept_bytes(), &mut rec);
+        step_through_nam_readbacks(&mut sess, &mut rec);
+        assert_eq!(last_outbound(&rec), CommitRequest.encode());
+        assert!(!rec.outbound.iter().any(|m| m.bytes == CHANGE_SPC_TO_ZERO));
+        assert_eq!(sess.committed_spc_reset_from(), None);
+    }
+
+    #[test]
+    fn spc_reset_runs_after_prl_write_and_shares_commit() {
+        use cdma_otasp::message::sspr::BLOCK_PRL_CLASSIC;
+        let mut config = cfg(writes_prl_only());
+        config.spc_policy = "reset_to_default".to_string();
+        let mut subscriber = hlr_with_prl(vec![0xAA; 50], 1);
+        subscriber.service_programming_code = Some("123456".to_string());
+        let mut sess = OtaspSession::new(
+            config, overhead(), device(), "*228".to_string(), 18, Some(subscriber),
+        );
+        let mut rec = Recorder::default();
+        sess.start(&mut rec);
+        sess.on_inbound(&pcap_resp_bytes_with_sspr(), &mut rec);
+        sess.on_inbound(&validation_resp_accept_bytes(), &mut rec);
+        assert_eq!(sess.phase, Phase::AwaitingPrlDimensions);
+        sess.on_inbound(&sspr_config_resp_absent(), &mut rec);
+        step_through_nam_readbacks(&mut sess, &mut rec);
+        assert_eq!(sess.phase, Phase::AwaitingSsprDownloadResponse);
+        assert!(!rec.outbound.iter().any(|m| m.bytes == CHANGE_SPC_TO_ZERO));
+        sess.on_inbound(&sspr_download_resp_accept(BLOCK_PRL_CLASSIC, 0, 50), &mut rec);
+        assert_eq!(last_outbound(&rec), CHANGE_SPC_TO_ZERO);
+        sess.on_inbound(&change_spc_response(ResultCode::Accepted), &mut rec);
+        let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+        assert_eq!(outcome.completed_blocks, 2);
+        assert_eq!(sess.committed_spc_reset_from(), Some("123456"));
+    }
+
+    #[test]
+    fn spc_reset_waits_for_a_key_decision() {
+        use cdma_otasp::message::key_exchange::A_KEY_P_REV_2G;
+        let (mut sess, mut rec) = spc_reset_session(
+            "reset_to_default", Some("123456"), writes_a_key_only(),
+        );
+        sess.start(&mut rec);
+        sess.on_inbound(&pcap_resp_with_key_exchange(A_KEY_P_REV_2G), &mut rec);
+        sess.on_inbound(&validation_resp_accept_bytes(), &mut rec);
+        step_through_nam_readbacks(&mut sess, &mut rec);
+        assert_eq!(rec.requests.last(), Some(&OtaspAuthRequest::BeginKeyExchange {
+            a_key_p_rev: A_KEY_P_REV_2G,
+        }));
+        assert!(!rec.outbound.iter().any(|m| m.bytes == CHANGE_SPC_TO_ZERO));
+        assert!(sess.on_key_exchange_skipped(AKeySkipReason::KeyOnFileVerified, &mut rec).is_none());
+        assert_eq!(last_outbound(&rec), CHANGE_SPC_TO_ZERO);
+        sess.on_inbound(&change_spc_response(ResultCode::Accepted), &mut rec);
+        let outcome = sess.on_inbound(&commit_resp_accept(), &mut rec).unwrap();
+        assert_eq!(outcome.kind, SessionOutcomeKind::Committed);
+        assert_eq!(sess.committed_spc_reset_from(), Some("123456"));
     }
 
     #[test]
