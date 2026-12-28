@@ -593,6 +593,14 @@ impl TrafficSession {
         alert: &cdma_common::lac::paging_messages::AlertWithInformationMessage,
         out: &mut Vec<TrafficOutcome>,
     ) {
+        for record in &alert.records.0 {
+            log::info!(
+                "cdma-ms: alert record type=0x{:02x} len={} data={:02x?}",
+                record.record_type,
+                record.data.len(),
+                record.data
+            );
+        }
         let alerting_signal = alert
             .signal()
             .is_some_and(|signal| signal.signal_type != SIGNAL_TYPE_TONE);

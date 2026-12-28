@@ -1,4 +1,5 @@
 # HEAD
+- Disable Caller ID name record on Airave (not supported by device properly).
 - Fixed `cdma-voice-gw` dropping RTP after an SSRC change.
 - Fixed SMS, MMS and calls to a local number dialed with a `+1`, `1` or `011 1` prefix.
 - Fixed calls dropping when a soft handoff leg fails to acquire the mobile.

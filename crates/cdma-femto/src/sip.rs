@@ -10,6 +10,7 @@ use crate::voice::{
     RtpRelayHandle, RtpRelayPool, build_sdp_offer, parse_sdp_audio, rewrite_sdp_transport,
     sdp_speech_payload_types,
 };
+use cdma_common::lac::paging_messages::InfoRecordType;
 use cdma_ios::femto_interface_msg::{CONTENT_TYPE_FEMTO, CONTENT_TYPE_SDP, MimePart, Multipart};
 use cdma_ios::{
     A2pBearerSessionParams, AddsPageAckMessage, AddsPageMessage, AddsTransferMessage, AddsUserPart,
@@ -2619,6 +2620,10 @@ impl ImsCore {
             circuit_identity_code: None,
             a2p_bearer_session_params: None,
             a2p_bearer_format_params: None,
+            ms_information_records: assignment
+                .ms_information_records
+                .as_ref()
+                .and_then(without_extended_display),
             ..assignment
         };
         let femto = cdma_ios::femto_interface_msg::FemtoInterfaceMsg::from_assignment_request(
@@ -3418,6 +3423,20 @@ impl ImsCore {
             }
         }
     }
+}
+
+/// Airvana FAPs transmit every Extended Display character as 0xFF, so the
+/// record is removed.
+fn without_extended_display(
+    records: &cdma_ios::MsInformationRecords,
+) -> Option<cdma_ios::MsInformationRecords> {
+    let records: Vec<_> = records
+        .records
+        .iter()
+        .filter(|record| record.record_type != InfoRecordType::ExtendedDisplay as u8)
+        .cloned()
+        .collect();
+    (!records.is_empty()).then_some(cdma_ios::MsInformationRecords { records })
 }
 
 /// The body as it should be logged, recovering a message discriminator the FAP
@@ -4873,6 +4892,17 @@ mod tests {
         assert_eq!(clear.call_id(), Some(call_id));
     }
 
+    #[test]
+    fn assignment_with_only_an_extended_display_name_has_no_information_records() {
+        let records = cdma_ios::MsInformationRecords {
+            records: vec![cdma_ios::MsInformationRecord {
+                record_type: InfoRecordType::ExtendedDisplay as u8,
+                content: b"\x80\x8d\x04TEST".to_vec(),
+            }],
+        };
+        assert_eq!(without_extended_display(&records), None);
+    }
+
     #[tokio::test]
     async fn mt_leg_failure_releases_the_caller_over_a1() {
         let (msc_tx, mut msc_rx) = mpsc::channel(8);
@@ -5352,7 +5382,11 @@ mod tests {
         progress.headers.append(H_RSEQ, "2");
         assert!(core.handle_mt_voice_response(&progress, local).is_empty());
 
-        let assignment = AssignmentRequestMessage {
+        let number = cdma_ios::MsInformationRecord {
+            record_type: InfoRecordType::CallingPartyNumber as u8,
+            content: b"\x62\x66\xa6\xa6\xa6\x26\x07\x00".to_vec(),
+        };
+        let assignment_message = AssignmentRequestMessage {
             channel_type: ChannelType {
                 speech_or_data_indicator: 1,
                 channel_rate_and_type: 8,
@@ -5362,7 +5396,15 @@ mod tests {
             encryption_information: None,
             service_option: Some(ServiceOption::EVRC_A),
             signals: Vec::new(),
-            ms_information_records: None,
+            ms_information_records: Some(cdma_ios::MsInformationRecords {
+                records: vec![
+                    number.clone(),
+                    cdma_ios::MsInformationRecord {
+                        record_type: InfoRecordType::ExtendedDisplay as u8,
+                        content: b"\x80\x8d\x04TEST".to_vec(),
+                    },
+                ],
+            }),
             priority: None,
             paca_timestamp: None,
             quality_of_service_parameters: None,
@@ -5372,7 +5414,7 @@ mod tests {
         let assignment = EncodedA1Message::from_message_for_call(
             &Message::new(
                 MessageType::AssignmentRequest,
-                assignment.encode().expect("Assignment Request"),
+                assignment_message.encode().expect("Assignment Request"),
             ),
             Some(101),
         );
@@ -5385,6 +5427,17 @@ mod tests {
             first_prack.headers.content_type(),
             Some(crate::fap::AIRVANA_FEMTO_CONTENT_TYPE)
         );
+
+        let femto = cdma_ios::femto_interface_msg::FemtoInterfaceMsg::from_assignment_request(
+            &AssignmentRequestMessage {
+                ms_information_records: Some(cdma_ios::MsInformationRecords {
+                    records: vec![number],
+                }),
+                ..assignment_message
+            },
+        )
+        .expect("femto Assignment Request");
+        assert_eq!(first_prack.body, femto.encode());
 
         let mut ringing = response(&invite, SC_RINGING, "Ringing");
         ringing.headers.append(H_RSEQ, "3");
